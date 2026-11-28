@@ -73,7 +73,7 @@ HOST_BINDING = [
     ('', '', 'b151a224a429f9a73abb05c5a3de9468', {'what': 'Classic Witcher 3 REDengine timing observation', 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': 'The retained timing observer uses fixed sites for this verified main build; other REDengine builds need their own disassembly'}),
     ('k_locks', 'RE Engine', '', {'what': "RE Engine's frame limit at a fixed pointer", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': 'engine code other RE Engine games ship', 'blocked': 'one RE Engine game here'}),
+     'why': 'engine code other RE Engine games ship', 'blocked': 'Rise has not been verified with the engine matcher that finds Apollo Justice'}),
     ('k_locks', 'NLG', '', {'what': "Next Level Games' frame limiter target at a fixed address", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
     ('k_locks', 'Criterion', '', {'what': "Criterion's 60 fps mode, frame ticks and game step at fixed addresses", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',

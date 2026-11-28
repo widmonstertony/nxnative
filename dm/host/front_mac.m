@@ -17,6 +17,8 @@
 #import <GameController/GameController.h>
 #include "dm.h"
 #include "front_role.h"
+#include "front_mac_present.h"
+#import "front_hdr_apple.h"
 #include "dm_input.h"
 #include "front.h"
 #include "hle.h"
@@ -28,6 +30,7 @@
 #include "ctrl_prompt.h"
 #include "user_select_mac.h"
 #include <signal.h>
+#include <stdatomic.h>
 #include <math.h>
 #include "desktop_input.h"
 #include <sys/stat.h>
@@ -43,73 +46,6 @@ static key_state g_key_state;
 static int g_input_on = 1;   // main thread: the game window is key, so its keyboard, mouse and controllers reach the game (input_release / input_resume)
 
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
-// ---------- HDR present (front.h front_hdr_present; DM_HDR_PRESENT=1) ----------
-static _Atomic int g_hdr_kind;   // FRONT_HDR_*: set in front_run before the layer is made, never changed after
-int front_hdr_present(void) { return g_hdr_kind; }
-static int hdr_kind_env(void) {
-    const char *e = getenv("DM_HDR_PRESENT"); if (!e || !atoi(e)) return FRONT_HDR_OFF;
-    const char *k = getenv("DM_HDR_PRESENT_KIND");
-    if (!k || !*k || !strcmp(k, "pq")) return FRONT_HDR_PQ;
-    if (!strcmp(k, "scrgb")) return FRONT_HDR_SCRGB;
-    LOG("[RED] DM_HDR_PRESENT_KIND=%s: pq or scrgb; using pq", k); return FRONT_HDR_PQ;
-}
-// DM_HDR_PRESENT_FORMAT: rgba16f (the default) or rgb10a2, the PQ layer's pixel format. RGB10A2Unorm holds PQ values as they are (Mario Kart World's HDR swapchain is that format,
-// so its picture is copied bit for bit, at half the bytes of a float drawable); the scRGB layer needs float, for values above 1 and below 0
-static MTLPixelFormat hdr_layer_format(void) {
-    const char *e = getenv("DM_HDR_PRESENT_FORMAT");
-    if (!e || !*e || !strcmp(e, "rgba16f")) return MTLPixelFormatRGBA16Float;
-    if (!strcmp(e, "rgb10a2")) {
-        if (g_hdr_kind == FRONT_HDR_PQ) return MTLPixelFormatRGB10A2Unorm;
-        LOG("[RED] DM_HDR_PRESENT_FORMAT=rgb10a2 needs DM_HDR_PRESENT_KIND=pq (scRGB is float); using rgba16f"); return MTLPixelFormatRGBA16Float;
-    }
-    LOG("[RED] DM_HDR_PRESENT_FORMAT=%s: rgba16f or rgb10a2; using rgba16f", e); return MTLPixelFormatRGBA16Float;
-}
-float front_hdr_paper_white(void) {
-    static _Atomic float pw; float v = pw; if (v > 0) return v;
-    const char *e = getenv("DM_HDR_PAPER_WHITE"); v = e && atof(e) > 0 ? (float)atof(e) : 203;
-    return pw = v;
-}
-// DM_HDR_MAX_NITS: < 0 = not set (1000 until the game says otherwise), else the fixed value (0 = no metadata)
-static float hdr_max_env(void) {
-    static float v = -2; if (v == -2) { const char *e = getenv("DM_HDR_MAX_NITS"); v = e && *e ? fmaxf((float)atof(e), 0) : -1; }
-    return v;
-}
-static _Atomic float g_hdr_meta_req = -1;   // the largest luminance last asked for (front_hdr_content_max_nits), so a game that sets it every frame costs no main-thread hop
-static float g_hdr_meta_nits = -1;          // main thread: the one the layer has (-1 = none applied yet)
-static void hdr_metadata_apply(float nits) {   // main thread
-    if (g_hdr_kind != FRONT_HDR_PQ || !g_layer || nits == g_hdr_meta_nits) return;
-    g_hdr_meta_nits = nits;
-    // HDR10 static metadata. The optical output scale is the PQ luminance macOS shows at EDR 1.0 (SDR white): paper white, so the game's 203-nit UI and SDR pictures put into
-    // PQ at paper white (nvn_mtl.m present_hdr) look as bright as the desktop's white, and the range above it uses the screen's headroom
-    g_layer.EDRMetadata = nits > 0 ? [CAEDRMetadata HDR10MetadataWithMinLuminance:0 maxLuminance:nits opticalOutputScale:front_hdr_paper_white()] : nil;
-    if (nits > 0) LOG("front end: HDR10 metadata: content up to %.0f nits, %.0f nits at SDR white", nits, front_hdr_paper_white());
-    else LOG("front end: no HDR10 metadata (DM_HDR_MAX_NITS=0): macOS's default PQ mapping");
-}
-void front_hdr_content_max_nits(float nits) {
-    if (g_hdr_kind != FRONT_HDR_PQ || hdr_max_env() >= 0 || !(nits > 0) || nits == g_hdr_meta_req) return;
-    g_hdr_meta_req = nits;
-    dispatch_async(dispatch_get_main_queue(), ^{ hdr_metadata_apply(nits); });
-}
-// The game's content gamut (front.h front_hdr_content_gamut): the gamut of the content inside its BT.2020 PQ signal (agl's PQ pass applies BT.709→BT.2020 for 0 and
-// Display P3→BT.2020 for 1 before encoding, Ocarina of Time and Mario Kart World alike), so the present copies the picture into the BT.2100 PQ layer whatever it is. It is
-// logged. DM_HDR_GAMUT=709 is a diagnostic that takes the picture as BT.709 primaries and converts it in the present (fs_hdr) instead of switching the layer's colorspace
-static _Atomic int g_hdr_gamut = -1;
-void front_hdr_content_gamut(int gamut) {
-    int was = g_hdr_gamut; g_hdr_gamut = gamut;   // one caller, the game's metadata thread: a plain load and store of the atomic
-    if (was != gamut && g_hdr_kind) LOG("front end: the game's HDR content gamut %d (%s content in a BT.2020 PQ signal)", gamut, gamut == 0 ? "BT.709" : gamut == 1 ? "Display P3" : gamut < 0 ? "none sent:" : "unknown");
-}
-int front_hdr_primaries_709(void) {
-    static _Atomic int env = -1;   // DM_HDR_GAMUT: 1 = 709 (the diagnostic), 0 = auto or 2020 (the picture is BT.2020)
-    int e = env;
-    if (e < 0) {
-        const char *s = getenv("DM_HDR_GAMUT");
-        e = s && !strcmp(s, "709");
-        if (s && *s && strcmp(s, "auto") && strcmp(s, "709") && strcmp(s, "2020")) LOG("[RED] DM_HDR_GAMUT=%s: auto, 709 or 2020; using auto", s);
-        else if (e) LOG("front end: the PQ picture taken as BT.709 primaries and converted to BT.2020 (DM_HDR_GAMUT=709, a diagnostic: games send BT.2020)");
-        env = e;
-    }
-    return e;
-}
 static _Atomic int g_screen_fps;   // the window's screen's maximumFramesPerSecond, kept up to date when the window moves to another screen
 static _Atomic int g_screen_native_fps;   // the screen's own rate before front_screen_match temporarily switched it in fullscreen
 int front_screen_max_fps(void) { return g_screen_fps; }
@@ -150,6 +86,8 @@ int front_screen_peak_nits(void) {
 }
 static CGDirectDisplayID g_match_id; static CGDisplayModeRef g_match_orig; static int g_match_orig_vrr;   // main thread: the screen this host switched, its own mode (NULL = none switched) and whether that mode is variable-refresh
 static int32_t g_match_pick; static int g_match_pick_vrr;   // main thread: the IO mode ID this host last switched to (valid while g_match_orig != NULL) and whether it is variable-refresh
+static void hdr_screen(NSScreen *screen);
+static void hdr_menu_screen(void); static void hdr_menu_log(const char *why);
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
     float pot = (float)screen.maximumPotentialExtendedDynamicRangeColorComponentValue, cur = (float)screen.maximumExtendedDynamicRangeColorComponentValue,
@@ -172,12 +110,41 @@ static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabil
     } else {
         g_screen_native_fps = g_screen_fps;
     }
+    hdr_screen(screen);   // its EDR headroom (AppKit posts the screen parameters notification when the live headroom changes)
+    hdr_menu_screen();    // the HDR menu's greyed-out items follow the screen
 }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
+// Workaround for a macOS Direct-to-Display scanout artifact (GitHub issue #1821: a flickering purple/pink horizontal
+// band across the top of the picture in native fullscreen on mirrored HDMI displays on M4 Pro / M5 Pro). Setting
+// g_layer.opaque = NO opts the layer into WindowServer compositing while keeping native fullscreen. Scoped to
+// fullscreen on a mirrored display by default; DM_MAC_COMPOSITED=1 / 0 overrides both. Main thread only
+static void layer_opaque_sync(NSScreen *screen, int fullscreen) {
+    if (!g_layer) return;
+    static int mode = -2, applied = -1;
+    if (mode == -2) {
+        const char *e = getenv("DM_MAC_COMPOSITED");
+        mode = front_mac_composited_mode(e);
+        if (e && *e && mode == FRONT_MAC_COMP_AUTO && strcmp(e, "auto"))
+            LOG("[RED] DM_MAC_COMPOSITED=%s: 1, 0 or auto; using auto", e);
+    }
+    CGDirectDisplayID id = screen ? [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : (g_screen_id ? g_screen_id : CGMainDisplayID());
+    int mirrored = id != kCGNullDirectDisplay && CGDisplayIsInMirrorSet(id) != 0;
+    int op = front_mac_layer_opaque(mode, fullscreen, mirrored);
+    int first = applied < 0;
+    if (op == applied) return;
+    applied = op;
+    g_layer.opaque = op ? YES : NO;
+    const char *why = front_mac_layer_opaque_why(mode, fullscreen, mirrored);
+    if (!op) LOG("front end: Metal layer non-opaque (%s%s)", why, mode == FRONT_MAC_COMP_AUTO ? "; DM_MAC_COMPOSITED=0 keeps opaque" : "");
+    else if (!first || mode == FRONT_MAC_COMP_OFF) LOG("front end: Metal layer opaque (%s)", why);
+}
+static int win_fullscreen(NSWindow *win) { return g_fullscreen || ((win.styleMask & NSWindowStyleMaskFullScreen) != 0); }
 // The software keyboard input box is up (front_text_input). The game window is not key then, which is not a focus change the game should see: on hardware the inline keyboard is drawn inside
 // the game, which keeps its focus, and ShowKeyboard's applet sends its own out-of-focus / in-focus pair (DM_APPLET). Monster Hunter Rise dropped the hunter's name after the round trip and asked again. Main thread only
 static int g_text_box;
 int front_fullscreen(void) { return g_fullscreen; }   // nvn_mtl.m link_latency: frame latency 2 in variable-refresh fullscreen
+static _Atomic int g_window_covered;   // no part of the window is on screen (other windows over it, another Space): from its occlusion state, on the main thread
+int front_window_covered(void) { return g_window_covered; }   // nvn_mtl.m link_sync: presents follow the host's clock while it is
 // Whether the screen is still settling at start, so the display link waits before starting (nvn_mtl.m link_sync): fullscreen was asked for at launch (DM_FULLSCREEN) and has not been
 // entered yet (at most 5 s), a fullscreen match request is still queued on the main thread, or this host switched a screen's mode under 1 s ago. Started before, the link ran into
 // the mode switch fullscreen brings (silences up to 500 ms, a rescue, and a minute at 20-30 fps on a ROG XG27AQNGV). The present thread shows frames meanwhile
@@ -193,10 +160,11 @@ int front_screen_settling(void) {
 // the frame interval jumping between them. In fullscreen, a screen whose rate is not a multiple of the game's switches to the mode of the same size with the highest rate that is (144 → 120 Hz
 // for 60 and 30 fps), for this app only: macOS switches it back when the host quits, crashes included, and leaving fullscreen or that screen switches it back at once. A window keeps the
 // screen's rate, because the switch changes the whole screen for every app and most external screens go black for a second or more. A screen with no such mode keeps the virtual ticks.
-// A variable-refresh screen (ProMotion) in fullscreen switches to a fixed-rate mode of the same size at a multiple of the game's rate (120 → 60 Hz for 60 and 30 fps), though its own
-// rate is a multiple: there the display link at 60 Hz missed its targets (every present a 120 Hz refresh late and every other tick skipped, 40 fps on an M5 Pro at frame latency 2;
-// 1 → 2 → 3 vsync steps at latency 1, issue #347), and the fixed 60 Hz mode held 60.0 fps at latency 1 (docs/reference/frame-rate.md). A screen with no such mode keeps its rate, and
-// the 120 Hz link paces it (nvn_mtl.m link_vrr_120)
+// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (every present a 120 Hz refresh late and every other tick skipped,
+// 40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1, issue #347). A screen the 120 Hz link paces automatically (nvn_mtl.m link_vrr_120) whose best
+// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr), avoiding both the fixed-60 Hz
+// link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1 switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate
+// mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
 // A switch reconfigures every screen, and with several screens (a DisplayLink one among them) that moved the fullscreen window off the switched screen and back: each move
 // switched the screen back and then again, 18 times in a minute, until two of three screens lost their signal and the Dock and Finder stopped answering (LNPANDY/NX2Apple#1085).
@@ -209,6 +177,99 @@ static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window;
 static double g_match_switched, g_match_undone;   // when this host last switched a screen, when the screens last undid a switch (CACurrentMediaTime, 0 = never)
 static int g_match_bounces, g_match_bounced;   // switches in a row due soon after an undone one; the rate is left alone until fullscreen is left or the frame rate changes
 static int g_match_recheck;   // a delayed settle check is already scheduled on the main queue
+// HDR output (front.h front_layer_hdr, front_edr_poll; nvn_mtl.m, HDR output). The layer the present asks for, applied on the main thread. Both layers are labelled with the
+// colours their values are in, set here rather than left to Core Animation's default for the format (which gives BGRA8Unorm kCGColorSpaceSRGB on macOS 27.2.1, but none for a
+// new layer): SDR is BGRA8Unorm in kCGColorSpaceSRGB, the game's 8-bit sRGB bytes, colour-matched to the screen; HDR is RGBA16Float with extended range content and no EDR
+// metadata in kCGColorSpaceExtendedLinearSRGB, for both HDR routes: the present writes linear BT.709 values, which show as the SDR layer's bytes do, a PQ window's colours
+// outside BT.709 as the negative values the extended space carries (on screen, Display P3 red written so shows as Display P3 red). Neither is ever NULL: a layer without a
+// colour space is not colour-matched at all (CAMetalLayer.h), and its values would show in the panel's primaries, more saturated on a P3 screen. The
+// screen's headroom goes to the present: maximumPotentialExtendedDynamicRangeColorComponentValue, what the screen can show, and maximumExtendedDynamicRangeColorComponentValue, what
+// it shows now (above 1.0 only once a layer wants extended range content)
+void mtl_present_edr(float potential, float live);   // nvn_mtl.h
+static _Atomic int g_hdr_want;   // the mode the present asked for (front.h): 0 SDR, 1 HDR
+static int g_hdr_mode;   // main thread: the mode the layer has
+static void hdr_screen(NSScreen *screen) {   // main thread: the screen's headroom to the present
+    if (!screen) return;
+    mtl_present_edr((float)screen.maximumPotentialExtendedDynamicRangeColorComponentValue, (float)screen.maximumExtendedDynamicRangeColorComponentValue);
+}
+static void hdr_apply(void) {   // main thread
+    int m = g_hdr_want;
+    if (m == g_hdr_mode || !g_layer) return;
+    g_hdr_mode = m;
+    front_hdr_layer_apply(g_layer, m);
+    char b[96];
+    LOG("front end: %s, in %s", m ? "HDR layer (RGBA16Float, extended range, linear)" : "SDR layer (BGRA8Unorm)", front_hdr_space_name(g_layer.colorspace, b, sizeof b));
+    hdr_screen(g_win.screen);   // the live headroom, which changes once the layer wants extended range content
+    hdr_menu_log("layer");
+}
+void front_layer_hdr(int mode) { if (atomic_exchange(&g_hdr_want, mode) != mode) dispatch_async(dispatch_get_main_queue(), ^{ hdr_apply(); }); }
+// The Window menu's HDR submenu: Off, BT.2446, Game's HDR (DM_HDR 0, 1, 2), the running mode ticked, and Next HDR Mode (⌃⌘H) cycling through those that can be chosen.
+// A choice calls mtl_hdr_set_requested (atomic, no runtime setenv): the present and vi read it at use, so it takes effect on the next frame. Game's HDR is greyed out for a game
+// that cannot render HDR (mtl_hdr_game_native: its modules do not import nn::vi::QueryDisplayHdrStatus), and Game's HDR asked for runs and shows as BT.2446 there. BT.2446 and
+// Game's HDR are greyed out while the window's screen has no EDR headroom: the mode stays as chosen, the present shows SDR, and moving to an EDR screen resumes it. The state
+// is worked out again when the menu opens, for a key equivalent and on every screen change (AppKit asks validateMenuItem: then). The choice is kept as the launcher's saved
+// choice launcher.DM_HDR in the app's preferences domain (docs/frontends.md, Saved choices; Off, the tested default, removes it), so the next start begins in it
+int mtl_hdr_requested(void); void mtl_hdr_set_requested(int mode); int mtl_hdr_game_native(void);   // nvn_mtl.h
+int mtl_hdr_mode_shown(int requested, int game_native); int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr); int mtl_hdr_mode_next(int shown, int game_native, int screen_edr);
+static NSString *const k_hdr_titles[3] = {@"Off", @"BT.2446", @"Game's HDR"};
+static NSMenu *g_hdr_menu;
+static int hdr_screen_edr(void) { NSScreen *s = g_win.screen; return s && s.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0; }   // main thread
+static int hdr_listed(const char *list) {   // DM_HDR in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
+    const char *k = "DM_HDR"; size_t n = strlen(k);
+    for (const char *p = list; p && (p = strstr(p, k)); p += n) if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1;
+    return 0;
+}
+// the launcher's saved choice (dm/mac/launcher.c saved_choices), when the app's settings (Info.plist DMSettings) list this value of DM_HDR: the launcher ignores any other
+static void hdr_save_choice(int mode) {
+    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL; CFTypeRef values = NULL;
+    CFTypeRef rules = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMSettings")) : NULL;
+    for (CFIndex i = 0; rules && CFGetTypeID(rules) == CFArrayGetTypeID() && i < CFArrayGetCount(rules) && !values; i++) {
+        CFTypeRef r = CFArrayGetValueAtIndex(rules, i); CFTypeRef e = CFGetTypeID(r) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(r, CFSTR("env")) : NULL;
+        if (e && CFGetTypeID(e) == CFStringGetTypeID() && CFStringCompare(e, CFSTR("DM_HDR"), 0) == kCFCompareEqualTo) values = CFDictionaryGetValue(r, CFSTR("values"));
+    }
+    CFStringRef v = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), mode);
+    int listed = values && CFGetTypeID(values) == CFArrayGetTypeID() && CFArrayContainsValue(values, CFRangeMake(0, CFArrayGetCount(values)), v);
+    if (!dom || !listed) { LOG("front end: HDR %s for this run (the app's settings do not list it to keep)", k_hdr_titles[mode].UTF8String); CFRelease(v); return; }
+    CFPreferencesSetAppValue(CFSTR("launcher.DM_HDR"), mode ? v : NULL, dom); CFPreferencesAppSynchronize(dom); CFRelease(v);
+    if (hdr_listed(getenv("DM_ENV_FILE_KEYS")) || hdr_listed(getenv("DM_ENV_LAUNCH_KEYS")))
+        LOG("front end: HDR %s kept as the saved choice; the next start still takes DM_HDR from env.txt or its launch environment", k_hdr_titles[mode].UTF8String);
+    else LOG("front end: HDR %s kept as the saved choice for the next start", k_hdr_titles[mode].UTF8String);
+}
+static void hdr_menu_log(const char *why) {   // the menu's state, logged when it changes while an HDR mode is chosen (DM_HDR=0 logs nothing new)
+    if (!mtl_hdr_requested()) return;
+    static int last = -1; int nat = mtl_hdr_game_native(), edr = hdr_screen_edr(), shown = mtl_hdr_mode_shown(mtl_hdr_requested(), nat);
+    int key = shown | nat << 2 | edr << 3;
+    if (key == last) return;
+    last = key;
+    LOG("front end: HDR menu (%s): %s ticked; Game's HDR %s, the HDR modes %s", why, k_hdr_titles[shown].UTF8String, nat ? "offered" : "greyed out (the game does not import nn::vi::QueryDisplayHdrStatus)",
+        edr ? "offered (the screen has EDR headroom)" : "greyed out (the screen has no EDR headroom; the mode is kept)");
+}
+static void hdr_choose(int mode, const char *how) {
+    mtl_hdr_set_requested(mode);
+    LOG("front end: HDR %s (%s): DM_HDR=%d", k_hdr_titles[mode].UTF8String, how, mode);
+    hdr_save_choice(mode); hdr_menu_log(how); [g_hdr_menu update];
+}
+@interface DmHdrMenu : NSObject <NSMenuDelegate, NSMenuItemValidation>
+@end
+@implementation DmHdrMenu
+- (void)pick:(NSMenuItem *)item { int m = (int)item.tag; if (m != mtl_hdr_mode_shown(mtl_hdr_requested(), mtl_hdr_game_native()) || m != mtl_hdr_requested()) hdr_choose(m, "menu"); }
+- (void)cycle:(id)sender {
+    (void)sender; int nat = mtl_hdr_game_native(), edr = hdr_screen_edr(), shown = mtl_hdr_mode_shown(mtl_hdr_requested(), nat), next = mtl_hdr_mode_next(shown, nat, edr);
+    if (edr && next != shown) hdr_choose(next, "⌃⌘H");   // not on a screen without EDR: the chosen mode is kept for the next EDR screen
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    int nat = mtl_hdr_game_native(), edr = hdr_screen_edr(), shown = mtl_hdr_mode_shown(mtl_hdr_requested(), nat);
+    if (item.action == @selector(cycle:)) return edr && mtl_hdr_mode_next(shown, nat, edr) != shown;
+    item.state = item.tag == shown ? NSControlStateValueOn : NSControlStateValueOff;
+    return mtl_hdr_mode_allowed((int)item.tag, nat, edr);
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu { (void)menu; hdr_menu_log("opened"); }
+@end
+static void hdr_menu_screen(void) { if (!g_hdr_menu) return; [g_hdr_menu update]; hdr_menu_log("screen"); }   // main thread: a screen change
+void front_edr_poll(void) {
+    static _Atomic int pending; if (atomic_exchange(&pending, 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&pending, 0); hdr_screen(g_win.screen); });
+}
 static double mode_hz(CGDisplayModeRef m) { double hz = CGDisplayModeGetRefreshRate(m); return hz > 0 ? hz : 0; }   // 0 = not known (older built-in screens report none)
 static int hz_multiple(double hz, int fps) { double k = round(hz / fps); return k >= 1 && fabs(hz / fps - k) < 0.01; }   // 59.94 Hz counts as 60
 static CGError screen_set_mode(CGDirectDisplayID id, CGDisplayModeRef m) {   // for this app only (kCGConfigureForAppOnly)
@@ -230,11 +291,19 @@ static void screen_match_restore(int on_it, int undone) {   // main thread: the 
 }
 static void screen_match_apply(void);
 static void screen_match_once(void) {   // screen_match_apply's work, never entered twice at once
-    static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = e && !strcmp(e, "0"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
+    static int match = -1;
+    if (match < 0) {
+        match = front_mac_screen_match_mode(getenv("DM_SCREEN_MATCH"));
+        if (match == FRONT_MAC_MATCH_OFF) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)");
+        if (match == FRONT_MAC_MATCH_FIXED) LOG("front end: a variable-refresh screen goes to a fixed-rate mode in fullscreen too (DM_SCREEN_MATCH=1)");
+    }
+    int off = match == FRONT_MAC_MATCH_OFF;
     NSScreen *scr = g_win.screen; int want = g_match_want, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id, full);
     static int last_want;
+    static CGDirectDisplayID kept_id; static int kept_hz;
+    if (!full) { kept_id = kCGNullDirectDisplay; kept_hz = 0; }
     if (!full || want != last_want) {   // left fullscreen, or a new frame rate: the switches before do not count
         if (g_match_bounced && full) LOG("front end: the screen's rate is matched again for %d fps", want);
         last_want = want; g_match_undone = 0; g_match_bounces = 0; g_match_bounced = 0;
@@ -282,7 +351,12 @@ static void screen_match_once(void) {   // screen_match_apply's work, never ente
         if (vrr && (CGDisplayModeGetIODisplayModeID(m) == cur_id || (hz > 0 && fabs(r - hz) < 0.5))) continue;
         if (hz_multiple(r, want) && r > pick_hz) { pick = m; pick_hz = r; }
     }
-    if (!pick && vrr && (hz <= 0 || hz_multiple(hz, want))) LOG("front end: variable-refresh screen at %.0f Hz has no fixed-rate mode of this size at a multiple of %d Hz: it keeps its rate", hz, want);
+    if (front_mac_keep_vrr(match, vrr, want, (int)round(pick_hz), mtl_link_vrr_120_hz(g_screen_fps))) {
+        if (kept_id != id || kept_hz != g_screen_fps) {
+            kept_id = id; kept_hz = g_screen_fps;
+            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen: the 120 Hz display link paces it (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
+        }
+    } else if (!pick && vrr && (hz <= 0 || hz_multiple(hz, want))) LOG("front end: variable-refresh screen at %.0f Hz has no fixed-rate mode of this size at a multiple of %d Hz: it keeps its rate", hz, want);
     else if (!pick) LOG("front end: screen at %.0f Hz has no mode of this size at a multiple of %d Hz: frames are paced on the nearest refreshes", hz, want);
     else if ((g_match_bounces = g_match_undone > 0 && CACurrentMediaTime() - g_match_undone < MATCH_SETTLE_S ? g_match_bounces + 1 : 0) >= MATCH_BOUNCES) {
         g_match_bounced = 1;
@@ -939,6 +1013,11 @@ static void direct_touch_cancel(void) { [g_direct_touch cancelContacts]; }
 
 @interface DmGameView : NSView @end
 @implementation DmGameView
+- (void)toggleStickMotion:(NSMenuItem *)sender {
+    int enabled = !dm_stick_motion_enabled();
+    dm_stick_motion_set(enabled);
+    sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
 - (void)showDesktopHelp:(id)sender { (void)sender; desktop_show_help(); }
 - (void)releaseMouseCapture:(id)sender { (void)sender; mouse_capture_end(); }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return mouse_camera_capture_enabled(); }
@@ -1873,6 +1952,7 @@ void front_run(void (*guest)(void)) {
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
         win.title = @(dm_profile()->name);   // the game profile's name (game name label)
+        win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)
         // Fullscreen: without FullScreenPrimary the green button only zooms the window. The present path already scales
         // the game picture to fit the drawable with black bars around it, so fullscreen keeps the game's aspect ratio.
         win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
@@ -1894,37 +1974,15 @@ void front_run(void (*guest)(void)) {
             setenv("DM_PRESENT_UPSCALE", g_metalfx_4k ? "metalfx" : "off", 1);
             LOG("front end: 4K MetalFX %s", g_metalfx_4k ? "enabled" : "unavailable on this GPU");
         }
-        g_hdr_kind = hdr_kind_env();
-        g_layer.pixelFormat = g_hdr_kind ? hdr_layer_format() : MTLPixelFormatBGRA8Unorm;
-        if (g_hdr_kind) {   // DM_HDR_PRESENT=1: an EDR layer in the colorspace of DM_HDR_PRESENT_KIND (front.h front_hdr_present)
-            g_layer.wantsExtendedDynamicRangeContent = YES;
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(g_hdr_kind == FRONT_HDR_PQ ? kCGColorSpaceITUR_2100_PQ : kCGColorSpaceExtendedLinearSRGB);
-            g_layer.colorspace = cs; CGColorSpaceRelease(cs);
-            // Opaque: the present covers every pixel (the picture, black bars around it) and writes alpha 1, so the compositor need not blend the HDR layer over the window
-            // behind it, and may show it straight on the display in fullscreen. The SDR layer keeps its default
-            g_layer.opaque = YES;
-            LOG("front end: HDR present (DM_HDR_PRESENT=1): %s EDR layer, %s, paper white %.0f nits", g_layer.pixelFormat == MTLPixelFormatRGB10A2Unorm ? "RGB10A2Unorm" : "RGBA16Float",
-                g_hdr_kind == FRONT_HDR_PQ ? "BT.2100 PQ (DM_HDR_PRESENT_KIND=pq)" : "extended linear sRGB (DM_HDR_PRESENT_KIND=scrgb)", front_hdr_paper_white());
-            hdr_metadata_apply(hdr_max_env() >= 0 ? hdr_max_env() : 1000);
-        }
+        front_hdr_layer_apply(g_layer, 0);   // the game's sRGB bytes, labelled as such rather than by the format's default
         g_layer.contentsScale = win.backingScaleFactor;
+        const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
+        int want_fs = fs && strcmp(fs, "0");
+        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         // Apple's HUD over the game (frame rate, frame and GPU time, memory): front_hud_env turns it on before the first device. The layer's developerHUDProperties
         // stay unset: mode=default forces this layer's HUD on, so the Metal HUD menu's Hide HUD left it on screen
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
-        // HDR in fullscreen (DM_HDR_COMPOSITE, on by default with DM_HDR_PRESENT): macOS may show a lone fullscreen layer straight on the display, and there the HDR layer
-        // showed corruption that came and went (Mario Kart World 1.8.0, M4 Max, XDR display) and stopped whenever a screenshot made WindowServer composite. A 2x2-point
-        // near-transparent black sublayer in the bottom-left corner (over the black bars) keeps the window composited; 0 leaves the layer alone
-        if (g_hdr_kind) {
-            const char *e = getenv("DM_HDR_COMPOSITE"); int comp = !e || atoi(e) != 0;
-            if (comp) {
-                CALayer *keep = [CALayer layer]; keep.frame = CGRectMake(0, 0, 2, 2); keep.opaque = NO;
-                CGColorRef c = CGColorCreateGenericGray(0, 0.004); keep.backgroundColor = c; CGColorRelease(c);
-                keep.autoresizingMask = kCALayerMaxXMargin | kCALayerMaxYMargin;
-                [g_layer addSublayer:keep];
-            }
-            LOG("front end: HDR layer %s (DM_HDR_COMPOSITE=%d)", comp ? "kept composited by a 2x2 sublayer" : "may go direct to the display in fullscreen", comp);
-        }
         [win center];
         // DM_SCREEN=<NSScreenNumber>: the launcher's display. Moved before the window is shown and before any fullscreen request, so DM_FULLSCREEN enters fullscreen there
         const char *want_scr = getenv("DM_SCREEN");
@@ -1939,6 +1997,7 @@ void front_run(void (*guest)(void)) {
         }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
+        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
         desktop_configure();
         win.acceptsMouseMovedEvents = YES;
@@ -1949,9 +2008,13 @@ void front_run(void (*guest)(void)) {
         // another app's window macOS fires its display link about once a second: Breath of the Wild stepped up to 3 vsyncs at boot and never came back (20 fps runs).
         // DM_WINDOW_TOP=1 orders it in front without activation and keeps it above other apps' windows; the log names every change of the window's visibility either way
         if (getenv("DM_WINDOW_TOP") && atoi(getenv("DM_WINDOW_TOP"))) { win.level = NSFloatingWindowLevel; [win orderFrontRegardless]; LOG("front end: window kept in front (DM_WINDOW_TOP)"); }
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification object:win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-            (void)n; static int vis = -1; int v = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; if (v == vis) return; vis = v;
-            if (v) { dm_fstep_settle(); LOG("front end: window visible"); } else LOG("front end: window covered (its display link fires about once a second: frame times measure nothing)"); }];
+        // Covered, the display link would pace the game at that rate (Star Fox: 333 ms frames while the player typed in another app), so the present thread paces presents by the
+        // host's clock until the window is visible again (nvn_mtl.m link_sync). The state is read once more a second after opening: a window that opens behind another and stays
+        // there may send no change (a second, not at once, to leave the window server time to place it)
+        void (^occl)(void) = ^{ static int vis = -1; int v = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; if (v == vis) return; vis = v; g_window_covered = !v;
+            if (v) { dm_fstep_settle(); LOG("front end: window visible"); } else LOG("front end: window covered (its display link fires about once a second: presents follow the host's clock until it is visible)"); };
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification object:win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; occl(); }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), occl);
         // Main menu: AppKit runs ⌘ shortcuts only through menu items, so ⌘Q quits and ⌃⌘F toggles fullscreen from here (AppKit shows the item as Globe-F and keeps ⌃⌘F as a hidden twin)
         NSMenu *bar = [NSMenu new], *app = [NSMenu new], *wm = [[NSMenu alloc] initWithTitle:@"Window"];
         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
@@ -1972,10 +2035,26 @@ void front_run(void (*guest)(void)) {
             dispatch_async(dispatch_get_main_queue(), ^{ [g_cheats_menu showPanel:nil]; });
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
         [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
+            static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
+            NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;
+            for (int i = 0; i < 3; i++) { NSMenuItem *it = [hm addItemWithTitle:k_hdr_titles[i] action:@selector(pick:) keyEquivalent:@""]; it.tag = i; it.target = hdrm; }
+            [hm addItem:[NSMenuItem separatorItem]];
+            NSMenuItem *cy = [hm addItemWithTitle:@"Next HDR Mode" action:@selector(cycle:) keyEquivalent:@"h"];
+            cy.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand; cy.target = hdrm;
+            [wm addItem:[NSMenuItem separatorItem]];
+            [[wm addItemWithTitle:@"HDR" action:nil keyEquivalent:@""] setSubmenu:hm];
+            g_hdr_menu = hm;
+        }
+        NSMenu *controls = [[NSMenu alloc] initWithTitle:@"Controls"];
+        NSMenuItem *stickMotion = [controls addItemWithTitle:@"Right Stick Motion" action:@selector(toggleStickMotion:) keyEquivalent:@"g"];
+        stickMotion.target = v;
+        stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         [[bar addItemWithTitle:@"Controllers" action:nil keyEquivalent:@""] setSubmenu:front_controllers_menu()];
         NSApp.mainMenu = bar;
-        const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
-        if (fs && strcmp(fs, "0")) {
+        if (want_fs) {
             g_fs_asked = CACurrentMediaTime(); g_fs_starting = 1;   // front_screen_settling: the display link waits for fullscreen
             // A game opened from a fullscreen app starts while macOS leaves that Space. Wait for activation and for the window to reach the active Space before asking for fullscreen
             // (whichever happens last), and repeat a refused startup request once. Only a request made here owns a retry; a later player request must never restart startup handling
@@ -1988,7 +2067,7 @@ void front_run(void (*guest)(void)) {
                 if (!entering) return;
                 entering = 0;
                 LOG("front end: fullscreen was refused (app active %d, window on the active Space %d)%s", NSApp.isActive, win.isOnActiveSpace, retried ? "" : ", asking once more");
-                if (retried) { g_fs_starting = 0; return; }
+                if (retried) { g_fs_starting = 0; layer_opaque_sync(win.screen, 0); return; }
                 retried = 1; want = 1; dispatch_async(dispatch_get_main_queue(), enter); };
             [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; enter(); }];
             [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; enter(); }];
@@ -2051,14 +2130,14 @@ void front_run(void (*guest)(void)) {
         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); dm_fstep_settle(); }];
-        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); }];
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
         // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
         // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
-        for (NSNotificationName nm in @[NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification])
-            [nc addObserverForName:nm object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
         [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; direct_touch_cancel(); mouse_capture_end(); }];
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged handler:^NSEvent *(NSEvent *e) { mouse_capture_motion(e); return e; }];
         // DM_FOCUS_KEEP=1 (scripts/regress.py): the game stays in focus while its window is up, whichever app is active. Tears of the Kingdom stops presenting out of focus, so

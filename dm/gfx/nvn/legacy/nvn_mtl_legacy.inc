@@ -1567,6 +1567,17 @@ double mtl_gpu_ms(uint64_t f) {
     if (atomic_load(&g_gpu[k].frame) != f || atomic_load(&g_gpu[k].pending)) return -1;
     return atomic_load(&g_gpu[k].ns) / 1e6;
 }
+int mtl_gpu_done(uint64_t frame, uint64_t *end_ns) {
+    unsigned k = frame % GRING;
+    if (atomic_load(&g_gpu[k].frame) != frame) return -1;
+    int pending = atomic_load(&g_gpu[k].pending);
+    uint64_t end = atomic_load(&g_gpu[k].t1);
+    if (atomic_load(&g_gpu[k].frame) != frame) return -1;
+    if (pending) return 0;
+    if (!frame && !end && !atomic_load(&g_gpu[k].t0)) return -1;
+    *end_ns = end;
+    return 1;
+}
 int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1) {
     unsigned k = f % GRING;
     if (atomic_load(&g_gpu[k].frame) != f || atomic_load(&g_gpu[k].pending)) return 0;

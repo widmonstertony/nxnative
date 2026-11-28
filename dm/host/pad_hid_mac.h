@@ -6,6 +6,9 @@
 // seconds for a GCController of its name; without one it is read as HID, and given back if that GCController connects later. Microsoft's, Sony's and Nintendo's pads
 // (hidpad_gc_native) are trusted without the wait only for physical devices: GameController supports them itself, under names that need not be their HID product strings.
 // A virtual device can reuse those vendors without GameController publishing it (Steam Link, GitHub issue #2465), so it needs the same usable-controller check and wait.
+// Each device is opened and scheduled on its own (kIOHIDManagerOptionIndependentDevices, hidpad_open) only when read or monitored for twins, never globally via
+// IOHIDManagerOpen, which fails as a whole when any single matched device is refused (e.g. kIOReturnNotPermitted on a composite keyboard/mouse device without Input
+// Monitoring, or kIOReturnExclusiveAccess when another app seized it).
 // DM_HID_PADS=0 turns this off.
 // Identical pads (GitHub issue #1218): GameController can list fewer pads of one model than IOKit has; two Switch Pro Controllers over USB are listed as one (their USB serial
 // numbers match, which may be why; over Bluetooth both are listed). So a device GameController reads is kept, unread, in g_hidpads_gc, to count each model's pads. When IOKit
@@ -27,6 +30,7 @@
 // later (a wake) is read from it again and asked again.
 #pragma once
 #import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hidsystem/IOHIDLib.h>   // IOHIDCheckAccess
 #import <GameController/GameController.h>
 #import <GameController/GCSyntheticDeviceKeys.h>
 #include <os/lock.h>
@@ -80,22 +84,45 @@ static int hidpad_player(const hid_pad *d);   // controllers_mac.m: its player, 
 static int hidpad_is_pro(const hid_pad *d) { return d->vid == 0x057e && d->pid == 0x2009; }
 // Whether its buttons and sticks come from report 0x30 (pro_m, pro_s) rather than its elements (st): a twin Pro Controller, or a pad of Nintendo's protocol in full mode
 static int hidpad_full(const hid_pad *d) { return (d->twin && hidpad_is_pro(d)) || d->full; }
+enum { HIDPAD_COL_PAD = 1, HIDPAD_COL_OTHER = 2, HIDPAD_COL_CONSUMER = 4 };
+// Ancestor collections of an element: GamePad / Joystick / MultiAxisController vs Mouse / Keyboard / Keypad vs Consumer Control.
+// Physical Pointer collections are not marked OTHER because standard HID gamepad descriptors group absolute sticks under Usage (Pointer).
+static int hidpad_collection_flags(IOHIDElementRef e) {
+    int f = 0;
+    for (IOHIDElementRef p = IOHIDElementGetParent(e); p; p = IOHIDElementGetParent(p)) {
+        uint32_t page = IOHIDElementGetUsagePage(p), usage = IOHIDElementGetUsage(p);
+        if (page == kHIDPage_GenericDesktop) {
+            if (usage == kHIDUsage_GD_GamePad || usage == kHIDUsage_GD_Joystick || usage == kHIDUsage_GD_MultiAxisController) f |= HIDPAD_COL_PAD;
+            else if (usage == kHIDUsage_GD_Mouse || usage == kHIDUsage_GD_Keyboard || usage == kHIDUsage_GD_Keypad) f |= HIDPAD_COL_OTHER;
+        } else if (page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ConsumerControl) f |= HIDPAD_COL_CONSUMER;
+    }
+    return f;
+}
+static int hidpad_skip_collection(int col) { return (col & HIDPAD_COL_OTHER) && !(col & HIDPAD_COL_PAD); }
+static int hidpad_accept_consumer(int col) { return (col & HIDPAD_COL_PAD) || !(col & HIDPAD_COL_CONSUMER); }
 static void hidpad_value(void *ctx, IOReturn result, void *sender, IOHIDValueRef v) {
     (void)sender;
     hid_pad *d = ctx; if (result != kIOReturnSuccess || d->full) return;   // full: report 0x3F's elements are not sent any more
     IOHIDElementRef e = IOHIDValueGetElement(v);
+    int col = hidpad_collection_flags(e);
+    if (hidpad_skip_collection(col)) return;
     uint32_t page = IOHIDElementGetUsagePage(e), usage = IOHIDElementGetUsage(e);
     CFIndex x = IOHIDValueGetIntegerValue(v), min = IOHIDElementGetLogicalMin(e), max = IOHIDElementGetLogicalMax(e);
     if (page == kHIDPage_Button && usage >= 1 && usage <= 32) {
         uint32_t bit = 1u << (usage - 1), was = d->st.buttons & bit;
         d->st.buttons = x ? d->st.buttons | bit : d->st.buttons & ~bit;
         if (g_hidpad_log && x && !was) LOG("[hid] %s: button usage %u", d->name, usage);
+    } else if (page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ACBack && hidpad_accept_consumer(col)) {
+        uint8_t was = d->st.ac_back;
+        d->st.ac_back = x != 0;
+        if (g_hidpad_log && x && !was) LOG("[hid] %s: consumer AC Back (0x%x)", d->name, usage);
     } else if (page == kHIDPage_GenericDesktop && usage == kHIDUsage_GD_Hatswitch) {
         d->st.hat = pad_hid_hat(x, min, max);
     } else {
+        if (IOHIDElementIsRelative(e)) return;
         int a = pad_hid_axis_of(page, usage); if (a < 0) return;
         a = pad_hid_axis_for(d->st.layout, a);
-        float n = pad_hid_norm(x, min, max);
+        float n = pad_hid_norm_bits(x, min, max, IOHIDElementGetReportSize(e));
         d->st.axis[a] = d->st.layout == PAD_HID_NINTENDO ? pad_hid_raw_axis(&d->st, a, n) : n;
     }
     hidpad_read(d);
@@ -286,7 +313,16 @@ static int hidpad_same_model(const hid_pad *a, const hid_pad *b) { return a->vid
 static int hidpad_open(hid_pad *d) {
     if (d->opened) return 1;
     IOReturn r = IOHIDDeviceOpen(d->hid, kIOHIDOptionsTypeNone);
-    if (r != kIOReturnSuccess) { LOG("[RED] HID gamepad '%s': cannot open device (0x%x)", d->name, r); return 0; }
+    if (r == kIOReturnNotPermitted) {
+        IOHIDAccessType access = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
+        LOG("[RED] HID gamepad '%s': Input Monitoring required (%s); other controllers remain available", d->name,
+            access == kIOHIDAccessTypeDenied ? "off for this game" : "device refused access");
+        return 0;
+    }
+    if (r != kIOReturnSuccess) {
+        LOG("[RED] HID gamepad '%s': cannot open device (0x%x)", d->name, r);
+        return 0;
+    }
     d->opened = 1;
     return 1;
 }
@@ -299,6 +335,7 @@ static void hidpad_stop(hid_pad *d) {
     if (!d->opened) return;
     IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
     IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, NULL, NULL);
+    if (g_hidpad_out) dispatch_sync(g_hidpad_out, ^{});   // finish output reports before closing this HID handle
     if (d->opened == 2) IOHIDDeviceUnscheduleFromRunLoop(d->hid, CFRunLoopGetMain(), kCFRunLoopCommonModes);
     IOHIDDeviceClose(d->hid, kIOHIDOptionsTypeNone); d->opened = 0;
 }
@@ -323,7 +360,10 @@ static void hidpad_sync_listeners(const hid_pad *model) {
         if (many) hidpad_listen(o); else hidpad_stop(o);
     }
 }
-static void hidpad_drop(hid_pad *d) { hidpad_stop(d); CFRelease(d->hid); free(d); }
+static void hidpad_drop(hid_pad *d) {
+    hidpad_stop(d);
+    CFRelease(d->hid); free(d);
+}
 static void hidpad_keep_gc(hid_pad *d) {
     hidpad_stop(d); d->twin = d->twin_want = 0; d->proto = d->talks = d->full = d->steps = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_sync_listeners(d);
     hidpad_rumble_sync();
@@ -351,8 +391,8 @@ static void hidpad_use(hid_pad *d) {
         if (!d->proto) LOG("controller '%s' (HID, %04x:%04x): buttons in Nintendo's report 0x3F: read with its numbering", d->name, d->vid, d->pid);
     } else if (d->st.layout == PAD_HID_X360)
         LOG("controller '%s' (HID, %04x:%04x): Xbox 360 layout (Z / Rz triggers, Rx / Ry right stick)", d->name, d->vid, d->pid);
-    else if (d->st.layout == PAD_HID_TAIKO)
-        LOG("controller '%s' (HID, %04x:%04x): HORI Taiko Drum layout (1 Y, 2 B, 3 A, 4 X)", d->name, d->vid, d->pid);
+    else if (d->st.layout == PAD_HID_SWITCH_WIRED)
+        LOG("controller '%s' (HID, %04x:%04x): Switch wired HID layout (1 Y, 2 B, 3 A, 4 X)", d->name, d->vid, d->pid);
     else if (d->vid != PAD_HID_DEFAULT_VENDOR && !getenv("DM_HID_MAP"))
         LOG("controller '%s' (HID, %04x:%04x): buttons use 8BitDo's numbering; if they are in the wrong places, DM_HID_LOG=1 logs each button's number for a DM_HID_MAP", d->name, d->vid, d->pid);
 }
@@ -376,8 +416,12 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     NSArray *els = CFBridgingRelease(IOHIDDeviceCopyMatchingElements(hid, NULL, kIOHIDOptionsTypeNone));
     uint8_t has[PH_AXES] = {0};
     for (id o in els) {
-        IOHIDElementRef e = (__bridge IOHIDElementRef)o; uint32_t page = IOHIDElementGetUsagePage(e);
-        int a = pad_hid_axis_of(page, IOHIDElementGetUsage(e)); if (a >= 0) has[a] = 1;
+        IOHIDElementRef e = (__bridge IOHIDElementRef)o;
+        if (hidpad_skip_collection(hidpad_collection_flags(e))) continue;
+        uint32_t page = IOHIDElementGetUsagePage(e);
+        if (!IOHIDElementIsRelative(e)) {
+            int a = pad_hid_axis_of(page, IOHIDElementGetUsage(e)); if (a >= 0) has[a] = 1;
+        }
         d->nin |= pad_hid_nin_bit(IOHIDElementGetType(e) == kIOHIDElementTypeOutput, IOHIDElementGetReportID(e), page);
     }
     enum pad_hid_layout layout = pad_hid_layout_for(d->nin, d->vid, d->pid, has);
@@ -392,6 +436,7 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HIDPAD_GC_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         hid_pad *w = hidpad_unlink(&g_hidpads_waiting, hid); if (!w) return;   // removed meanwhile
         if (hidpad_gc_listed(w->name)) { hidpad_keep_gc(w); hidpad_models_changed(); return; }
+        if (!hidpad_open(w)) { hidpad_drop(w); return; }
         LOG("controller '%s' (HID, %04x:%04x): GameController says it lists it but has not after %g s, so it is read as HID", w->name, w->vid, w->pid, HIDPAD_GC_WAIT);
         hidpad_use(w);
     });
@@ -509,7 +554,8 @@ static void hidpad_twins_take(GCController *gone) {
             if (!at || l < loc) { at = link; loc = l; }
         }
         if (!at) return;
-        hid_pad *d = *at; *at = d->next; int read, n = hidpad_model_count(d, now_ns(), &read, NULL);
+        hid_pad *d = *at; *at = d->next;
+        int read, n = hidpad_model_count(d, now_ns(), &read, NULL);
         int pro = hidpad_is_pro(d);
         LOG("[hid] '%s' (%04x:%04x) at USB location 0x%lx, %s, registry entry 0x%llx: GameController lists %d of %d pads of this model: read here, from its %s", d->name, d->vid, d->pid, loc,
             hidpad_transport(d), (unsigned long long)hidpad_entry(d->hid), hidpad_gc_count(d, gone), n + 1, pro ? "report 0x30" : "HID elements");
@@ -546,11 +592,5 @@ static void hidpad_start(void) {
         @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009}]);   // the Pro Controller, whatever usage it declares, so that identical ones are counted
     IOHIDManagerRegisterDeviceMatchingCallback(g_hidpad_manager, hidpad_found, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(g_hidpad_manager, hidpad_removed, NULL);
-    IOHIDManagerScheduleWithRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-    IOReturn r = IOHIDManagerOpen(g_hidpad_manager, kIOHIDOptionsTypeNone);   // independent and nonexclusive: GameController and other apps keep their devices; output reports: a twin Pro Controller's calibration read, Nintendo's protocol's subcommands and rumble
-    if (r != kIOReturnSuccess) {
-        LOG("[RED] HID gamepads: cannot open HID (0x%x); only GameController controllers are read", r);
-        IOHIDManagerUnscheduleFromRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);
-        CFRelease(g_hidpad_manager); g_hidpad_manager = NULL;
-    }
+    IOHIDManagerScheduleWithRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);   // independent devices: hidpad_open opens and schedules each device on its own
 }

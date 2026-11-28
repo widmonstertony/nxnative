@@ -13,6 +13,7 @@ typedef struct joycon_pad {
     IOHIDDeviceRef hid;
     joycon_state st;
     pro_motion motion;
+    int motion_live;
     joycon_rest rest;
     joycon_hold hold;
     uint8_t subcmd_seq;
@@ -137,7 +138,7 @@ static void joycon_report(void *ctx, IOReturn result, void *sender, IOHIDReportT
     if (!joycon_decode_0x30(&d->st, rep, (size_t)len)) return;
     joycon_read(d);
     joycon_read_motion(d, rep, (size_t)len);
-    if (!d->motion.live && (++d->imu_retry % 60) == 1) joycon_enable_imu(d);
+    if (!d->motion_live && (++d->imu_retry % 60) == 1) joycon_enable_imu(d);
     if (d->st.home != was_home) joycon_home_changed();
     joycon_check_gesture(d, now_ns());
 }

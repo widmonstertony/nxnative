@@ -242,6 +242,8 @@ static BOOL pad_force_full(void) { return pad_env_on("DM_PAD_FORCE_FULL"); }
 static BOOL pad_keep_touch(void) { return pad_env_on("DM_PAD_KEEP_TOUCH"); }
 
 @interface DmGamepad : UIView
+- (int)padLayout;
+- (void)setPadLayout:(int)layout;
 - (void)mouseMotionX:(float)dx y:(float)dy raw:(BOOL)raw;
 - (void)updateSkillFaceLayout;
 @end
@@ -449,7 +451,11 @@ static BOOL fullOnly(int b) { return b == B_LS || b == B_RS; }   // stick clicks
     [CATransaction commit];
 }
 - (void)nextLayout {   // 2D → 3D (→ Tap in handheld mode) → 2D: release every touch first (no key stays held), save, lay out again
-    int l = pad_force_full() ? 1 : _tap ? 0 : _full ? (dm_opmode() == 0 ? 2 : 0) : 1;
+    [self setPadLayout:_tap ? 0 : _full ? (dm_opmode() == 0 ? 2 : 0) : 1];
+}
+- (int)padLayout { return _tap ? 2 : _full ? 1 : 0; }
+- (void)setPadLayout:(int)layout {
+    int l = pad_force_full() ? 1 : layout;
     [self reset];
     _full = l == 1; _tap = l == 2;
     [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:dm_layout_preference_key()];
@@ -972,6 +978,10 @@ static void pad_unbind(id device) {
 static void pad_bind(GCController *c, int p) {
     if ([g_pad_bindings objectForKey:c]) return;
     NSMutableArray<dispatch_block_t> *undo = [NSMutableArray array];
+    GCControllerPlayerIndex previousPlayer = c.playerIndex;
+    dm_pad_lights(c, p);
+    GCControllerPlayerIndex assignedPlayer = c.playerIndex;
+    [undo addObject:^{ if (c.playerIndex == assignedPlayer) c.playerIndex = previousPlayer; }];
     uint64_t session = pad_session();
     PAD_OWN_HANDLER(undo, c.extendedGamepad, valueChangedHandler, ^(GCExtendedGamepad *g, GCControllerElement *el) {
         (void)el; pad_on_main(session, ^{ read_pad(g); });
@@ -1004,11 +1014,13 @@ static void pad_unbind_controller(GCController *c, int p) {
 }
 #else
 static void pad_bind(GCController *c, int p) {
+    dm_pad_lights(c, p);
     for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
     c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *g, GCControllerElement *el) { (void)el; read_pad(g); };
     dm_motion_attach(c, p);
 }
 static void pad_unbind_controller(GCController *c, int p) {
+    dm_pad_lights(c, -1);
     c.extendedGamepad.valueChangedHandler = nil;
     dm_motion_detach(c, p);
 }
@@ -1120,6 +1132,12 @@ static BOOL pads_slotted(GCController *gone) {
     if (changed) [self reset];
 }
 @end
+
+int dm_pad_layout(void) { return [g_view padLayout]; }
+bool dm_pad_layout_offered(int layout) {
+    return pad_force_full() ? layout == 1 : layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0);
+}
+void dm_pad_layout_set(int layout) { if (dm_pad_layout_offered(layout)) [g_view setPadLayout:layout]; }
 
 UIView *dm_gamepad_view(CGRect frame) {
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)

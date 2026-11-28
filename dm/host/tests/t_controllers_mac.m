@@ -127,6 +127,7 @@ static IOReturn test_hid_set_report(IOHIDDeviceRef device, IOHIDReportType type,
 #define IOHIDValueGetIntegerValue test_value_integer
 #define IOHIDDeviceCopyMatchingElements test_hid_elements
 #define IOHIDElementGetType test_element_type
+#define IOHIDElementGetParent(e) ((__bridge IOHIDElementRef)((__bridge NSDictionary *)(e))[@"parentElement"])
 #define IOHIDElementGetReportID test_element_report
 #define IOHIDElementGetReportSize test_element_size
 #define IOHIDElementGetReportCount test_element_count

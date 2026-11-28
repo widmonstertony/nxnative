@@ -12,6 +12,7 @@
 // UE_FIXED_RATE_PTR / _FIELD / _FLAG): DRAGON BALL: Sparking! ZERO's battles and Pikmin 4. It is written only while the object's bUseFixedFrameRate is set (_FLAG), so an engine stepping by
 // the time that passed is left as it is
 #include "hle.h"
+#include "frame_limit.h"
 #include <mach/mach.h>
 
 // What a field holds: the frame rate as a float, double or int32, vsyncs per frame (60 / frame rate) as an int32, or the frame time in milliseconds as a float. Copies: consecutive copies of the
@@ -48,7 +49,7 @@ static const lock_t k_locks[] = {
     { "799d1061182c1302e08e706b84ce76e5", "Criterion 3D game step", 0xeffc60, 0x50, SECS_F32, 1, 0 },
 };
 #define NLOCKS ((int)(sizeof k_locks / sizeof k_locks[0]))
-#define MAX_LOCKS (NLOCKS + 8)   // target, Monolith, four Unreal rows, Unity targetFrameRate, Frostbite frame regulator
+#define MAX_LOCKS (NLOCKS + 10)   // target, Monolith, four Unreal rows, three Unity rows, Frostbite frame regulator
 
 static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
 
@@ -235,12 +236,12 @@ static void fb_tick(int target, const char *src) {
     }
 }
 
-// The row of a target frame rate the game steps by, at the place the rewriter found (dm/tools/fps_target.py; main's fixups FPS_TARGET_PTR, FPS_TARGET_FIELD): an int32 frame rate in the
-// object a global points to, which the game's readers divide 60.0 by to step it, and which the game sets to 30 or 60 itself. Fire Emblem Fortune's Weave's gxc graphics object holds it
-// (+0x1dc; its present asks for interval 60 / target), so at 60 the game asks for interval 1 and steps by 1.0 a frame. 0 rows: not found in this main
+// The rewriter found either the integer rate the game steps by or RE Engine's
+// floating-point MaxFps. RE Engine keeps its separate base rate as a time unit.
 static int target_row(const module_t *m, lock_t *out) {
     if (!m->fps_target_ptr) return 0;
-    *out = (lock_t){ "", "target frame rate", m->fps_target_ptr, m->fps_target_field, FPS_I32, 1, 0 };
+    *out = (lock_t){ "", m->fps_target_f32 ? "RE Engine MaxFps" : "target frame rate", m->fps_target_ptr, m->fps_target_field,
+        m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };
     return 1;
 }
 
@@ -276,7 +277,7 @@ static void unity_vsync_tick(int target, const char *src) {
     if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
 }
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
+static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
@@ -295,6 +296,12 @@ static void lock_find(void) {
             unity_tfr = (lock_t){ "", "Unity Application.targetFrameRate", 0, (uint32_t)g_mod[i].unity_target_fps, FPS_I32, 1, 0 };
             if (!dup) { rows[nrow++] = &unity_tfr; base = g_mod[i].base; }
         }
+        if (g_mod[i].unity_nvn_count && g_mod[i].unity_nvn_period) {
+            // The NVN device caches both values in SetVSyncCount. The main thread uses the period to wait for the next vblank.
+            unity_nvn[0] = (lock_t){ "", "Unity NVN vSyncCount", 0, g_mod[i].unity_nvn_count, VSYNCS_I32, 1, 0 };
+            unity_nvn[1] = (lock_t){ "", "Unity NVN vblank wait", 0, g_mod[i].unity_nvn_period, SECS_F32, 1, 0 };
+            rows[nrow++] = &unity_nvn[0]; rows[nrow++] = &unity_nvn[1]; base = g_mod[i].base;
+        }
         if (g_mod[i].unity_qs_ptr && g_mod[i].unity_qs_size) {
             uq.base = g_mod[i].base; uq.ptr = g_mod[i].unity_qs_ptr; uq.idx = g_mod[i].unity_qs_idx; uq.arr = g_mod[i].unity_qs_arr; uq.size = g_mod[i].unity_qs_size; uq.vsync = g_mod[i].unity_qs_vsync;
             LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size, uq.vsync);
@@ -312,7 +319,10 @@ static void lock_find(void) {
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
 int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base; }
 int nvn_fps_high_now(void);   // hle_nvn.c
+#include "hle_witcher_timing.inc"
+
 void dm_fps_lock_tick(void) {
+    witcher_fps_tick();
     dynamic_resolution_tick();   // separate from the FPS cap
     static int state = -2, nlog[MAX_LOCKS], target, high; static const char *src;
     if (state == -1) return;

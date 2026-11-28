@@ -372,7 +372,7 @@ static void controller_pro_changed(void) {
     int count[PRO_MODELS] = {0}, players[PRO_MODELS];
     for (int i = 0; i < PRO_MODELS; i++) players[i] = -1;
     for (DMController *d in g_devices) if (d.controller) {
-        int model = pro_model_of_category(d.controller.productCategory.UTF8String);
+        int model = pro_model_of_controller(d.controller.productCategory.UTF8String, d.controller.vendorName.UTF8String);
         if (model >= 0) {
             count[model]++;
             players[model] = d->slot < 0 ? -1 : g_merge ? 0 : d->slot;
@@ -385,7 +385,7 @@ static DMController *controller_pro_for_player(int player) {
     for (DMController *controller in g_devices) {
         GCController *native = controller.controller;
         if (controller->slot < 0 || (g_merge ? 0 : controller->slot) != player ||
-            pro_model_of_category(native.productCategory.UTF8String) != PRO_MODEL_PRO) continue;
+            pro_model_of_controller(native.productCategory.UTF8String, native.vendorName.UTF8String) != PRO_MODEL_PRO) continue;
         if (found) return nil;
         found = controller;
     }
@@ -567,6 +567,7 @@ static void controller_connect(DMController *d) {
     d->slot = g_press_to_join ? pad_slot_take_lowest(&g_slots, (__bridge const void *)d, d.name.UTF8String) : pad_slot_take(&g_slots, (__bridge const void *)d, d.name.UTF8String);
     if (d->slot < 0) { fprintf(stderr, "controller '%s': all %d players are taken\n", d.name.UTF8String, DM_PLAYERS); return; }
     if (d->joycon && !g_merge) dm_joy_attach(d->slot, joycon_pad_sides(d->joycon));
+    dm_pad_lights(d.controller, g_merge ? 0 : d->slot);
     controller_attach_motion(d);
     controller_pro_changed();
     if (g_merge) controller_merge_haptics(); else controller_route_haptics(d, d->slot);
@@ -577,6 +578,7 @@ static void controller_connect(DMController *d) {
 }
 static void controller_disconnect(DMController *d) {
     if (d->slot < 0) return;
+    dm_pad_lights(d.controller, -1);
     controller_reset_motion(d);
     int slot = d->slot;
     pad_slot_free(&g_slots, (__bridge const void *)d); d->slot = -1;
@@ -730,6 +732,7 @@ static void joycon_read_motion(joycon_pad *pad, const uint8_t *rep, size_t len) 
     const char *e=getenv("DM_MOTION"); if(e && !atoi(e)) return;
     pro_motion_sample samples[3];
     int n=joycon_motion_decode(&pad->motion,pad->st.pid,rep,len,now_ns(),samples);
+    if (n) pad->motion_live = 1;
     for(int i=0;i<n;i++) {
         joycon_rest_apply(&pad->rest,&samples[i]);
         float uacc[3],urot[3];
@@ -899,7 +902,7 @@ static void controller_read_gc(DMController *d, id<GCDevicePhysicalInputState> s
     id<GCDirectionPadElement> left=state.dpads[GCInputLeftThumbstick], right=state.dpads[GCInputRightThumbstick];
     int32_t sticks[4] = {controller_axis(left.xAxis.value), controller_axis(left.yAxis.value),
         controller_axis(right.xAxis.value), controller_axis(right.yAxis.value)};
-    if (d->slot >= 0 && pro_model_of_category(d.controller.productCategory.UTF8String) == PRO_MODEL_PRO) {
+    if (d->slot >= 0 && pro_model_of_controller(d.controller.productCategory.UTF8String, d.controller.vendorName.UTF8String) == PRO_MODEL_PRO) {
         int moved[2] = {controller_pro_stick_moved(d.controller, 0), controller_pro_stick_moved(d.controller, 1)};
         dm_pro_sticks(g_merge ? 0 : d->slot, moved, sticks);
     }

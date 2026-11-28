@@ -523,6 +523,46 @@ void front_progress(const char *title, long done, long total) {
 void *front_metal_layer(void) { return (__bridge void *)g_layer; }
 
 void front_screen_match(int fps) { (void)fps; }   // iOS chooses the display mode; the Metal layer is paced separately.
+#include "DmLayout.h"
+#include "DmRotation.h"
+#include "DmAppRotation.inc"
+#include "DmUserSelect.inc"
+
+bool dm_setting_live(const char *env, const char *value) {
+    if (!env || !g_layer) return false;
+    if (!strcmp(env, "DM_ROTATION")) {
+        if (value) dm_rotation_set(value);
+        return true;
+    }
+    if (!strcmp(env, "DM_RUMBLE")) {
+        if (value) dm_haptics_set_enabled(atoi(value) != 0);
+        return true;
+    }
+    return false;
+}
+
+void *dm_quit_menu(void) {
+    UIAction *quit = [UIAction actionWithTitle:@"Quit game" image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *action) {
+        (void)action;
+        UIViewController *vc = g_root;
+        if (!vc) return;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Quit game?" message:nil preferredStyle:UIAlertControllerStyleAlert];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        [prompt addAction:[UIAlertAction actionWithTitle:@"Quit" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *confirm) {
+            (void)confirm;
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+            if (front_ios_classic_can_request_return()) front_ios_classic_request_return(^(NSString *status, BOOL finished) { (void)status; (void)finished; });
+#else
+            exit(0);
+#endif
+        }]];
+        [vc presentViewController:prompt animated:YES completion:nil];
+    }];
+    quit.attributes = UIMenuElementAttributesDestructive;
+    return (void *)CFBridgingRetain([UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[quit]]);
+}
+
 void front_run(void (*guest)(void)) { guest(); }   // Already on main.m's big-stack thread
 
 // Software keyboard: show a UIAlertController on the main thread, the calling thread waits for the result

@@ -3,6 +3,11 @@
 // happens only after the Metal command buffer has actually completed; CPU-side waits look only at the completed value of the MTLSharedEvent.
 #pragma once
 #include <stdint.h>
+
+#define MTL_HDR_PAPER_WHITE 203
+static inline int mtl_hdr_vi(uint16_t *peak) { *peak = 0; return 0; }
+int mtl_gpu_done(uint64_t frame, uint64_t *end_ns);
+static inline int mtl_hdr_requested(void) { return 0; }
 #include <stddef.h>
 
 void mtl_init(void);

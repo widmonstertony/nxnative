@@ -17,7 +17,7 @@ Render conditions, which the host evaluates for every game ([Conditional renderi
 ## Files
 
 - Packed from a dump folder (`base/` only) with [`scripts/pack_dump.py`](../../../scripts/pack_dump.py): 205,902 RomFS entries, 21.7 GB.
-- [`shader_map.tsv`](shader_map.tsv) lists 11,558 shaders (726 compute, 18 mesh, 7,261 pixel, 7 task, 3,546 vertex) from `Shader/` (bfsha, `Drive.Nin_Ounce_NVN2.release.sarc.zs`), `Lib/` (agl, gsys), `Effect/`, `Layout/` and `main` (40 shaders).
+- `shader_map.tsv` lists 11,558 shaders (726 compute, 18 mesh, 7,261 pixel, 7 task, 3,546 vertex) from `Shader/` (bfsha, `Drive.Nin_Ounce_NVN2.release.sarc.zs`), `Lib/` (agl, gsys), `Effect/`, `Layout/` and `main` (40 shaders).
 - The rewriter (`dm/tools/patch_nso.py`) rewrites the three modules with no cut. The SDK-wide address region rules of `dm/tools/sdk_patches.py` match no function of this `sdk`.
 
 ## Shaders
@@ -61,6 +61,22 @@ To the race:
 After a race:
 
 5. `game called nn::diag abort` with Result 0x1c286f (nn::codec 3604) on `VideoDecoderThread`, about 1 time in 5 before the post-race picture: registered decoder buffers were pre-signalled at generation 0 instead of waiting for a decoded picture ([Registered decoder buffers signalled before a picture was decoded](../../../docs/reference/movies.md#registered-decoder-buffers-signalled-before-a-picture-was-decoded)).
+
+## HDR
+
+Current: Game's HDR (`DM_HDR=2`) shows the game's own HDR picture, and BT.2446 (`DM_HDR=1`) the inverse tone map of its SDR picture ([HDR output](../../../docs/reference/rendering.md#hdr-output), [vi HDR status](../../../docs/reference/services.md#vi-hdr-status)).
+
+- The game calls `nn::vi::QueryDisplayHdrStatus` and `QueryDisplayHdrPaperWhite` (on 1.8.0 its patched frame-interval function `main+0x69cbb0` calls the status query) and sets the layer HDR metadata.
+- Run on the Mac (Mac17,6, M5 Max, macOS 27.2.1, the built-in XDR screen, local v0 build) in all three modes, switched from Window › HDR, with a host from before the per-frame vi answer and the dropped drawable. With Game's HDR, vi reports HDR, the game recreates its window as `0x3D` (RGB10A2) and the present takes the PQ route. The game sets the standard content luminance range to 0..222 nits and the extended one above the peak vi reports: 0..3,129 nits at a reported peak of 1,737 (headroom taken as 8.56). This build set no Bezier curve. BT.2446 ran at L_HDR 1,737 nits.
+- Measured from macOS HDR window captures (a window capture, not a panel measurement) at the start of the first race, linear luminance relative to SDR white:
+
+  | Mode | Peak | 99.9 % | 99 % | Capture headroom |
+  |---|---|---|---|---|
+  | Game's HDR | 1.77 | 1.76 | 1.67 | |
+  | BT.2446 | 8.64 | | 8.00 | 8.86 |
+
+  Game's HDR stays within about 1.8 x SDR white in that frame, while vi reported peaks up to 1,737 nits (8.56 x SDR white) in that run.
+- Colors outside BT.709 (current): its PQ window holds them. On the title frame (raw window values, a built-in XDR screen, peaks of 1,000 to 1,330 nits told) 0.9-3.1 % of the lit pixels lie outside BT.709, and clipped at 0 about 2 % moved by a ΔE_ITP above 10, up to 31. The title draws at most 175 nits while it declares up to 2,396. Kept since [HDR colors more saturated than Off](../../../docs/reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr).
 
 ## Frame rate
 
@@ -112,6 +128,8 @@ The Mushroom Cup's opening movie plays: VP9 at 2560x1440, 1,423 pictures over ab
 
 Whole groups of trees and bushes vanished or appeared in one frame while the camera barely moved, for hundreds of frames, in the title scenes and while driving. The culling shader (`e04783bda5a52269`) reads a list that `2ce9071c2f22d74f` rebuilds every few frames, and a race in that shader's reset lost entries: [A store only a dispatch's first invocation makes](../../../docs/reference/shaders.md#a-store-only-a-dispatchs-first-invocation-makes). Ruled out on the way: conditional rendering (only some clears), stale camera uniforms, and a depth pyramid in the culling shader (it reads no textures).
 
+On 1.8.0 (issue [#3354](https://github.com/seedds/nxnative/issues/3354), Acorn Heights and other courses), after `c[0]` storage buffers became bounded, SPIRV-Cross emitted word 1 as `_m0[int(_c)]`, which `first_store` missed so `2ce9071c2f22d74f`, `5fea9b7ddb30e8a8` and `0823b08c2027a38d` lost their pre-dispatch resets. With `first_store` taking `int(_c)`, the reporter verified on an M5 Pro (24 GB, macOS 27.2, PR #3358) that the flicker is gone with default switches (`DM_NVN_FAMILY_NOCOMPRESS`, `DM_NVN_RT_RECYCLE`, `DM_NVN_RT_DEAD` unset — those switches had only shifted race frequency).
+
 ## Sky panels
 
 [Issue #1186](https://github.com/seedds/nxnative/issues/1186): large flat panels in front of the sky on many courses, on the base game and 1.8.0. The vertex shader `90a9a728715fd08b` (`DriveRefreshUber.Procedural`) moves its vertices by a 128x128x5 RGBA16F array, whose `y` reached 1,064 in layer 4 and 1,085 in layer 3 here (14,416 in the report), and stayed under 1 elsewhere. It is not a simulation running away: `8f3581eb40d8ce71` adds to a second array that is cleared every frame, and the large values are drawn into that one. They come from the per-layer task and mesh draws, which read [the dummy buffer](../../../docs/reference/shaders.md#task-and-mesh-draws-reading-the-dummy-buffer) instead of the game's data.
@@ -157,7 +175,7 @@ Current: with the launcher's **Dynamic resolution** off (`DM_DYNAMIC_RESOLUTION=
 
 ## HDR (experimental)
 
-Current, experimental: the Mac shows 1.8.0's HDR picture with `DM_HDR_PRESENT=1` (the Mac settings window's [HDR](../../../docs/settings.md#hdr)) on a screen with extended dynamic range. It has not been checked on screen yet. How the host does it: [HDR presented through an extended dynamic range layer](../../../docs/reference/rendering.md#hdr-presented-through-an-extended-dynamic-range-layer).
+Current, experimental: the Mac shows 1.8.0's HDR picture with `DM_HDR_PRESENT=1` (the Mac settings window's [HDR](../../../docs/settings.md#hdr)) on a screen with extended dynamic range. It has not been checked on screen yet. How the host does it: [HDR presented through an extended dynamic range layer](../../../docs/reference/rendering.md#hdr-output).
 
 What 1.8.0 does when `vi::QueryDisplayHdrStatus` reports HDR on (HdrOutputFormat 1, peak 1000), from probe runs on the Mac:
 
@@ -165,7 +183,7 @@ What 1.8.0 does when `vi::QueryDisplayHdrStatus` reports HDR on (HdrOutputFormat
 - **Encoding:** PQ, BT.2020 (HDR10). A capture of that swapchain viewed as SDR has the look of PQ shown as sRGB (grey, lifted blacks, pale colours), while the SDR capture is normal.
 - **Layer metadata the game sets:** content gamut 1; HDR-to-SDR tone mapping 2; standard content luminance 0..203 nits; extended content luminance 0..1000, then 0..710; adjustable Bezier curve 0, 1, 0.8 ([Layer HDR metadata](../../../docs/reference/services.md#layer-hdr-metadata)).
 
-On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is copied as it is. The RGBA8 frames before the swapchain changes are converted to PQ at paper white (203 nits). Open: whether 203 or Apple's 100 is the better optical output scale on an XDR display, and how MetalFX's sharpening looks on PQ values. Fullscreen corruption (current, worked around): on an M4 Max MacBook Pro's XDR display, in native fullscreen with `DM_PRESENT_UPSCALE=metalfx` (the screen switched to fixed 60 Hz), the PQ picture showed blocks, garbage and wrong pixels that came and went; a windowed resize was fine. It stopped the instant the player took a screenshot and came back after, and bursts of screen captures never caught it. So it happens only while macOS sends the fullscreen layer straight to the display, and any capture makes it composite. The host's workaround keeps the window composited: a 2x2-point, nearly transparent sublayer (`DM_HDR_COMPOSITE`, on by default with `DM_HDR_PRESENT`; [the reference entry](../../../docs/reference/rendering.md#hdr-presented-through-an-extended-dynamic-range-layer)). Confirmed by the player (M4 Max MacBook Pro, XDR display, macOS 27): with it on, fullscreen HDR shows no corruption; with `DM_HDR_COMPOSITE=0`, the corruption is back. It is a workaround for macOS's direct-scanout path, and stays on by default. Open: whether the scRGB layer (`DM_HDR_PRESENT_KIND=scrgb`) or the 10-bit PQ layer (`DM_HDR_PRESENT_FORMAT=rgb10a2`) shows cleanly without it (`DM_HDR_COMPOSITE=0`).
+On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is copied as it is. The RGBA8 frames before the swapchain changes are converted to PQ at paper white (203 nits). Open: whether 203 or Apple's 100 is the better optical output scale on an XDR display, and how MetalFX's sharpening looks on PQ values. Fullscreen corruption (current, worked around): on an M4 Max MacBook Pro's XDR display, in native fullscreen with `DM_PRESENT_UPSCALE=metalfx` (the screen switched to fixed 60 Hz), the PQ picture showed blocks, garbage and wrong pixels that came and went; a windowed resize was fine. It stopped the instant the player took a screenshot and came back after, and bursts of screen captures never caught it. So it happens only while macOS sends the fullscreen layer straight to the display, and any capture makes it composite. The host's workaround keeps the window composited: a 2x2-point, nearly transparent sublayer (`DM_HDR_COMPOSITE`, on by default with `DM_HDR_PRESENT`; [the reference entry](../../../docs/reference/rendering.md#hdr-output)). Confirmed by the player (M4 Max MacBook Pro, XDR display, macOS 27): with it on, fullscreen HDR shows no corruption; with `DM_HDR_COMPOSITE=0`, the corruption is back. It is a workaround for macOS's direct-scanout path, and stays on by default. Open: whether the scRGB layer (`DM_HDR_PRESENT_KIND=scrgb`) or the 10-bit PQ layer (`DM_HDR_PRESENT_FORMAT=rgb10a2`) shows cleanly without it (`DM_HDR_COMPOSITE=0`).
 
 ## Open
 
@@ -175,6 +193,7 @@ On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is c
 - `649e36162cad9e79`, a foliage shader with an 8x8 local size, keeps a first-invocation race: its setup loops over a uniform's count, so [the host cannot make it as stores](../../../docs/reference/shaders.md#a-store-only-a-dispatchs-first-invocation-makes). Its list's count read 0 in every one of 7,350 traced title frames, so the race had nothing to act on there; whether that list should be empty is not known.
 - The engine class screen offers 50, 100 and 150cc in this build.
 - **iPhone freeze on 1.8.0:** the app froze twice during scene loads on the reported build, and one freeze ended in a phone restart. See [A residency commit stays blocked in the iPhone kernel](../../../docs/reference/rendering.md#a-residency-commit-stays-blocked-in-the-iphone-kernel).
+- **HDR:** the Bezier curve (1.8.0 sets it every frame) and the HDR-to-SDR metadata are logged, not applied ([HDR](#hdr)). Not run with HDR on an iPhone.
 
 ## Audio route regression check
 
@@ -195,14 +214,19 @@ On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is c
 - [A10X guest instructions](../../../docs/reference/rewriter.md#newer-guest-instructions-fault-on-a10x).
 
 - [The application pool grown by DM_HEAP_EXTRA](../../../docs/reference/memory.md#the-application-pool-grown-by-dm_heap_extra): its heap is total − used − 1.46 GB (`main+0x84790`); not needed for its 4K overlay so far
+- [HDR colors more saturated than Off, and Off after HDR](../../../docs/reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr): its HDR picture has colors outside BT.709, which Game's HDR clipped; both HDR modes showed every color more saturated than Off on a P3 screen. Resolved.
+- [A game that changes its present interval every frame filled the log](../../../docs/reference/frame-rate.md#a-game-that-changes-its-present-interval-every-frame-filled-the-log): 11,614 interval changes in a 7-minute 1.8.0 iPhone race before the host frame step covered 1.8.0.
+- [A lone acquire thread kept its time-constraint policy through a long CPU burst](../../../docs/reference/frame-rate.md#a-lone-acquire-thread-kept-its-time-constraint-policy-through-a-long-cpu-burst): the freezes of up to about a minute at the end of a race ([GitHub issue #1859](https://github.com/seedds/nxnative/issues/1859)). Fixed from its logs and a synthetic measurement, not run on the game; the 12 to 16 s burst itself stays open.
 - [A residency commit stays blocked in the iPhone kernel](../../../docs/reference/rendering.md#a-residency-commit-stays-blocked-in-the-iphone-kernel) (open).
 - [A timed archive write stalls active presentation](../../../docs/reference/rendering.md#a-timed-archive-write-stalls-active-presentation).
 - [An unregistered NUP build loses its numeric version label](../../../docs/reference/packing.md#an-unregistered-nup-build-loses-its-numeric-version-label).
 - [A registered update with its own shader tables is reported red or packed with another version's shaders](../../../docs/reference/packing.md#a-registered-update-with-its-own-shader-tables-is-reported-red-or-packed-with-another-versions-shaders).
+- [An update's prewarm capture reports missing shaders](../../../docs/reference/packing.md#an-updates-prewarm-capture-reports-missing-shaders).
 - [CPU deswizzle copies use slice and row offsets](../../../docs/reference/nvn-objects.md#cpu-deswizzle-copies-use-slice-and-row-offsets): three sparse terrain textures decoded 12,392 tiles on the replay thread before the grid. With a warm pipeline archive on an M3 Max, the matching load frame took 432–468 ms on `087faba9` and 281–283 ms with the shared row copier (two launches each, reversed order, handheld at 60 fps). It compiled no new pipelines in any of the four launches. Pipeline first-use and other loading stalls remain open.
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
 - [Relative thread waits can hold back the replay clock](../../../docs/reference/threads.md#relative-thread-waits-can-hold-back-the-replay-clock): v0 stalled at frame 2 in `SleepThread` ([PR #2027](https://github.com/seedds/nxnative/pull/2027)). On 1.8.0 the main thread at `main+0x8ec38` waited indefinitely in `WaitForAddress` while a BaseProcExecutor worker was in `SleepThread` waiting for the replay clock. In the 60 s Mac smoke (Apple M6, macOS 27.2, Xcode 27.2, `DM_DETCLOCK=16666667 DM_DETCLOCK_PACE=1`), main `4b92e232` stalled at frame 20 and the fix reached frame 875. The candidate's frame median over seconds 55–60 was 17.55 ms. The clock-off main control reached the same texture CPU-fallback warning, and resident memory at frame 600 was 7,918 MB on that control and 7,735 MB on the candidate.
 - [Submission streaming](../../../docs/reference/frame-rate.md#a-submission-copied-whole-before-its-first-commands-could-start) lets replay start at the first event wait while the game thread copies the rest of the race submission.
+- [Full argument encodes messaged each texture's type and pixel format](../../../docs/reference/frame-rate.md#full-argument-encodes-messaged-each-textures-type-and-pixel-format) ([issue #2605](https://github.com/seedds/nxnative/issues/2605)): caching `view_tt` and `view_pf` on `treg_t` cuts submit CPU/draw by 2.2–3.2 % and instructions/draw by 0.7–0.8 % on the headless title scene on Apple M6.
 - [Pipeline look-ahead must leave future attachments unresolved](../../../docs/reference/shaders.md#pipeline-look-ahead-must-leave-future-attachments-unresolved): the direct Metal startup crash.
 - [Cached dirty-range lookups with overlapping pools](../../../docs/reference/nvn-objects.md#cached-dirty-range-lookups-with-overlapping-pools): sparse-texture lookup locality motivated the cache; overlapping-pool missed writes are reproduced by CPU fixtures, not attributed to a particular gameplay image.
 - [GPU timestamps per submission segment](../../../docs/reference/frame-rate.md#gpu-timestamps-per-submission-segment): dynamic resolution never stepped down with one time per submission; with the GPU's idle gaps counted it swung and distant detail flickered
@@ -225,6 +249,7 @@ On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is c
 - [Comparisons with .FTZ](../../../docs/reference/shaders.md#comparisons-with-ftz)
 - [Variable rate shading ignored](../../../docs/reference/rendering.md#variable-rate-shading-ignored)
 - [Image views of the type a shader declares](../../../docs/reference/rendering.md#image-views-of-the-type-a-shader-declares) (the dark box around each kart's shadow, issue #1648)
+- [Uncompressed alias bookkeeping walked every writer on each registration change](../../../docs/reference/rendering.md#uncompressed-alias-bookkeeping-walked-every-writer-on-each-registration-change) (submit CPU after PR #3318: the game registers its render targets anew each frame, with IDs past 65,536)
 - [A haptic engine that stops under a call raises, and ended the app](../../../docs/reference/services.md#a-haptic-engine-that-stops-under-a-call-raises-and-ended-the-app) (the iPhone crash after about 85 s of a race)
 - [A DualShock 4 that connects after the first stays on Core Haptics](../../../docs/reference/services.md#a-dualshock-4-that-connects-after-the-first-stays-on-core-haptics)
 - [Identical controllers that GameController lists as one](../../../docs/reference/services.md#identical-controllers-that-gamecontroller-lists-as-one) (two Pro Controllers over USB, split-screen races)
@@ -238,7 +263,7 @@ On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is c
 - [Registered decoder buffers signalled before a picture was decoded](../../../docs/reference/movies.md#registered-decoder-buffers-signalled-before-a-picture-was-decoded) (post-race 3604 abort in 1.0.0, [PR #3173](https://github.com/seedds/nxnative/pull/3173))
 - [A version without one of the profile's modules stops the host at boot](../../../docs/reference/packing.md#a-version-without-one-of-the-profiles-modules-stops-the-host-at-boot)
 - [The controller applet waits for players](../../../docs/reference/services.md#the-controller-applet-waits-for-players) (1.8.0, pull request #1596; GitHub issue #1640: the player screen closed when the second controller had not pressed yet)
-- [HDR presented through an extended dynamic range layer](../../../docs/reference/rendering.md#hdr-presented-through-an-extended-dynamic-range-layer) (1.8.0, experimental: its RGB10A2 HDR10 swapchain)
+- [HDR presented through an extended dynamic range layer](../../../docs/reference/rendering.md#hdr-output) (1.8.0, experimental: its RGB10A2 HDR10 swapchain)
 - 1.8.0, by pull request #1116: [The camera through the graphics system](../../../docs/reference/services.md#the-camera-through-the-graphics-system), [Layer HDR metadata](../../../docs/reference/services.md#layer-hdr-metadata), the SDK 21 forms in [The Joy-Con mouse pointer](../../../docs/reference/services.md#the-joy-con-mouse-pointer) and [GameChat at boot](../../../docs/reference/services.md#gamechat-at-boot)
 
 ## TonTon iPad compatibility validation (2026-11-12)

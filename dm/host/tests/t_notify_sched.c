@@ -17,6 +17,7 @@ void dm_host_shutdown(const char *why) { (void)why; }
 int dm_teardown_is_parking(void) { return 0; }   // No session teardown in the scheduler test.
 void dm_teardown_check_current_thread(void) {}
 void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
+unsigned dm_account_pushed_users(void) { return 0; }
 #undef pthread_cond_wait
 static _Atomic int waiting, resumed, finish;
 static uint32_t message;
