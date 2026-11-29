@@ -214,6 +214,13 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 
 ## AudioOut and devices
 
+### Classic AudioOut reads a host queue entry as a guest buffer
+
+- **Symptom:** the audio callback crashes in `memmove` while pulling the first AudioRenderer buffer.
+- **Cause:** the shared renderer enqueues an `aout_buf` with the PCM address in its second word. The classic queue read that entry as the guest's `gbuf`, whose first word holds the PCM address. The DeviceSink also supplies six surround channels followed by its two-channel fold.
+- **Fix:** `hle_audio_legacy.inc` reads the host and guest descriptors using their respective layouts. The classic stereo sink takes channels six and seven from each eight-channel renderer frame before enqueuing. Guest AudioOut keeps its own channel count and descriptor layout.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#merged-runtime-on-m2-ipados-161). The corrected build reached the title menu and played through the village on the iPadOS 16.1 M2 iPad.
+
 ### An AudioOut opened at a rate other than 48 kHz
 
 - **Symptom:** the game quits before its first frame with `FATAL AudioOut sample rate 44100 not supported (48 kHz only)`, `CRASH sig=6` in `abort` under `au_open_at` / `h_au_OpenDef`, exit 134. Nothing is drawn.

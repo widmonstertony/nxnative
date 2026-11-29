@@ -1290,6 +1290,7 @@ cause is resolved.
 - **Fix:** `g_devinfo2` (`hle_nvn.c`), taken for an SDK with the Switch 2's spec (`dm_sdk_ounce`): NVN2's constants, read statically, except vertex bindings and attributes, which stay 16, all the host's tables hold. The run-time items take the X1 table's value where it has one and otherwise answer 0 with a red line.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md): plays as before with the new values (a 6,900-frame run at 60 fps, no red line).
 - **Note:** the switch's own constants move with the SDK (API 231.30 and GPU code minor 17 in 20.5.19; 231.39 and 20 in 21.4.4), and games check them: [Splatoon Raiders](../../dm/games/0400380020056000/README.md) requires minor 39 or more and otherwise creates no graphics system (`main+0x31b86b0`). So the host reads them from the game's own `sdk` (`dm_sdk_nvn2_item`, `loader.c`), and `g_devinfo2` holds the newest seen for what it cannot read.
+- **Classic renderer:** the SDK reader is built for both backends. The classic API version query uses the embedded SDK for Switch 2 when the profile has no `device_api` override. On [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#merged-runtime-on-m2-ipados-161), reporting 231.39 instead of the SDK's 231.40 skipped graphics initialization and led to a null read before the title menu.
 
 ### Acceleration-structure sizing leaves a buffer address in the size output
 

@@ -448,6 +448,9 @@ Its 37 kernels that correct samples, NDSR's network among them, gave about 0.25 
 
 ## Found on this game
 
+- [Small renderer reads can repeatedly enter Mach](../../../docs/reference/memory.md#small-renderer-reads-can-repeatedly-enter-mach). The iPadOS 16.1 classic renderer reached Mach while reading material indices and texture-pool headers during submission replay.
+
+- [The Switch 2's device values](../../../docs/reference/nvn-objects.md#the-switch-2s-device-values) and [Classic AudioOut reads a host queue entry as a guest buffer](../../../docs/reference/audio.md#classic-audioout-reads-a-host-queue-entry-as-a-guest-buffer) blocked the merged iPadOS 16.1 build from reaching the title menu. Both fixes passed the village walk on the M2 iPad.
 - [A reused Mac app reports an earlier source commit](../../../docs/reference/packing.md#a-reused-mac-app-reports-an-earlier-source-commit): candidate packaging reused an earlier `DMCommit` after a documentation-only change; source identity now participates in the pack key, with synthetic cache-transition coverage.
 - [A bug report for an NSP folder left out the Mac app packed there](../../../docs/reference/packing.md#a-bug-report-for-an-nsp-folder-left-out-the-mac-app-packed-there): resolved, `bug_report.py` on this game's NSP folder gave the commit and shader chain as unknown; it now takes them from the folder's one Mac app (`786715256f37`, `ded41f8d62ed`).
 - [A copy's Finalize took the texture out of the CPU-write poll](../../../docs/reference/nvn-objects.md#a-copys-finalize-took-the-texture-out-of-the-cpu-write-poll): found by reading the code for [GitHub issue #2975](https://github.com/seedds/nxnative/issues/2975); not shown to be that issue's residency growth. Checked on an Apple M4 Pro (55 s Hyrule Field drawbridge + pause-menu A/B, ~2,880–3,000 frames at 60 fps, prebuilt `8870984a02ba` shaders): `g_nft` 249 (64.1 MB) and `nvn_ft_poll` 3.12 vs 3.32 µs/call (~0.04 ms/frame), with 0 copy-finalizes on that short route.
@@ -722,6 +725,211 @@ clean worktree at `47c64627`: no new findings (the full ratchet already
 fails on that base). Both Arceus settings failures also reproduce on the
 clean base. C compilation-database generation passed; clang-tidy was not
 available on this Mac, so the C lint ratchet remains unchecked.
+
+## Merged runtime on M2 iPadOS 16.1
+
+Build 60.470 combines the `2caac44f` upstream merge with the retained
+classic title renderer and its matching `70fa6008c58d` shader chain. It
+loaded the existing 10:29 save through an isolated session directory.
+Link descended the treehouse ladder, passed through the village and creek,
+and returned to the treehouse side. Input and the sampled foliage and water
+views worked. The process stayed alive, the renderer reported no GPU
+address error, and the original save and installed game fingerprints
+matched after the run.
+
+The 18,219-frame route sample includes stops and dialogue. It averaged
+23.74 fps, with a 55.13 ms 95th-percentile frame time. On the footpath,
+queue 1 node 22 was the longest contributor to all five captured slow
+submission waits. Physical submission 497060 took 23.38 ms of CPU time
+for 827 draws, including 13.61 ms encoding arguments and 8.18 ms within
+that time declaring texture residency. The fence was published after
+37.77 ms, with another 6.67 ms until GPU completion. Combining the existing
+dirty-interval, lazy-allocator and exact-fragment-pool options measured
+20.89 fps, with 21.00 and 20.92 fps in the controls on the same view.
+
+The same view also exposed a synchronous depth readback in queue 1 node 6.
+Six of 150 sampled physical submissions recorded that wait, at 2.55–4.22 ms.
+The 960×540 pass capture included both foliage geometry stages. Restoring
+the verified GPU indirect foliage configuration left both stages active
+and recorded zero blocking color or depth readbacks in 100 sampled
+submissions. The same footpath view averaged 22.74 fps with a 48.78 ms
+95th-percentile frame time. Stable 30 fps at 540p remains open.
+
+Build 60.474 tested exact texture residency for sixteen fragment programs.
+The renderer checked both compiled entry points and matched the shader and
+reflection digests before using the narrower set. The warm treehouse run
+measured 24.80 fps with exact residency enabled and 24.80 and 25.01 fps in
+the controls. The sampled declaration of 5,771 indirect textures was gone
+when enabled. The exact runs recorded 1.22–1.44 ms declaring residency in
+queue 1 node 22, compared with 2.14–2.25 ms in the captured controls. In one
+slow sample node 20 occupied 10.22 ms of wall time and used 3.91 ms of CPU
+time. A separate sample of 100 physical submissions contained both foliage
+stages and recorded no blocking depth or color readback.
+The 12,422-frame village circuit with exact residency enabled averaged
+23.66 fps at a 55.21 ms 95th percentile. Movement, dialogue and creek
+rendering worked. The committed save and game-image fingerprints matched
+with no Metal command-buffer error.
+On a separate heavy-footpath capture, physical submission 613649 of
+queue 1 node 20 contained 480×270 and 60×34 offscreen passes. Its GPU
+span was 0.50 ms and its replay span was 5.93 ms, with zero blocking
+foliage readback recorded for that submission.
+
+Build 60.476 tested using the same proof before constructing a texture
+table, with at most four extra table allocations per frame and with the
+original descriptor path as the fallback. The warmed treehouse table
+trial averaged 24.73 fps, matching the restored control. The 95th-percentile
+frame times were 45.17 and 44.96 ms. Of three slow submissions with the
+option active, one queue 1 node 22 spent 0.05 ms in table work and another
+spent 2.81 ms. A third spent 7.74 ms replaying render-target and clear
+commands, separate from its 2.14 ms of table work. The new path remained
+off after the comparison.
+The live submission cadence comparison stayed between 24.15 and
+24.71 fps. Stack sampling placed repeated `vm_read_overwrite` calls below
+material-index reads and render-target texture resolution. The local
+classic renderer now skips attachment resolution for the preliminary
+scissor check when the rectangle contains the target origin. Its clipping
+comparison and iPadOS 16.1 build passed, and the device timing for this
+change remains open.
+
+Build 60.480 measured 26.70 fps on the same treehouse view at 960×540,
+with a 42.33 ms 95th-percentile frame time over 486 frames. The preceding
+60.476 control averaged 23.94 fps, with a 47.77 ms 95th percentile over
+446 frames. The candidate used guarded mapped reads and preclassified
+shader bindings in the classic renderer. Of 530 replay stack samples
+after the change, the Mach trap stacks no longer led to material-index
+or attachment-pool-header reads. In one remaining slow capture, queue 1
+node 22 spent 14.52 ms on the CPU for 563 draws. Texture table work was
+6.72 ms and argument encoding was 4.04 ms. Material and pool-header reads
+together took 0.11 ms. Several 240-frame samples recorded roughly 180–210
+dirty-descriptor interval rebuilds and 1.1–1.3 million inspected candidates.
+The 10,835-frame circuit, including dialogue and stops, averaged 24.06 fps
+with a 52.64 ms 95th percentile. A continuous creek-approach segment
+averaged 22.68 fps. On the return footpath, five slow queue 1 node 22
+captures used 14.27–16.80 ms of CPU time. Argument encoding took
+7.58–9.02 ms, including 3.75–4.36 ms declaring texture residency.
+The normal GPU samples in that view captured 960×540 scene passes and
+14.38–14.68 ms of GPU work in node 22, with zero blocking color or depth
+readbacks in the sampled submissions. The renderer logged no GPU address
+error, and the original save and installed game fingerprints matched.
+
+Two fragment programs, `7f846afab2207192` and `9f36b8ee91e736c6`, accounted
+for declarations of about 6,000 textures each. The compiled programs
+restrict their possible material indices to two and six accesses,
+respectively. The cumulative local renderer uses this proof only after
+verifying the loaded library and reflection and resolving readable input
+words. It retains the existing descriptor tables and broad declaration
+when a proof cannot be resolved. It also returns a previously invalidated
+descriptor to the dirty interval index after checking that the valid
+upload still watches the same page range.
+
+Build 60.484 admitted the bounded proof 8,113 times in its first 8,192
+attempts in the village. The matched treehouse view averaged 26.44 fps
+(42.64 ms at the 95th percentile). The separate circuit with movement,
+dialogue, creek swimming and a return to the treehouse side averaged
+24.44 fps over 8,612 frames, with a 53.31 ms 95th percentile. The original
+save and game image fingerprints matched and no Metal command-buffer error
+occurred. Device telemetry attributed roughly 150 rebuilds per 240 frames
+to the growing retry set. A subsequent local build can add or move a
+verified descriptor watch without sorting the entire base index.
+
+Build 60.486 tested adding and moving watches in a second index. It
+reduced full index rebuilds to 31–41 per 240 frames in two warmed windows,
+but checked roughly 1.5 million candidates in each window. The matched
+treehouse run averaged 25.30 fps with a 45.96 ms 95th percentile, slower
+than the 60.484 comparison. The next local revision restores the smaller
+candidate set and reuses sort order solely for records whose freshly
+verified ID and page range match. A 120-case comparison checked the
+published index against rebuilding and independently sorting all records.
+
+Build 60.490 reused the address order of 863,907 intervals and sorted 977
+changed intervals in one 240-frame sample. The matched treehouse control
+averaged 26.51 fps over 485 frames, with a 43.56 ms 95th percentile. At
+an open path near Saria, 278 frames averaged 21.32 fps with a 56.56 ms
+95th percentile. Four slow queue 1 node 22 submissions had 780–787 draws
+and took 17.77–24.89 ms of CPU time. Argument encoding took 9.48–12.98 ms,
+including 4.06–5.11 ms declaring residency. Texture-table work in these
+samples took 1.14–2.28 ms. The subsequent candidate avoids verifying the
+same immutable descriptor IDs repeatedly within one encoder and adds a
+verified 96-byte light-record layout for the remaining large shadow table.
+
+Build 60.492 ran at 26.73 fps on the matched treehouse view with a 43.50 ms
+95th percentile. The full 9,504-frame circuit averaged 24.10 fps with a
+52.49 ms 95th percentile. A continuous creek approach measured 24.26 fps.
+Movement, dialogue, foliage and water worked, and the original save and
+game-image fingerprints matched. Three later samples near the village
+path measured 7.55–8.48 ms CPU and 14.94–15.26 ms GPU work in queue 1
+node 22 for 356–365 draws, with zero blocking color or depth readbacks.
+Replay sampling still placed `IOGPUResourceListAddResource` and
+`MTLResourceListAddResource` at the top. Across those stacks, the raw NVN
+address map had a second declaration path for buffers already tracked by
+the ordinary binding path. The next local build shares the encoder's
+resource access set for the two paths and keeps the complete raw map.
+
+Facing into the village from Saria's path, 60.492 averaged 23.79 fps
+over 434 frames, with a 49.86 ms 95th percentile. Five slow frame
+receipts waited 22.10–24.36 ms before publication and 12.24–15.59 ms
+after. Queue 1 node 22 processed 659–672 draws and took 12.82–14.32 ms
+CPU, including 6.60–7.20 ms for arguments and 3.11–3.40 ms within that
+for texture declarations. Three aligned GPU captures for the same view
+recorded 17.20–17.49 ms of node 22 GPU work with zero blocking foliage
+readback. The node's first pass began 1.51–1.95 ms after the last pass of
+the preceding queue 5 node 20. Once node 22 started, its GPU segments
+followed with gaps of roughly 0.02–0.04 ms. Across the full sampled
+submissions, GPU pass timestamps covered 32.20–32.68 ms of activity.
+
+Descriptor logging in this view identified `27a4ab655dce8200`,
+`06391f2e8fb464d4` and `0e78a972eb6a45ef` declaring 6,070, 6,038 and
+6,036 textures. Their 18 compiled variants access at most six, two and
+two candidate indices respectively. The combined local candidate applies
+the existing exact-residency mechanism to those verified base libraries
+and reflections, with the full texture set still used when lookup fails.
+
+Build 60.496 installed from a 3,880,238-byte program update and loaded the
+same 10:29 save. The matched treehouse sample averaged 25.72 fps over
+480 frames, with a 45.27 ms 95th-percentile frame time. The shared raw
+buffer declaration path reused 28,564–48,339 entries in 240-frame windows
+that still submitted 9.88–10.67 million entries. The extra scan has little
+overlap to exploit. The next local candidate can retain the exact texture
+proofs and restore the original single batch for raw pool buffers.
+The 9,194-frame circuit, including dialogue and stops, averaged 24.14 fps
+with a 54.02 ms 95th percentile. The continuous creek segment averaged
+23.72 fps over 419 frames. Movement, dialogue, foliage and water worked,
+and the original save and game-image fingerprints matched. The next
+local build also retains descriptor ownership once per physical command
+buffer and returns an argument arena's CPU view, GPU address and offset
+together. Local tests covered collisions, two command completions, and
+arena rollover and reuse after a fence.
+
+Near Saria after the circuit, the broader camera view gave 22.39 fps
+with a 52.33 ms 95th percentile. Five slow node 22 samples contained
+697–703 draws. Argument encoding took 6.64–7.65 ms, of which 3.05–3.46 ms
+was texture residency. Total replay ranged from 13.75–15.06 ms except
+for one descriptor-table miss that raised it to 18.66 ms. The three new
+fragment proofs resolved on 4,603/4,608, 1,023/1,024 and 5,099/5,120
+attempts. In the same view two other fragment programs still declared
+5,985 and 5,983 textures. Three aligned GPU traces measured 19.17–19.68 ms
+of node 22 work and 34.47–34.99 ms of total GPU pass activity, with no
+blocking color or depth readback. The first large 960×540 scene pass
+spent about 3.0 ms in its vertex stage. A separate 128×128 draw pass in
+node 2 spent 3.54–3.70 ms in fragments.
+
+A diagnostic capture isolated two ordinary 960×540 draws of 52,356 and
+53,646 elements in the heavy scene submission. Both used vertex program
+`b1f06157308e3b22` with fragment program `560bba8ac990993d`. Their vertex
+stages took 1.38 and 1.48 ms. The same capture isolated a separate
+74-draw group whose vertex stage took 1.92 ms. These diagnostics split
+selected draws for attribution and are kept separate from normal timings.
+The next combined CPU build also carries proofs for `f5b8ae3386caee5d`,
+whose material can reach two indices, and `e463cac4c0d5cd27`, whose depth
+samples read only word zero of 96-byte light records in readonly storage 1.
+
+Build 60.500 applied a 3,880,324-byte program update to the M2 test iPad.
+The original save and game-image fingerprints matched. The treehouse
+view from the 10:29 save averaged 26.36 fps over 484 frames, with a
+43.86 ms 95th percentile and no GPU error in that window. A full circuit
+at stable 30 fps remains open. The device build uses the retained
+title-specific `70fa6008c58d` renderer overlay. The repository's standard
+classic renderer and its shader chain are built separately.
 
 ## Fork: M2 iPadOS 16.1 checkpoint, 2026-11-17
 

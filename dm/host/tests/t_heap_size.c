@@ -127,12 +127,39 @@ static void used_memory(size_t heap_size) {
     assert(svc_dispatch(0x29, r, 0) == 0);
     assert(r[0] == 0 && r[1] == heap_size + DM_GAME_MEM_USED);
 }
+
+static void mapped_reads(void) {
+    uint8_t out[2] = {0};
+    assert(!dm_guest_try_read_mapped((uintptr_t)g_heap, out, 1) && out[0] == 0x5a);
+    assert(dm_guest_try_read_mapped((uintptr_t)g_heap + g_heap_cur - 1, out, sizeof out));
+    assert(dm_guest_try_read_mapped(UINT64_MAX, out, sizeof out));
+
+    assert(pthread_mutex_lock(&g_map_lock) == 0);
+    assert(dm_guest_try_read_mapped((uintptr_t)g_heap, out, 1));
+    assert(pthread_mutex_unlock(&g_map_lock) == 0);
+
+    assert(mprotect(g_alias, 2 * page, PROT_READ | PROT_WRITE) == 0);
+    const size_t before = page - 1;
+    g_alias[before] = 0x42;
+    g_alias[page] = 0x73;
+    assert(alias_pages(page - 4096, 4096, 1) == 1);
+    assert(!dm_guest_try_read_mapped((uintptr_t)g_alias + before, out, 1) && out[0] == 0x42);
+    assert(dm_guest_try_read_mapped((uintptr_t)g_alias + before, out, sizeof out) && out[1] == 0);
+    assert(alias_pages(page, 4096, 1) == 1);
+    assert(!dm_guest_try_read_mapped((uintptr_t)g_alias + before, out, sizeof out));
+    assert(out[0] == 0x42 && out[1] == 0x73);
+    assert(alias_pages(page - 4096, 8192, 0) == -2);
+    assert(mprotect(g_alias, 2 * page, PROT_NONE) == 0);
+    assert(dm_guest_try_read_mapped((uintptr_t)g_alias + before, out, sizeof out));
+}
+
 int main(void) {
     mem_init();
     page = (size_t)getpagesize(); g_heap_cap = 4 * page;
     assert(g_heap_cap < APP_POOL);
     // The reservation stays lazy; only four host pages of its heap are used.
     success(2 * page); used_memory(2 * page);   // initial growth
+    mapped_reads();
     success(3 * page); used_memory(3 * page);   // further growth
     success(page); used_memory(page);         // shrink
     injected_error = EACCES; errno = EACCES; request(page);   // unchanged: no host operation despite stale errno

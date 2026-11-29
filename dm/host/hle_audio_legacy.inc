@@ -23,14 +23,14 @@ typedef struct {
     int ch;
     _Atomic int state;
     _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
-    gbuf *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
-    gbuf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side
+    void *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
+    void *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side
     uint64_t pos;                      // Bytes already played of the current block
     AudioUnit au;
     int au_ready;                     // a failed setup/reset can leave an instance still owning the callback
     _Atomic unsigned au_callbacks;   // includes the meter after backend_pull drops its consumer claim
     const void *object_key;
-    int host_key;
+    int host_key, sink_pcm;
     int real_requested, mute;           // cached at open, never getenv() on the device callback
     _Atomic int consumer, pulling;      // one queue consumer even if a failed Stop leaves stale callbacks
     int backend;                       // BK_*: the running consumer. Start, Stop and the background suspend change it only under g_aos_lock and act on it rather than re-deriving it from state and g_suspended
@@ -108,6 +108,33 @@ static void *event_notify(void *p) {
     return NULL;
 }
 
+typedef struct { const uint8_t *data; uint64_t size; } pcm_span;
+
+static pcm_span queued_pcm(const aout *a, const void *buffer) {
+    if (a->host_key) {
+        const aout_buf *b = buffer;
+        return (pcm_span){b->ptr ? (const uint8_t *)b->ptr + b->offset : NULL, b->size};
+    }
+    const gbuf *b = buffer;
+    return (pcm_span){b->ptr, b->size};
+}
+
+// AudioRenderer produces six channels followed by their existing stereo
+// fold. Classic AudioOut opens a two-channel sink, so queue that fold.
+static int pack_sink_stereo(aout_buf *b) {
+    const size_t frame_size = DM_AUDIO_SINK_CHANNELS * sizeof(int16_t);
+    if (!b || !b->ptr || b->offset > b->cap || b->size > b->cap - b->offset ||
+        b->offset % _Alignof(int16_t) || b->size % frame_size) return 0;
+    int16_t *samples = (int16_t *)((uint8_t *)b->ptr + b->offset);
+    const size_t frames = b->size / frame_size;
+    for (size_t i = 0; i < frames; ++i) {
+        samples[2 * i] = samples[DM_AUDIO_SINK_CHANNELS * i + 6];
+        samples[2 * i + 1] = samples[DM_AUDIO_SINK_CHANNELS * i + 7];
+    }
+    b->size = frames * 2 * sizeof *samples;
+    return 1;
+}
+
 // Take n bytes from the pending queue and hand them to the output side; once a whole block has played, move it to released and notify the ordinary thread.
 static void pull(aout *a, uint8_t *dst, uint64_t n) {
     int released = 0;
@@ -118,11 +145,12 @@ static void pull(aout *a, uint8_t *dst, uint64_t n) {
         if (qh == qt || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) {
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
             memset(dst, 0, n); break; }
-        gbuf *b = a->q[qh & (QMAX - 1)];
-        uint64_t k = b->size - a->pos; if (k > n) k = n;
-        memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+        void *b = a->q[qh & (QMAX - 1)];
+        const pcm_span block = queued_pcm(a, b);
+        uint64_t k = block.size - a->pos; if (k > n) k = n;
+        if (k) memcpy(dst, block.data + a->pos, k);
         dst += k; n -= k; a->pos += k;
-        if (a->pos >= b->size) {
+        if (a->pos >= block.size) {
             uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
             uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
             if (rw - rr == RELMAX) die("AudioOut released queue overflow");
@@ -631,20 +659,35 @@ HLE_FORCE("_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", "buf
 }
 HLE_FORCE("_ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE", "buffer data pointer", void *, h_au_BufPtr, const gbuf *b) { return b->ptr; }
 HLE_FORCE("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", "buffer data size", uint64_t, h_au_BufSize, const gbuf *b) { return b->size; }
-HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", "append a buffer to play", unsigned, h_au_Append, void *g, gbuf *b) {
-    aout *a = ao(g);
-    // Diagnostic switch DM_AUDIO_DUMP=<file>: every PCM block the game appends is written out as is (16-bit, 48 kHz, channel count per the OpenAudioOut log, usually 6). Used to judge "did a given sound play or not":
-    // cross-correlate the original game's audio against it (this is how the tier-one drop sound was verified). The file is opened only when the variable is set; when unset this costs only one extra cached check
-    { static FILE *df; static int on = -1; if (on < 0) { const char *e = getenv("DM_AUDIO_DUMP"); on = e != NULL; if (on && !(df = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_DUMP cannot open %s", e); }
-      if (df && b && b->ptr && b->size) fwrite(b->ptr, 1, (size_t)b->size, df); }
+static unsigned append_pcm(aout *a, void *buffer) {
+    if (!buffer) return 0;
     pthread_mutex_lock(&a->m);
     uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);
     int ok = qt - qh < QMAX;
-    if (ok) { a->q[qt & (QMAX - 1)] = b; atomic_store_explicit(&a->q_tail, qt + 1, memory_order_release); }
+    if (ok && a->sink_pcm) ok = pack_sink_stereo(buffer);
+    if (ok) {
+        // DM_AUDIO_DUMP records the PCM stream sent to this output.
+        static FILE *df;
+        static int on = -1;
+        if (on < 0) {
+            const char *e = getenv("DM_AUDIO_DUMP");
+            on = e != NULL;
+            if (on && !(df = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_DUMP cannot open %s", e);
+        }
+        if (df) {
+            const pcm_span block = queued_pcm(a, buffer);
+            if (block.data && block.size) fwrite(block.data, 1, (size_t)block.size, df);
+        }
+        a->q[qt & (QMAX - 1)] = buffer;
+        atomic_store_explicit(&a->q_tail, qt + 1, memory_order_release);
+    }
     pthread_mutex_unlock(&a->m);
-    return ok;      // bool: false when the queue is full (the real device has a limit too)
+    return ok;
 }
+
+HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", "append a buffer to play",
+          unsigned, h_au_Append, void *g, gbuf *b) { return append_pcm(ao(g), b); }
 HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a played buffer; NULL if none", gbuf *, h_au_Released, void *g) {
     aout *a = ao(g); gbuf *b = NULL;
     pthread_mutex_lock(&a->m);
@@ -692,21 +735,23 @@ HLE_FORCE("_ZN2nn5audio22GetAudioInChannelCountEPKNS0_7AudioInE", "recording cha
 HLE_FORCE("_ZN2nn5audio22GetAudioInSampleFormatEPKNS0_7AudioInE", "recording sample format", int, h_ai_Fmt, const void *g) { (void)g; return FMT_PCM16; }
 
 // Host-internal PCM output (used by the in-process audio renderer, see hle_audren.c): the same AudioOut machinery (real output / silent sink / background take-over), keyed by a host-allocated dummy object
-void *dm_pcmout_open(int ch) {
+static void *pcmout_open(int ch, int sink_pcm) {
     void *key = calloc(1, 64); uint8_t param[8] = {0}; *(uint16_t *)(param + 4) = (uint16_t)ch;
     if (au_open_at(key, NULL, "AudioRenderer", param, NULL)) die("host PCM output cannot be opened");
     aout *a = ao(key);
     a->host_key = 1;
+    a->sink_pcm = sink_pcm;
     a->rel_sem = dispatch_semaphore_create(0);
     return key;
 }
 // Wait until the output releases a block, at most ms milliseconds (spurious returns are fine: the caller checks dm_pcmout_released again)
 int dm_audio_route(void) { return 2; }
-void *dm_pcmout_open_sink(void) { return dm_pcmout_open(2); }
+void *dm_pcmout_open(int ch) { return pcmout_open(ch, 0); }
+void *dm_pcmout_open_sink(void) { return pcmout_open(2, 1); }
 void dm_pcmout_wait(void *k, int ms) { dispatch_semaphore_wait(ao(k)->rel_sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * 1000000)); }
 void dm_pcmout_start(void *k) { au_start_at(k, NULL); }
 void dm_pcmout_close(void *k) { au_close(k, NULL); free(k); }   // stop, take it out of the registry (frees its AOMAX slot), free it and its key
-int dm_pcmout_append(void *k, void *b) { return (int)h_au_Append(k, b); }
+int dm_pcmout_append(void *k, void *b) { return (int)append_pcm(ao(k), b); }
 void *dm_pcmout_released(void *k) { return h_au_Released(k); }
 
 // Front-end lifecycle / audio session interruption: suspend real audio output, with the silent sink taking over real-time consumption meanwhile (pacing unbroken); switch back to the AudioUnit on resume.

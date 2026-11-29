@@ -8541,7 +8541,12 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         if (pending) { rp_begin_ex(1); rp_end(); }
     }
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
-    if (R.has_sc && !g_enc) {
+    // Metal render-target extents are positive. A scissor covering
+    // pixel (0, 0) intersects any target, so only resolve textures for
+    // scissors that can be outside the pass.
+    const bool scissor_covers_origin = R.sc.x <= 0 && R.sc.y <= 0 &&
+        (int64_t)R.sc.x + R.sc.w > 0 && (int64_t)R.sc.y + R.sc.h > 0;
+    if (R.has_sc && !g_enc && !scissor_covers_origin) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
         if (x1 > (long)tw0) x1 = tw0; if (y1 > (long)th0) y1 = th0;

@@ -179,25 +179,30 @@ static const int g_devinfo2[] = {
 // Age of Calamity 9.6, Link's Awakening 8, Odyssey 7.3, Three Houses 6.5); SDK 11 and later take 55.15
 __attribute__((weak)) int dm_sdk_major(void) { return 0; }   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
+__attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
 __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
 static void nvn_api(int api[2]) {
 #ifdef DM_MULTI_GAME
-    if (DM_GAME_NVN_API_MAJOR >= 0) { api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR;
-        LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]); }
-    else { int m = dm_sdk_major(); api[0] = DM_SDK_OLD(m) ? 53 : g_devinfo[0]; api[1] = DM_SDK_OLD(m) ? 313 : g_devinfo[1];
-        LOG("[nvn] device API %d.%d (SDK %d)", api[0], api[1], m); }
-#else
-#ifdef DM_GAME_NVN_API_MAJOR
-    api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
-#else
-    // The Switch 2's NVN2 is API 231: Donkey Kong Bananza (SDK 20.5.19 Ounce) requires major == 231 and minor >= 30 (main+0x5c61a4) and creates its graphics system only then.
-    // 30 is that floor, not a value measured on hardware
-    int m = dm_sdk_major();
-    if (dm_sdk_ounce()) { api[0] = 231; api[1] = 30; }
-    else { api[0] = DM_SDK_OLD(m) ? 53 : g_devinfo[0]; api[1] = DM_SDK_OLD(m) ? 313 : g_devinfo[1]; }
-    LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
+    if (DM_GAME_NVN_API_MAJOR >= 0) {
+        api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR;
+        LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
+        return;
+    }
+#elif defined(DM_GAME_NVN_API_MAJOR)
+    api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR;
+    LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
+    return;
 #endif
-#endif
+    int sdk = dm_sdk_major();
+    int ounce = dm_sdk_ounce();
+    if (ounce) {
+        api[0] = 231;
+        if (!dm_sdk_nvn2_item(1, &api[1])) api[1] = g_devinfo2[1];
+    } else {
+        api[0] = DM_SDK_OLD(sdk) ? 53 : g_devinfo[0];
+        api[1] = DM_SDK_OLD(sdk) ? 313 : g_devinfo[1];
+    }
+    LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], sdk, ounce ? ", Switch 2" : "");
 }
 NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
     (void)d;

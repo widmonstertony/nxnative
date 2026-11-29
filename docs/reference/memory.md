@@ -63,6 +63,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 
 ## Heap and application pool
 
+### Small renderer reads can repeatedly enter Mach
+
+- **Symptom:** classic Metal draw replay spends CPU time in `vm_read_overwrite` while reading small material indices and texture-pool headers from guest memory.
+- **Cause:** each read asks Mach to validate the whole range, including ranges already covered by the host heap and mapped-page records.
+- **Fix:** `dm_guest_try_read_mapped` copies within the active heap or a fully mapped physical alias range under the host memory-map lock. It declines on contention or an unproven range, so the renderer still uses its checked Mach read for those cases. Holding the map lock through the copy keeps decommit and alias unmapping from racing the read.
+- **Check:** `make -C dm/host/tests GAME=0400486024DEC000 heap_size` covers heap bounds, alias page boundaries and holes, decommit, address wrap and lock contention.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#merged-runtime-on-m2-ipados-161), classic Metal on M2 iPadOS 16.1.
+
 ### Provisional Unreal layout leaves no heap
 
 - **Symptom:** `SetHeapSize OOM: req 0x600000 > cap 0`, followed by an SDK abort in `nninitStartup` on the first provisional boot.

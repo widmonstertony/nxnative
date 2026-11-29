@@ -825,6 +825,24 @@ static void alias_initialize(uint64_t off, size_t size) {
 static int memory_contains(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t size) {
     return addr >= base && size <= capacity && addr - base <= capacity - size;
 }
+
+int dm_guest_try_read_mapped(uint64_t addr, void *out, size_t len) {
+    // Graphics callers can already hold a registry lock. Never wait for
+    // the mapping lock here. Keep it across the copy if we get it so a
+    // concurrent heap shrink, alias unmap, or teardown cannot remove backing.
+    if (!len || pthread_mutex_trylock(&g_map_lock)) return 1;
+    int readable = 0;
+    if (atomic_load_explicit(&g_mem_ready, memory_order_acquire)) {
+        const uint64_t alias = (uintptr_t)g_alias;
+        readable = dm_guest_heap_readable(addr, len) ||
+            (alias && g_alias_bits && memory_contains(alias, g_alias_cap, addr, len) &&
+             !alias_unmapped(addr - alias, len));
+        if (readable) memcpy(out, (const void *)(uintptr_t)addr, len);
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return !readable;
+}
+
 static uint32_t map_arguments(uint64_t dst, uint64_t src, uint64_t size) {
     if ((dst | src) & 0xfff) return 0xCC01;
     if (!size || (size & 0xfff)) return 0xCA01;
