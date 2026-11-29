@@ -927,9 +927,26 @@ Build 60.500 applied a 3,880,324-byte program update to the M2 test iPad.
 The original save and game-image fingerprints matched. The treehouse
 view from the 10:29 save averaged 26.36 fps over 484 frames, with a
 43.86 ms 95th percentile and no GPU error in that window. A full circuit
-at stable 30 fps remains open. The device build uses the retained
-title-specific `70fa6008c58d` renderer overlay. The repository's standard
-classic renderer and its shader chain are built separately.
+at stable 30 fps remains open.
+
+The TonTon compatibility framework builder includes the 60.500 renderer
+sources, texture layout, and iPadOS memory profile. For a local 1.1.1
+(v131072) framework using `b-70fa6008c58d`, run the builder with
+`--retained-framework` to reuse the guest sections and their tables.
+
+```sh
+python3 scripts/build_tonton_compatible_framework.py --engine . \
+    --retained-framework /path/to/DmGame0400486024DEC000.framework \
+    --work /path/to/build --title 0400486024DEC000 --modules main subsdk0 sdk \
+    --min-ios 16.1 --name 'The Legend of Zelda: Ocarina of Time' \
+    --version 1.1.1 --package-version v131072
+```
+
+The resulting framework uses the installed game's matching shader resources
+and per-game settings. The builder also accepts `--patched` instead of
+`--retained-framework` with `--shader-chain b-70fa6008c58d` when the
+matching rewritten modules are available locally. It builds without
+installing to a device or taking a save directory as input.
 
 ## Fork: M2 iPadOS 16.1 checkpoint, 2026-11-17
 

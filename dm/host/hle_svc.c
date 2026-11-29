@@ -382,9 +382,18 @@ static void mem_init_once(void) {
     //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
     //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
     // The alias and stack sizes come from the game profile (mem_alias / mem_stack, the Mac's alias region as above), the heap takes the rest of mem_reserve
+#if defined(DM_OOT_LEGACY_RENDERER)
+    // Match the low alias and stack addresses used by the retained iPadOS build.
+    g_alias = g_as + 0x10000000; g_alias_cap = alias;
+    g_stack = g_alias + g_alias_cap; g_stack_cap = dm_profile()->mem_stack;
+    g_heap = g_stack + g_stack_cap;
+    g_heap_cap = g_reserve - (size_t)(g_heap - g_as);
+    if (g_heap_cap < 0x10000000) die("classic address-space partitions exhausted the heap");
+#else
     g_heap = g_as + 0x10000000; g_heap_cap = RESERVE + g_pool_extra - dm_profile()->mem_alias - dm_profile()->mem_stack - 0x10000000;
     g_stack = g_heap + g_heap_cap; g_stack_cap = dm_profile()->mem_stack;
     g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
+#endif
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");

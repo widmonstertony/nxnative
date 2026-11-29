@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from build_tonton_ios import REPO, binary_minima, version
 
@@ -19,15 +20,90 @@ EXPORTS = (MARKER, *('dm_glue_' + s for s in (
     'version', 'start_game', 'present_game', 'focus_event', 'set_catalog', 'shader_chain')))
 ABI = 'tonton-independent-host-v1'
 SHELF_EXPORTS = ('dm_glue_shell_lifecycle', 'dm_glue_set_return')
+OOT_TITLE = '0400486024DEC000'
+OOT_CHAIN = 'b-70fa6008c58d'
+OOT_BUILD = 'v131072'
+OOT_MODULES = {
+    'main': 'e0f3ccfaf50065ae4ea01eb5aeb13b1a',
+    'subsdk0': 'b0110087a7b339ef74588d3bd0b4dd5d',
+    'sdk': '1643a838814f9c10c696f930ed681e7f',
+}
+TABLE_SUFFIXES = ('fixups.tsv', 'gates.tsv', 'obs.tsv', 'cuts.tsv')
 
 
 def build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs=2, env=None,
-                    package_version='', classic_shelf=False):
+                    package_version='', classic_shelf=False, shader_chain=None, retained_framework=None):
     if not re.fullmatch(r'[0-9A-F]{16}', title) or not modules or len(set(modules)) != len(modules) or any(
             not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]*', mod) for mod in modules):
         raise ValueError('Invalid title or module list')
     if minimum not in ('16.1', '17.0', '26.0'):
         raise ValueError('Expected an iOS 16.1, 17.0 or 26.0 build')
+    reference = None
+    if retained_framework is not None:
+        retained_framework = retained_framework.resolve()
+        framework = f'DmGame{title}.framework'
+        outputs = (work / framework, work / ('.' + framework), work / 'objects/gen')
+        if any(retained_framework.is_relative_to(path.resolve()) for path in outputs):
+            raise ValueError('Choose a build work directory that preserves the retained input framework')
+        manifest = json.loads((retained_framework / 'game.manifest.json').read_text())
+        required = dict(schema=1, title_id=title, package_version=package_version, modules=list(modules),
+                        framework_executable='DmGame', loader='FH', tonton_host_abi=ABI, nro_count=0)
+        if (patched is not None or any(manifest.get(k) != v for k, v in required.items())
+                or manifest.get('chain') != OOT_CHAIN or shader_chain not in (None, OOT_CHAIN)):
+            raise ValueError('Expected a matching retained Ocarina independent game framework')
+        reference = (retained_framework / 'DmGame').resolve(strict=True)
+        patched = retained_framework / 'dm'
+        shader_chain = OOT_CHAIN
+    if shader_chain != OOT_CHAIN:
+        return _build_framework(engine, patched, work, title, modules, minimum, name, display_version,
+                                jobs, env, package_version, classic_shelf, shader_chain)
+    if (title != OOT_TITLE or package_version != OOT_BUILD or set(modules) != OOT_MODULES.keys()
+            or minimum == '26.0' or classic_shelf):
+        raise ValueError('The retained Ocarina chain requires v131072 and the iOS 16.1/17 independent host')
+    fixups = {module: (patched / f'{module}.fixups.tsv').read_text() for module in modules}
+    for module, build_id in OOT_MODULES.items():
+        if f'# BUILD_ID\t{build_id}' not in fixups[module].splitlines():
+            raise ValueError(f'{module}: unsupported Ocarina guest build')
+    component = engine / 'dm/gfx/nvn/oot16'
+    if not (component / 'nvn_mtl_legacy.inc').is_file():
+        raise ValueError('Build the retained Ocarina chain with the current engine checkout')
+    work = work.resolve()
+    if work.is_relative_to((engine / 'dm').resolve()):
+        raise ValueError('Build work must be outside the engine source directory')
+    work.mkdir(parents=True, exist_ok=True)
+    # These units use relative includes shared with the host. Assemble a private
+    # source tree so they can keep those includes and generated headers are local.
+    with tempfile.TemporaryDirectory(prefix='oot16-source-', dir=work) as tmp:
+        stage = Path(tmp)
+        shutil.copytree(engine / 'dm', stage / 'dm', symlinks=True,
+                        ignore=shutil.ignore_patterns('gen', 'build', '__pycache__', '.DS_Store'))
+        nvn = stage / 'dm/gfx/nvn'
+        for source in (nvn / 'oot16').iterdir():
+            if source.suffix in {'.c', '.h', '.S', '.m', '.inc'}:
+                target = nvn / source.name
+                target.unlink(missing_ok=True)
+                shutil.copyfile(source, target)
+        for source in (nvn / 'oot16/tex').iterdir():
+            target = nvn.parent / 'tex' / source.name
+            target.unlink()
+            shutil.copyfile(source, target)
+        shutil.copyfile(nvn / 'dmsh_chain.h', nvn / 'legacy/dmsh_chain.h')
+        profile = stage / 'dm/games' / title / 'game.tsv'
+        override_rows = profile.with_name('ios16-memory.tsv').read_text().splitlines()
+        overrides = dict(row.split() for row in override_rows if row and not row.startswith('#'))
+        rows = profile.read_text().splitlines(keepends=True)
+        for i, row in enumerate(rows):
+            key = row.split('\t', 1)[0]
+            if key in overrides:
+                rows[i] = f'{key}\t{overrides[key]}\n'
+        profile.write_text(''.join(rows))
+        shutil.rmtree(nvn / 'oot16')
+        return _build_framework(stage, patched, work, title, modules, minimum, name, display_version,
+                                jobs, env, package_version, classic_shelf, shader_chain, reference, fixups)
+
+
+def _build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs, env,
+                     package_version, classic_shelf, shader_chain, reference=None, fixups=None):
     nro = patched / 'nro.tsv'
     if nro.is_file() and any(line and not line.startswith(('#', 'refused\t')) for line in nro.read_text().splitlines()):
         raise ValueError('This version of the shared loader cannot validate additional NRO modules')
@@ -44,6 +120,8 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     if renderer == 'legacy' and classic_header.is_file():
         header = classic_header
     chain = 'b-' + re.search(r'^#define DMSH_CHAIN "([0-9a-f]+)"', header.read_text(), re.M)[1]
+    if shader_chain is not None and shader_chain != chain:
+        raise ValueError(f'Requested shader chain {shader_chain} does not match {chain}')
     build_dir = work / 'objects'
     build_dir.mkdir(parents=True, exist_ok=True)
     # gen_build derives this from the game-specific Makefile inputs. Run under
@@ -69,7 +147,7 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     class_sources.update(p for p in srcdir.glob('*_legacy.inc'))
     gfx = host.parent / 'gfx'
     for suffix in ('*.inc', '*.h'):
-        class_sources.update(gfx.rglob(suffix))
+        class_sources.update(p for p in gfx.rglob(suffix) if 'oot16' not in p.relative_to(gfx).parts)
     classes = {c for p in class_sources for c in
                re.findall(r'^\s*@interface\s+(\w+)\s*:', p.read_text(), re.M)}
     glue = build_dir / 'IndependentGameGlue.m'
@@ -91,6 +169,9 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     # exact chain selected by the renderer, including frozen classic trees.
     common.append(f'-DDM_INDEPENDENT_SHADER_CHAIN="{chain[2:]}"')
 
+    if chain == OOT_CHAIN:
+        common += ['-DDM_OOT_LEGACY_RENDERER=1', f'-DDM_OOT_DYNAMIC_RAW_CHAIN="{chain[2:]}"']
+
     def call_logged(cmd, logfile):
         with logfile.open('w') as log:
             status = subprocess.run(cmd, env=env, stdout=log, stderr=log)
@@ -109,8 +190,20 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         objects = list(pool.map(compile_unit, srcs))
     assembly = build_dir / 'embed.S'
-    linkflags = subprocess.check_output([sys.executable, str(ios / 'tools/gen_embed.py'), str(patched),
-                                        str(assembly), *modules], env=env, text=True)
+    if reference is None:
+        linkflags = shlex.split(subprocess.check_output(
+            [sys.executable, str(ios / 'tools/gen_embed.py'), str(patched), str(assembly), *modules],
+            env=env, text=True))
+    else:
+        sys.path.insert(0, str(REPO / 'dm/ios/tools'))
+        from build_game_framework import reference_assembly
+        text_ends = {}
+        for module, table in fixups.items():
+            match = re.search(r'^# TEXT_END\s+(0x[0-9a-f]+)$', table, re.M)
+            if match is None:
+                raise ValueError(f'{module}: missing TEXT_END in fixups')
+            text_ends[module] = int(match[1], 16)
+        linkflags, _ = reference_assembly(reference, '', modules, assembly, text_ends)
     listing = build_dir / 'objects.LinkFileList'
     listing.write_text(''.join(f'{obj}\n' for obj in objects))
     framework = f'DmGame{title}.framework'
@@ -118,7 +211,7 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     link = cc + ['-dynamiclib', '-fobjc-link-runtime', '-filelist', str(listing), str(assembly),
                  '-Wl,-dead_strip', f'-Wl,-install_name,@rpath/{framework}/DmGame',
                  *(f'-Wl,-exported_symbol,_{s}' for s in exports),
-                 *shlex.split(linkflags), *flags('DM_FRAMEWORKS'),
+                 *linkflags, *flags('DM_FRAMEWORKS'),
                  *[arg for f in ('UIKit', 'Foundation', 'AVFoundation', 'CoreMotion', 'CoreGraphics', 'CoreText',
                                  'QuartzCore', 'GameController', 'AudioToolbox', 'VideoToolbox', 'CoreMedia',
                                  'CoreVideo', 'Metal', 'MetalKit', 'MetalFX') for arg in ('-framework', f)],
@@ -138,7 +231,7 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     (staged / 'dm').mkdir(parents=True)
     shutil.copy2(executable, staged / 'DmGame')
     for module in modules:
-        for extension in ('fixups.tsv', 'gates.tsv', 'obs.tsv', 'cuts.tsv'):
+        for extension in TABLE_SUFFIXES:
             filename = f'{module}.{extension}'
             shutil.copyfile(patched / filename, staged / 'dm' / filename)
     (staged / 'Info.plist').write_bytes(plistlib.dumps(dict(
@@ -160,7 +253,10 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--engine', type=Path, required=True)
-    p.add_argument('--patched', type=Path, required=True)
+    inputs = p.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--patched', type=Path)
+    inputs.add_argument('--retained-framework', type=Path, help='Reuse the local Ocarina guest image and tables')
+    p.add_argument('--shader-chain', help='Select the shader ABI for rewritten module inputs')
     p.add_argument('--work', type=Path, required=True)
     p.add_argument('--title', required=True)
     p.add_argument('--modules', nargs='+', required=True)
@@ -171,6 +267,7 @@ if __name__ == '__main__':
     p.add_argument('--jobs', type=int, default=2)
     p.add_argument('--classic-shelf', action='store_true')
     a = p.parse_args()
-    print(build_framework(a.engine.resolve(), a.patched.resolve(), a.work.resolve(), a.title.upper(),
+    print(build_framework(a.engine.resolve(), a.patched and a.patched.resolve(), a.work.resolve(), a.title.upper(),
                           a.modules, a.min_ios, a.name, a.version, a.jobs, package_version=a.package_version,
-                          classic_shelf=a.classic_shelf))
+                          classic_shelf=a.classic_shelf, shader_chain=a.shader_chain,
+                          retained_framework=a.retained_framework and a.retained_framework.resolve()))

@@ -1,0 +1,4 @@
+# Address-space profile used by the retained iPadOS 16.1/17 renderer.
+mem_reserve	0x300000000
+mem_alias	0x98000000
+mem_map_limit	off

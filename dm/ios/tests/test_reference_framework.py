@@ -15,11 +15,11 @@ fw = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(fw)
 
 
-def host():
+def host(namespace='05'):
     data = bytearray(0x10000)
     struct.pack_into('<IIIIIIII', data, 0, 0xFEEDFACF, 0x100000C, 0, 2, 2, 304, 0, 0)
-    for at, segment, section, offset in [(32, '__TEXT', '__dm05mainimg', 0x4000),
-                                          (184, '__DM05mainW', '__img', 0xC000)]:
+    for at, segment, section, offset in [(32, '__TEXT', f'__dm{namespace}mainimg', 0x4000),
+                                          (184, f'__DM{namespace}mainW', '__img', 0xC000)]:
         struct.pack_into('<II', data, at, 0x19, 152)
         struct.pack_into('<I', data, at + 64, 1)
         p = at + 72
@@ -47,6 +47,17 @@ class ReferenceFramework(unittest.TestCase):
         self.assertEqual(proof[0]['sha256'], hashlib.sha256(host()[0x4000:0xC000]).hexdigest())
         self.assertIn('.incbin', asm.read_text())
         self.assertIn('__dmmainimg', asm.read_text())
+        self.assertIn('-Wl,-segprot,__DMmainW,rw,rw', flags)
+
+    def test_retains_an_independent_framework_without_a_namespace(self):
+        data = host('')
+        self.path.write_bytes(data)
+        asm = self.root / 'embed.S'
+        flags, proof = fw.reference_assembly(self.path, '', ['main'], asm, self.text_ends)
+        self.assertEqual([record['sha256'] for record in proof],
+                         [hashlib.sha256(data[start:end]).hexdigest()
+                          for start, end in [(0x4000, 0xC000), (0xC000, 0x10000)]])
+        self.assertIn('__TEXT,__dmmainimg', asm.read_text())
         self.assertIn('-Wl,-segprot,__DMmainW,rw,rw', flags)
 
     def test_wrong_namespace_rejected(self):

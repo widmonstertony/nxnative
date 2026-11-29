@@ -92,8 +92,8 @@ def verify_reference_mod0(reference, module, text, writable, text_end):
 
 
 def reference_assembly(reference, namespace, modules, output, text_ends):
-    if not re.fullmatch(r'[A-Za-z0-9]{2}', namespace or ''):
-        raise ValueError('reference-host requires a two-character namespace')
+    if namespace is None or (namespace and not re.fullmatch(r'[A-Za-z0-9]{2}', namespace)):
+        raise ValueError('reference-host requires a two-character namespace or an unnamespaced image')
     sections = host_sections(reference)
     lines, flags, proof = [], ['-Wl,-segprot,__TEXT,rwx,rx'], []
     for module in modules:
