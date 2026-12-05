@@ -29,11 +29,12 @@ import romfs_image
 import shader_lib
 import vol_space   # the space a build may write, with what APFS frees on demand
 import graphics_preset
-MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', 'nro.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
+MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
 MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ (not the Mac build's .metal sources or _b_build.json); an NVN game's b-<chain> goes in as one file of them (shader_lib.py)
 # read beside DM_NVN_SHMAP; any of them may be absent (a Vulkan or GL game has no c1_full.tsv). The shader pairs are the pipeline prebuild's (nvn_mtl.m pso_prebuild): without them the
 # app makes no pulling bases, a hybrid draw has no stand-in and a new pipeline compiles on the submit thread (build_ipa.sh copies them into the IPA the same way)
-TABLES = ('shader_map.tsv', 'pso_manifest.tsv', 'c1_full.tsv', 'cb_extent.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'mesh_pairs.tsv', 'desktop.tsv', 'resolution_levels.tsv')
+TABLES = ('shader_map.tsv', 'c1_full.tsv', 'cb_extent.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'mesh_pairs.tsv', 'desktop.tsv', 'resolution_levels.tsv')
+MANIFEST_TABLES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')   # prefer the compressed seed list when both exist
 RUNTIME_TABLES = ('game.tsv', 'shader_facts.tsv', 'bf_want.tsv')
 PSO_FILES = ('*.mtl4a', '*-prewarm-*.keys', 'prebuilt.tsv', 'rest_pairs.tsv', 'archive.tsv', 'prewarm.tsv')   # what the app takes of pso_offline.py's output folder
 EXE = 'nxnative'   # the launcher's file name (Contents/MacOS/nxnative)
@@ -98,9 +99,16 @@ def min_os(host):   # the host's deployment target (LC_BUILD_VERSION minos): the
     return m.group(1) if m else '14.0'
 
 
-def swift_sources():   # the settings window, with the iOS launcher's model and rows
-    return [HERE / 'Launcher.swift', HERE / 'ControllerMap.swift', HERE / 'DesktopControls.swift', HERE.parent / 'ios/Sources/LauncherSettings.swift', HERE.parent / 'ios/Sources/LauncherRow.swift', HERE.parent / 'ios/Sources/SaveSyncReport.swift', HERE.parent / 'ios/Sources/PrewarmUpload.swift']
+def launcher_sources():   # units the launcher compiles, and the headers those units include from this tree. The reuse key takes this list, so a header cannot drop out of it while the link still uses the unit
+    host = HERE.parent / 'host'
+    return [HERE / 'launcher.c', host / 'romfs_image.h', host / 'input_map.h', host / 'dm_input.h', host / 'save_sync.c', host / 'save_sync.h', host / 'save_sync_apple.m', host / 'save_cloudkit.m', host / 'romfs_identity.h',
+            host / 'hle_account_users.c', host / 'account_users.h',
+            host / 'session_events.c', host / 'session_events.h', host / 'lan_discovery.m', host / 'dm_lan_peers.h', host / 'net_socket.h']
 
+
+def swift_sources():   # the settings window, with shared settings and services
+    ios = HERE.parent / 'ios/Sources'
+    return [HERE / 'Launcher.swift', HERE / 'ControllerMap.swift', HERE / 'DesktopControls.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
 
 def launcher_localizations():
     return sorted((HERE / 'Localizations').glob('*.lproj/*.strings'))
@@ -115,15 +123,26 @@ def copy_launcher_localizations(resources):
     if notices.is_file(): shutil.copyfile(notices, resources / notices.name)
 
 
-def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main and the host's cloud-save code (its send after the host exits), linked by swiftc with the settings window (no Swift main: -parse-as-library)
+def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the host's cloud-save / session-event code and LAN discovery, linked by swiftc with the settings window (no Swift main: -parse-as-library)
+    units = [src for src in launcher_sources() if src.suffix in ('.c', '.m')]
     with tempfile.TemporaryDirectory(dir=out.parents[3]) as t:
-        srcs = (HERE / 'launcher.c', HERE.parent / 'host/save_sync.c', HERE.parent / 'host/save_sync_apple.m', HERE.parent / 'host/save_cloudkit.m')
-        objs = [Path(t) / (src.stem + '.o') for src in srcs]
-        for obj, src in zip(objs, srcs):
-            arc = ['-fobjc-arc'] if src.suffix == '.m' else []
-            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *arc, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
+        objs = [Path(t) / f'{src.stem}.o' for src in units]
+        for obj, src in zip(objs, units):
+            extra = ['-fobjc-arc'] if src.suffix == '.m' else []
+            run([clang, '-isysroot', sdk, '-arch', 'arm64', f'-mmacosx-version-min={minos}', '-O2', '-Wall', *extra, '-I', HERE.parent / 'host', '-c', '-o', obj, src])
         run([swiftc, '-sdk', sdk, '-target', f'arm64-apple-macos{minos}', '-O', '-swift-version', '5', '-parse-as-library', '-module-cache-path', Path(t) / 'module-cache',
-             '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'CloudKit', '-framework', 'AVFAudio', '-framework', 'CoreAudio'])
+             '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network', '-framework', 'CloudKit'])
+
+
+def icon_png(jpg, size, png):
+    """One size of the app icon, by sips. An icon it cannot convert stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a
+    file it does not take as an image (an empty one), so its output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
+    try: r = subprocess.run(['sips', '-s', 'format', 'png', '-z', str(size), str(size), str(jpg), '--out', str(png)], capture_output=True, text=True)
+    except OSError as e: said = str(e)
+    else:
+        if not r.returncode and png.is_file() and png.stat().st_size > 0: return
+        said = next(iter(((r.stderr or '').strip() or (r.stdout or '').strip()).splitlines()), f'exit code {r.returncode}')
+    raise SystemExit(f'sips: cannot convert the icon {jpg} ({said}): --icon (the NSP script\'s --icon / ICON) names another image, a JPEG or PNG')
 
 
 def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .icns holds
@@ -131,7 +150,7 @@ def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .ic
         s = Path(t) / 'AppIcon.iconset'; s.mkdir()
         for n in ICON_SIZES:
             for k, suffix in ((1, ''), (2, '@2x')):
-                run(['sips', '-s', 'format', 'png', '-z', n * k, n * k, jpg, '--out', s / f'icon_{n}x{n}{suffix}.png'])
+                icon_png(jpg, n * k, s / f'icon_{n}x{n}{suffix}.png')
         run(['iconutil', '-c', 'icns', s, '-o', out])
 
 
@@ -147,6 +166,8 @@ def info_plist(a, minos, icon):
          'CFBundleVersion': a.version or '1.0', 'CFBundleShortVersionString': a.version or '1.0', 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': EXE,
          'CFBundleInfoDictionaryVersion': '6.0', 'CFBundleDevelopmentRegion': 'en', 'LSMinimumSystemVersion': minos, 'LSArchitecturePriority': ['arm64'], 'NSHighResolutionCapable': True,
          'NSBluetoothAlwaysUsageDescription': 'Connect Switch 2 Joy-Con and Pro Controllers over Bluetooth.',
+         'NSLocalNetworkUsageDescription': 'Finds other players on this Wi-Fi for local play.',
+         'NSBonjourServices': ['_http._tcp'],   # lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h)
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1,
          'DMForkPatches': fork_patches(), 'DMControllerMappings': 1, 'NSIsTouchNative': True}
     # the front ends show DMDisplayVersion, else DMPackageVersion: CFBundleShortVersionString is 1.0 when the packed update has no display version of its own (#953)
@@ -333,7 +354,7 @@ def is_chain_library(msl): return shader_lib.name_of(msl).startswith('b-')   # n
 
 def msl_inputs(msl):
     """The input files of the shader libraries, which the reuse key follows: the library's one file, or the folder's files that go in. [] when no library is among them"""
-    if is_chain_library(msl) and str(shader_lib.view(msl)).endswith('.img'): return [Path(shader_lib.image_of(msl))] if any(n.endswith('.metallib') for n in shader_lib.app_files(msl)) else []
+    if is_chain_library(msl) and str(shader_lib.view(msl)).endswith('.img'): return [Path(shader_lib.image_of(msl))] if shader_lib.has_app_library(msl) else []
     files = sorted(p for pat in MSL_FILES for p in Path(msl).glob(pat) if p.is_file() and p.name != '_b_build.json' and not detritus(p.name))
     return files if any(p.suffix == '.metallib' for p in files) else []
 
@@ -373,6 +394,8 @@ def selected_inputs(a, extras=()):
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
         raise SystemExit(f'no pipeline archive with its prebuilt.tsv in {a.pso}')
     tables = [Path(a.tables) / n for n in TABLES if (Path(a.tables) / n).is_file()]
+    manifest = next((Path(a.tables) / n for n in MANIFEST_TABLES if (Path(a.tables) / n).is_file()), None)
+    if manifest: tables.append(manifest)
     desktop = HERE.parent / 'games' / a.title_id.upper() / 'desktop.tsv'
     if not any(p.name == 'desktop.tsv' for p in tables) and desktop.is_file(): tables.append(desktop)
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
@@ -538,9 +561,7 @@ def pack(a):
         if not codesign: raise SystemExit('codesign is not available')
         codesign = Path(codesign).resolve()
         minos = min_os(a.host)
-        sources = [Path(__file__).resolve(), HERE / 'launcher.c', HERE.parent / 'host/romfs_image.h', HERE.parent / 'host/romfs_identity.h',
-                   HERE.parent / 'host/save_sync.c', HERE.parent / 'host/save_sync_apple.m', HERE.parent / 'host/save_cloudkit.m', HERE.parent / 'host/save_sync.h', HERE.parent / 'host/input_map.h', HERE.parent / 'host/dm_input.h', HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nacp.py', HERE.parent / 'tools/romfs_image.py'] + [HERE.parent / 'tools/nso_syms.py'] + swift_sources() + launcher_localizations()
-        sources += graphics_preset.sources()
+        sources = [Path(__file__).resolve(), *launcher_sources(), HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nso_syms.py'] + swift_sources() + launcher_localizations() + graphics_preset.sources() + [HERE.parent / 'tools/nacp.py', HERE.parent / 'tools/romfs_image.py']
         if (HERE / 'DesktopControlsNotices.txt').is_file(): sources.append(HERE / 'DesktopControlsNotices.txt')
         large = {*msls, *pso, *(p for x in programs for p in x[5])}   # the shader libraries and pipeline archives (13.5 GB for Ocarina of Time): by stat, as the RomFS trees below
         def tree(p):   # a folder's entries; a RomFS image's one row as a large file's (as_packed)
@@ -583,6 +604,8 @@ def pack(a):
     if need:
         free = vol_space.free_bytes(res)
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
+    icon = bool(a.icon)
+    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')   # convert before compiling the launcher or copying multi-GB game files so an unreadable icon fails at once
     step('launcher and host (external game image)' if a.external_romfs else f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
     build_launcher(mac / EXE, minos, clang, swiftc, sdk)
     copy_launcher_localizations(res)
@@ -658,8 +681,6 @@ def pack(a):
             rows.append('\t'.join([n, 'exe=@C@/MacOS/dmhost', f'arg=@R@/dm/p{n}', 'cwd=@S@', f'DM_ROMFS=@R@/{ptop}', f'DM_MSL_DIR=@R@/msl/p{n}'] + ([f'DM_NVN_SHMAP=@R@/dm/p{n}/shader_map.tsv'] if (pdm / 'shader_map.tsv').is_file() else []) + [f'DM_PROGRAM={n}']))
         (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
     graphics = graphics_preset.prepare(a.title_id, a.patched, a.romfs, dm)
-    icon = bool(a.icon)
-    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')
     info = info_plist(a, minos, icon)
     if graphics: info['DMGraphicsUpgradeCommit'] = '30eb9960'
     if a.external_romfs:

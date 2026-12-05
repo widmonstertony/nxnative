@@ -13,8 +13,6 @@
 #include <unistd.h>
 #include <limits.h>
 #include <dlfcn.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include "hle.h"
 #include "host_image.h"
 #include "window_size.h"   // WINDOW_SIZE stubs
@@ -76,60 +74,8 @@ static void parse_dynamic(module_t *m) {
     build_symhash(m);
 }
 
-static void *module_sym_linear(module_t *m, const char *name) {
-    for (unsigned i = 1; i < m->nsym; i++) {
-        const Elf64_Sym *s = &m->symtab[i];
-        if (s->st_shndx && !strcmp(m->strtab + s->st_name, name)) return m->base + s->st_value;
-    }
-    return NULL;
-}
-// Symbol name hash table: inserted in ascending index order, not overwritten if the same name is already there ⇒ lookup results are identical, entry by entry, to a linear scan (the first defined symbol with that name).
-// Of the 91–99 ms of ① host loading, relocation + forced take-over took 77–86 ms, mainly because every by-name relocation scanned the symbol tables of two modules linearly
-static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
-static void build_symhash(module_t *m) {
-    unsigned cap = 16; while (cap < m->nsym * 2) cap <<= 1;
-    m->symh = calloc(cap, sizeof *m->symh); m->symh_mask = cap - 1;
-    for (unsigned i = 1; i < m->nsym; i++) {
-        const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
-        const char *nm = m->strtab + s->st_name;
-        for (unsigned j = sym_hash(nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
-            if (!m->symh[j]) { m->symh[j] = i; break; }
-            if (!strcmp(m->strtab + m->symtab[m->symh[j]].st_name, nm)) break;   // The same name already exists with a smaller index: keep that one
-        }
-    }
-}
-static unsigned long g_symchk_n, g_symchk_bad;
-void *module_sym(module_t *m, const char *name) {
-    unsigned long nq; (void)nq;
-    if (!m->symh) return module_sym_linear(m, name);
-    void *r = NULL;
-    for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
-        const Elf64_Sym *s = &m->symtab[m->symh[j]];
-        if (!strcmp(m->strtab + s->st_name, name)) { r = m->base + s->st_value; break; }
-    }
-    static int chk = -1; if (chk < 0) chk = getenv("DM_SYMCHECK") != NULL;
-    if (chk) { void *l = module_sym_linear(m, name); g_symchk_n++; nq = g_symchk_n;
-               if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, r, l); } }
-    return r;
-}
-static void *loaded_sym(const char *name) {   // caller holds g_modules_mu, or is doing startup relocation before guest threads run
-    for (int i = 0; i < g_nloaded; i++) { void *p = module_sym(g_loaded[i], name); if (p) return p; }
-    return NULL;
-}
-void *guest_sym(const char *name) {
-    pthread_rwlock_rdlock(&g_modules_mu); void *p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
-    return p;
-}
-void *guest_module_sym(uintptr_t base, const char *name) {
-    void *symbol = NULL;
-    pthread_rwlock_rdlock(&g_modules_mu);
-    for (int i = 0; i < g_nloaded; ++i) {
-        module_t *m = g_loaded[i];
-        if ((uintptr_t)m->base == base) { symbol = module_sym(m, name); break; }
-    }
-    pthread_rwlock_unlock(&g_modules_mu);
-    return symbol;
-}
+#include "loader_symbols.inc"
+
 // For modules with the patch area before the base (patch_off < 0) addresses in the patch area count too, as for modules whose patch area follows the image (crash reports, the GC pause's "in guest code" test)
 module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; i++) {
@@ -151,35 +97,37 @@ int dm_game_imports(const char *prefix) {
     return 0;
 }
 
-// SDK major version, from the version string the SDK's libraries keep in the sdk module's read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
+// SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
-// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no sdk module or no version string
+// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
 int dm_sdk_major(void) {
     static int major = -1;
     if (major >= 0) return major;
     major = 0;
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;   // read-only data, data and bss
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms && !major; i++) {
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
             if (p - b < 11 || strncasecmp(p - 11, "NintendoSDK", 11)) continue;
             const char *v = p + 7;
             while (v < e && ((*v >= 'A' && *v <= 'Z') || (*v >= 'a' && *v <= 'z'))) v++;   // a variant name ("Generic") and its '_'
             if (v > p + 7 && v < e && *v == '_') v++;
-            if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d)", p + 7, major); break; }
+            if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d, in %s)", p + 7, major, ms[i]->name); break; }
         }
     }
-    if (!major) LOG("[RED] sdk: no SDK version string in the sdk module; SDK-dependent behaviour takes the newer SDKs' side");
+    if (!major) LOG("[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side");
     return major;
 }
 
-// Whether the sdk module was built for the Switch 2 ("Ounce"): its file system access log line names the build spec ("FS_ACCESS: { sdk_version: 20.5.19, spec: Ounce }";
+// Whether an SDK module was built for the Switch 2 ("Ounce"): its file system access log line names the build spec ("FS_ACCESS: { sdk_version: 20.5.19, spec: Ounce }";
 // Switch 1 SDKs say "spec: NX"). The Switch 2's NVN (NVN2) reports another API version (hle_nvn.c nvn_api)
 int dm_sdk_ounce(void) {
     static int ounce = -1;
     if (ounce >= 0) return ounce;
     ounce = 0;
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms && !ounce; i++) {
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;
         if (memmem(b, (size_t)(e - b), "spec: Ounce", 11)) ounce = 1;
     }
     if (ounce) LOG("sdk: built for the Switch 2 (spec: Ounce)");
@@ -189,8 +137,9 @@ int dm_sdk_ounce(void) {
 // NVN 53's device-info switch in SDK 5.4.0 uses signed word offsets from its table. Case 0 returns the 53 set before the dispatch; case 1 sets the minor and branches to the same epilogue.
 // Read both cases from the mapped SDK without calling its driver. Fall back when the compiler laid the switch out differently.
 int dm_sdk_nvn1_minor(void) {
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const module_t *m = &g_mod[i];
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        const module_t *m = ms[i];
         const uint32_t *text = (const uint32_t *)m->base;
         int minor = -1;
         for (size_t p = 0; p + 5 < m->text_end / 4; p++) {
@@ -217,9 +166,49 @@ int dm_sdk_nvn1_minor(void) {
             if (minor >= 0) return -1;
             minor = (int)((b[0] >> 5) & 0xffff);
         }
-        return minor;
+        if (minor >= 0) return minor;
     }
     return -1;
+}
+
+// The constants NVN2's own nvnDeviceGetInteger answers: the driver is compiled into the game's sdk, and its API and GPU code versions move with the SDK (20.5.19: API 231.30, GPU code minor 17;
+// 21.4.4: 231.39 and 20). Games check them: Splatoon Raiders requires minor >= 39 and otherwise creates no graphics system (main+0x31b86b0). The driver's switch over the items loads w0 with the
+// major first, then jumps through a byte table: mov w0, #231 / adr / adrp + add (the table) / ldrb / add, lsl #2 / br, with cmp wN, #<last item> before it. A case that is a constant is mov w0, #v; b.
+// Returns 1 with *out set when item has such a case; 0 for a case that reads something else (most items go through the driver's table lookup or read the GPU's description), or no such switch
+int dm_sdk_nvn2_item(unsigned item, int *out) {
+    static const uint8_t *table; static const uint32_t *cases; static unsigned last; static int found = -1;
+    if (found < 0) {
+        found = 0;
+        module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+        for (int i = 0; i < nms && !found; i++) {
+            const uint32_t *t = (const uint32_t *)ms[i]->base; size_t n = ms[i]->ro_off / 4;
+            for (size_t p = 8; p + 9 < n && !found; p++) if (t[p] == 0x52801CE0) {   // mov w0, #231
+                const uint8_t *tb = NULL; const uint32_t *adr = NULL; int lim = -1, ldrb = 0, br = 0;
+                for (size_t q = p - 8; q <= p + 8; q++) {
+                    uint32_t w = t[q];
+                    if ((w & 0xFFC0001F) == 0x7100001F) lim = (w >> 10) & 0xFFF;   // cmp wN, #imm
+                    else if ((w & 0x9F000000) == 0x90000000 && (t[q + 1] & 0xFFC00000) == 0x91000000) {   // adrp + add
+                        int64_t pg = (int64_t)(((w >> 3) & 0x1FFFFC) | ((w >> 29) & 3)); if (pg & 0x100000) pg -= 0x200000;
+                        tb = (const uint8_t *)(((uintptr_t)&t[q] & ~(uintptr_t)0xFFF) + (uintptr_t)(pg * 4096) + ((t[q + 1] >> 10) & 0xFFF));
+                    } else if ((w & 0x9F000000) == 0x10000000) {   // adr
+                        int64_t off = (int64_t)(((w >> 3) & 0x1FFFFC) | ((w >> 29) & 3)); if (off & 0x100000) off -= 0x200000;
+                        adr = (const uint32_t *)((const char *)&t[q] + off);
+                    } else if ((w & 0xFFE0FC00) == 0x38606800) ldrb = 1;   // ldrb wK, [xT, xI]
+                    else if ((w & 0xFFFFFC1F) == 0xD61F0000) br = 1;       // br
+                }
+                if (!tb || !adr || lim <= 1 || !ldrb || !br) continue;
+                const char *ro = (const char *)ms[i]->base + ms[i]->ro_off, *ro_end = (const char *)ms[i]->base + ms[i]->key_page_off;
+                if ((const char *)tb < ro || (const char *)tb + lim >= ro_end) continue;
+                table = tb; cases = adr; last = (unsigned)lim; found = 1;
+            }
+        }
+        if (dm_sdk_ounce() && !found) LOG("[RED] sdk: NVN2's nvnDeviceGetInteger switch not found; the device answers the newest versions known");
+    }
+    if (!found || item > last) return 0;
+    const uint32_t *c = cases + table[item];
+    if ((c[0] & 0xFFE0001F) != 0x52800000 || (c[1] & 0xFC000000) != 0x14000000) return 0;   // mov w0, #imm16; b
+    *out = (int)((c[0] >> 5) & 0xFFFF);
+    return 1;
 }
 
 // Cross-module symbol resolution: first look for a definition in the loaded modules, and only if not found hand over to HLE / stubs
@@ -239,9 +228,10 @@ static int sdk_has_local_language_list(void) {
         "20.5.19, spec: Ounce }", "20.5.25, spec: Ounce }", "21.4.0, spec: Ounce }",
         "21.4.1, spec: Ounce }", "22.2.8, spec: Ounce }", "22.2.10, spec: Ounce }",
     };
-    for (int i = 0; i < g_nmod; i++) {
-        module_t *m = &g_mod[i];
-        if (strcmp(m->name, "sdk") || m->ro_off >= m->data_off || m->data_off > m->size ||
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        module_t *m = ms[i];
+        if (m->ro_off >= m->data_off || m->data_off > m->size ||
             !module_sym(m, k_language_list) || !module_sym(m, k_language_count)) continue;
         const uint8_t *p = m->base + m->ro_off, *end = m->base + m->data_off;
         while ((p = memmem(p, (size_t)(end - p), prefix, sizeof prefix - 1))) {
@@ -398,11 +388,16 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "WINDOW_SIZE")) m->window_size = v != 0;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
+        else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
+        else if (!strcmp(key, "LANOIRE_RENDER_SKIP")) m->lanoire_render_skip = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
+        else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
+        else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
+        else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;
@@ -420,6 +415,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "UNITY_TARGET_FPS")) m->unity_target_fps = v;
         else if (!strcmp(key, "UNITY_NVN_COUNT")) m->unity_nvn_count = (uint32_t)v;
         else if (!strcmp(key, "UNITY_NVN_PERIOD")) m->unity_nvn_period = (uint32_t)v;
+        else if (!strcmp(key, "UNITY_NVN_SINGLE_VBLANK")) m->unity_nvn_single_vblank = v != 0;
         else if (!strcmp(key, "UNITY_QS_PTR")) m->unity_qs_ptr = v;
         else if (!strcmp(key, "UNITY_QS_IDX")) m->unity_qs_idx = (uint32_t)v;
         else if (!strcmp(key, "UNITY_QS_ARR")) m->unity_qs_arr = (uint32_t)v;
@@ -458,23 +454,42 @@ uint8_t *dm_fps_state;
 int dm_fps_realtime;
 static int g_fps_has_realtime;
 int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in its fixups table; 0 = FSTEP_MAX): the frame step holds frames and pays back within it (hle_nvn.c)
+int dm_fps_variable;   // elapsed-time steps selected at startup on a build that implements them
+static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static int g_window_size;   // the state page's module declares WINDOW_SIZE: its stub reads the boot window's size at +0x2c0 (window_size.h)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
 static void install_fps_state(module_t *m) {
-    uint64_t needed = m->fps_realtime ? 0xb0 : 0x40;
-    if (m->fps_state_off + needed > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    if (m->fps_realtime && need < 0xb0) need = 0xb0;
+    if ((m->fstep_variable || m->fps_realtime) && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
+    if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     g_fps_has_realtime = m->fps_realtime;
     if (m->window_size && m->fps_state_off + DM_WINDOW_SIZE_OFF + 8 > m->size) die("%s: frame step state page too small for the window size word", m->name);
     g_window_size = m->window_size;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
+    g_fstep_variable = m->fstep_variable;
 }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
+    // Set the startup interval after the launcher's settings are in place.
+    // The engine reads this once, before deriving its wait and present timing.
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (!m->fps_startup_interval || m->native_fps_blocked) continue;
+        const char *e = getenv("DM_FPS_TARGET");
+        int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+        uint8_t interval = t == 60 ? 1 : t == 30 ? 2 : 0;
+        m->base[m->fps_startup_interval] = interval;
+        if (interval)
+            LOG("%s: startup frame interval %u vsyncs (%d fps; %s)", m->name, interval, t, e ? "DM_FPS_TARGET" : "game profile fps_target");
+        else if (t)
+            LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
+    }
     if (!dm_fps_state) return;
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : dm_profile()->fps_target;
     if (e && !strcmp(e, "uncapped")) {
@@ -490,6 +505,9 @@ void dm_fps_state_apply(void) {
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
     if (t == 40 && !g_fstep_t120) { LOG("[RED] DM_FPS_TARGET=40: this build's frame step takes whole vsyncs of 1/60 s only (no FRAME_STEP_120 stub), so 25 ms frames cannot be stepped; using 30"); t = 30; }
     if (t != 0 && t != 30 && t != 40 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30%s or 60; using the game's own frame step", e, g_fstep_t120 ? ", 40" : ""); t = 0; }
+    const char *variable = getenv("DM_VARIABLE_STEP");
+    dm_fps_variable = g_fstep_variable && t == 60 && variable && !strcmp(variable, "1");
+    if (g_fstep_variable) memset(dm_fps_state + FSTEP_RATIO_OFF, 0, FSTEP_VARIABLE_SIZE - FSTEP_RATIO_OFF);
     nvn_fstep_target_put(dm_fps_state, (float)t);
     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
     // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to the stub's largest scale: 1.0, or
@@ -549,7 +567,7 @@ void dm_fps_state_apply(void) {
         }
     }
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
-    LOG("%s: frame step %s%s (%s)", g_fps_mod, dm_fps_realtime ? "from elapsed time, gameplay uncapped" : !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+    LOG("%s: frame step %s%s (%s)", g_fps_mod, dm_fps_realtime ? "from elapsed time, gameplay uncapped" : !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
@@ -559,6 +577,17 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
+    if (m->fps_startup_interval || m->liquid_render_period) {
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period;
+        uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
+        if (m->fps_state_off || (m->fps_startup_interval && m->liquid_render_period) ||
+            off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)
+            die("%s: engine timing page out of range", m->name);
+    }
+    if (m->liquid_render_period) {
+        const float stock = 1000.0f / 30;
+        memcpy(m->base + m->liquid_render_period, &stock, sizeof stock);
+    }
 }
 
 static void register_gates(module_t *m, const char *dir) {
@@ -923,15 +952,16 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
     if (kr != KERN_SUCCESS || a != to) die("%s vm_remap %p → %#lx (%#lx bytes) failed: %d", m->name, from, (unsigned long)to, size, kr);
     if ((cur & need) != need) die("%s permissions after vm_remap %#x, missing %#x", m->name, cur, need);
 }
-// The image the module sections are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
+// The image the game's embedded sections (modules, NROs, JIT image) are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
 #include "front.h"
 static const struct mach_header_64 *g_game_image = DM_HOST_IMAGE;
 int dm_set_game_image_header(const void *mh) {
-    const struct mach_header_64 *image = mh;
+    const struct mach_header_64 *image = mh ? mh : DM_HOST_IMAGE;
     if (!image || image->magic != MH_MAGIC_64 || image->cputype != CPU_TYPE_ARM64) return 0;
     g_game_image = image;
     return 1;
 }
+const struct mach_header_64 *dm_game_image_header(void) { return g_game_image; }
 #define IMAGE_MH g_game_image
 // The NRO modules (loader.c "NRO modules") are packed instead of getting sections of their own: a Mach-O file has at most 255 sections, and Super Smash Bros. Ultimate's 98 NROs would
 // take 294. gen_embed.py puts their pieces one after another, each 16K aligned, in __TEXT,__dm_nro_x0 / __DM_NRO_W,__img / __TEXT,__dm_nro_x1, and __DATA,__dm_nro_tab lists them:
@@ -1132,6 +1162,16 @@ static void apply_resolution_levels(module_t *m, const char *dir) {
 static char g_module_dir[1024];   // the folder the modules were loaded from (dm_module_dir)
 const char *dm_module_dir(void) { return g_module_dir; }
 
+// The runtime linker gives each auto-loaded module the address of one shared callback slot.
+// nn::ro::InitializeForRuntime writes LookupGlobalManual through that pointer during SDK startup.
+static void init_rtld_manual_lookup(module_t *m) {
+    static void *lookup;
+    const Elf64_Sym *s = module_find_export(m, "_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE");
+    if (s && s->st_value >= m->data_off &&
+        s->st_value < m->key_page_off && m->key_page_off - s->st_value >= sizeof(void *))
+        *(void ***)(m->base + s->st_value) = &lookup;
+}
+
 void load_modules(const char *dir, const char **names, int n) {
     strlcpy(g_module_dir, dir, sizeof g_module_dir);
     // Map everything and parse the symbol tables first, then relocate all at once (cross-module symbols must all be in place first)
@@ -1161,7 +1201,12 @@ void load_modules(const char *dir, const char **names, int n) {
         m->loaded = 1; g_loaded[g_nloaded++] = m; g_nmod++;
     }
     force_init();
-    t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
+    t = now_ns();
+    for (int i = 0; i < g_nmod; i++) {
+        relocate(&g_mod[i]);
+        init_rtld_manual_lookup(&g_mod[i]);
+    }
+    tr = now_ns() - t;
     force_check();
     preload_nros(dir, nros);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
@@ -1186,42 +1231,3 @@ void run_module_inits(void) {
 }
 
 #endif
-
-// The constants NVN2's own nvnDeviceGetInteger answers: the driver is compiled into the game's sdk, and its API and GPU code versions move with the SDK (20.5.19: API 231.30, GPU code minor 17;
-// 21.4.4: 231.39 and 20). Games check them: Splatoon Raiders requires minor >= 39 and otherwise creates no graphics system (main+0x31b86b0). The driver's switch over the items loads w0 with the
-// major first, then jumps through a byte table: mov w0, #231 / adr / adrp + add (the table) / ldrb / add, lsl #2 / br, with cmp wN, #<last item> before it. A case that is a constant is mov w0, #v; b.
-// Returns 1 with *out set when item has such a case; 0 for a case that reads something else (most items go through the driver's table lookup or read the GPU's description), or no such switch
-int dm_sdk_nvn2_item(unsigned item, int *out) {
-    static const uint8_t *table; static const uint32_t *cases; static unsigned last; static int found = -1;
-    if (found < 0) {
-        found = 0;
-        for (int i = 0; i < g_nmod && !found; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-            const uint32_t *t = (const uint32_t *)g_mod[i].base; size_t n = g_mod[i].ro_off / 4;
-            for (size_t p = 8; p + 9 < n && !found; p++) if (t[p] == 0x52801CE0) {   // mov w0, #231
-                const uint8_t *tb = NULL; const uint32_t *adr = NULL; int lim = -1, ldrb = 0, br = 0;
-                for (size_t q = p - 8; q <= p + 8; q++) {
-                    uint32_t w = t[q];
-                    if ((w & 0xFFC0001F) == 0x7100001F) lim = (w >> 10) & 0xFFF;   // cmp wN, #imm
-                    else if ((w & 0x9F000000) == 0x90000000 && (t[q + 1] & 0xFFC00000) == 0x91000000) {   // adrp + add
-                        int64_t pg = (int64_t)(((w >> 3) & 0x1FFFFC) | ((w >> 29) & 3)); if (pg & 0x100000) pg -= 0x200000;
-                        tb = (const uint8_t *)(((uintptr_t)&t[q] & ~(uintptr_t)0xFFF) + (uintptr_t)(pg * 4096) + ((t[q + 1] >> 10) & 0xFFF));
-                    } else if ((w & 0x9F000000) == 0x10000000) {   // adr
-                        int64_t off = (int64_t)(((w >> 3) & 0x1FFFFC) | ((w >> 29) & 3)); if (off & 0x100000) off -= 0x200000;
-                        adr = (const uint32_t *)((const char *)&t[q] + off);
-                    } else if ((w & 0xFFE0FC00) == 0x38606800) ldrb = 1;   // ldrb wK, [xT, xI]
-                    else if ((w & 0xFFFFFC1F) == 0xD61F0000) br = 1;       // br
-                }
-                if (!tb || !adr || lim <= 1 || !ldrb || !br) continue;
-                const char *ro = (const char *)g_mod[i].base + g_mod[i].ro_off, *ro_end = (const char *)g_mod[i].base + g_mod[i].key_page_off;
-                if ((const char *)tb < ro || (const char *)tb + lim >= ro_end) continue;
-                table = tb; cases = adr; last = (unsigned)lim; found = 1;
-            }
-        }
-        if (dm_sdk_ounce() && !found) LOG("[RED] sdk: NVN2's nvnDeviceGetInteger switch not found; the device answers the newest versions known");
-    }
-    if (!found || item > last) return 0;
-    const uint32_t *c = cases + table[item];
-    if ((c[0] & 0xFFE0001F) != 0x52800000 || (c[1] & 0xFC000000) != 0x14000000) return 0;   // mov w0, #imm16; b
-    *out = (int)((c[0] >> 5) & 0xFFFF);
-    return 1;
-}

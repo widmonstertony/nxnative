@@ -1,3 +1,5 @@
+import os
+
 # Pokemon Legends: Z-A 2.0.2: the native clock interval follows the host's
 # adaptive frame step. Fixed addresses apply only to the verified main build.
 from nso_asm import ADRP, B, LDP_POST, STP_PRE
@@ -86,3 +88,27 @@ OBS = {
 }
 
 BINDING += [{"what": 'Z-A startup cuts and camera, HUD and clock observations', "now": "build", "goal": "unreviewed", "purpose": 'runtime', "why": "Exact instructions and offsets are verified only for the registered builds; general matching has not been reviewed."}]
+
+# The frame clock uses the mode byte for both the present interval and the simulation step.
+# Mode 0 is one 60 Hz tick per frame; mode 1 is two. Keep the engine's own timing paths.
+
+_native_clock = {'main': [
+    {
+        'name': 'Legends Z-A native 60 fps mode',
+        'size': 0x17c,
+        'fingerprints': ['3318c40b3f6070a656a2fe7719559b16c3f67b6f65ec3b87a44b51d5d2b303b3'],
+        'cuts': [(0x78, '3481c039', 'f4031f2a', 'select one vsync in the frame clock')],
+    },
+]}
+
+BINDING += [
+    {'what': 'Legends Z-A native 60 fps mode', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the same game clock input controls presentation and simulation. The host and SDK see the resulting present interval",
+     'checked': "one complete frame-clock function match in Z-A 1.0.0 and 2.0.2. Scarlet 1.0.0 and 4.0.0 have no matching function body"},
+]
+
+# The registered legacy host still consumes whole-vsync steps for this build.
+# The modern path uses the game's own clock. Both patches target the same instruction.
+if os.environ.get('DM_IOS_RENDERER') != 'legacy':
+    FRAME_STEP = {}
+    MATCH_CUTS = _native_clock

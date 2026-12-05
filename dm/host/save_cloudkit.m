@@ -55,13 +55,21 @@ static CKDatabase *database_and_id(const char *path, CKRecordID **recordID) {
     NSString *name = container_name();
     NSArray<NSString *> *components = [@(path) componentsSeparatedByString:@"/"];
     if (!name || components.count != 4 || ![components[0] isEqualToString:@"cksave"] ||
-        components[1].length != 32 || components[2].length != 16 ||
-        ![components[3] isEqualToString:@"save.dmsync"]) return nil;
+        components[1].length != 32 || components[2].length != 16) return nil;
+    NSString *file = components[3];
+    unsigned user = 0;
+    if (![file isEqualToString:@"save.dmsync"]) {
+        if (file.length != 17 || ![file hasPrefix:@"save_user"] || ![file hasSuffix:@".dmsync"]) return nil;
+        unichar numeral = [file characterAtIndex:9];
+        if (numeral < '1' || numeral > '7') return nil;
+        user = (unsigned)(numeral - '0');
+    }
     CKContainer *container = [CKContainer containerWithIdentifier:name];
     if (![account_scope(container) isEqualToString:components[1]]) return nil;
     // The account scope is also part of the private record key. An account
     // switch cannot write the same record in a different account mid-request.
     NSString *key = [NSString stringWithFormat:@"save1-%@-%@", components[1], components[2]];
+    if (user) key = [key stringByAppendingFormat:@"-user%u", user];
     *recordID = [[CKRecordID alloc] initWithRecordName:key];
     return container.privateCloudDatabase;
 }

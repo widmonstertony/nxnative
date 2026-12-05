@@ -20,7 +20,7 @@ struct dm_profile {
     char modbuf[DM_PROF_MAX_MOD][16];
     const char *modules[DM_PROF_MAX_MOD];   // point into modbuf
     int nmod;
-    uint64_t mem_reserve, mem_alias, mem_stack, app_pool, mem_used, sys_resource;
+    uint64_t mem_reserve, mem_alias, mem_alias_align, mem_stack, app_pool, mem_used, sys_resource;
     int mem_map_limit;
     struct { char build[40], ver[40]; } ver[DM_PROF_MAX_VER];   // display version by main build ID
     int nver;

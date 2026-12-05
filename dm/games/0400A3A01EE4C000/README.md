@@ -278,3 +278,4 @@ per-buffer limit, before the title screen.
 
 - [A handheld setting leaves the scene at 1080p](../../../docs/reference/rendering.md#a-handheld-setting-leaves-the-scene-at-1080p).
 - [Local album screenshot saving](../../../docs/reference/services.md#local-album-screenshot-saving): in-game camera exports via `nn::album::SaveScreenshot` (1920×1080 RGBA8888, GitHub issue #3211).
+- [Whole-pool promotion kept prior chunks resident and doubled GPU memory](../../../docs/reference/memory.md#whole-pool-promotion-kept-prior-chunks-resident-and-doubled-gpu-memory): destroying glowing ground on an 8 GB iPhone promoted its 3,500 MB pool while retaining 75–80 prior chunks (2.4–2.6 GB), exceeding the 5,461 MB working set (GitHub issue #3693; iPhone retest pending).

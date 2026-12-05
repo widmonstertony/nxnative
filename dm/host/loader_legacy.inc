@@ -79,60 +79,8 @@ static void parse_dynamic(module_t *m) {
     build_symhash(m);
 }
 
-static void *module_sym_linear(module_t *m, const char *name) {
-    for (unsigned i = 1; i < m->nsym; i++) {
-        const Elf64_Sym *s = &m->symtab[i];
-        if (s->st_shndx && !strcmp(m->strtab + s->st_name, name)) return m->base + s->st_value;
-    }
-    return NULL;
-}
-// Symbol name hash table: inserted in ascending index order, not overwritten if the same name is already there ⇒ lookup results are identical, entry by entry, to a linear scan (the first defined symbol with that name).
-// Of the 91–99 ms of ① host loading, relocation + forced take-over took 77–86 ms, mainly because every by-name relocation scanned the symbol tables of two modules linearly
-static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
-static void build_symhash(module_t *m) {
-    unsigned cap = 16; while (cap < m->nsym * 2) cap <<= 1;
-    m->symh = calloc(cap, sizeof *m->symh); m->symh_mask = cap - 1;
-    for (unsigned i = 1; i < m->nsym; i++) {
-        const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
-        const char *nm = m->strtab + s->st_name;
-        for (unsigned j = sym_hash(nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
-            if (!m->symh[j]) { m->symh[j] = i; break; }
-            if (!strcmp(m->strtab + m->symtab[m->symh[j]].st_name, nm)) break;   // The same name already exists with a smaller index: keep that one
-        }
-    }
-}
-static unsigned long g_symchk_n, g_symchk_bad;
-void *module_sym(module_t *m, const char *name) {
-    unsigned long nq; (void)nq;
-    if (!m->symh) return module_sym_linear(m, name);
-    void *r = NULL;
-    for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
-        const Elf64_Sym *s = &m->symtab[m->symh[j]];
-        if (!strcmp(m->strtab + s->st_name, name)) { r = m->base + s->st_value; break; }
-    }
-    static int chk = -1; if (chk < 0) chk = getenv("DM_SYMCHECK") != NULL;
-    if (chk) { void *l = module_sym_linear(m, name); g_symchk_n++; nq = g_symchk_n;
-               if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, r, l); } }
-    return r;
-}
-static void *loaded_sym(const char *name) {   // caller holds g_modules_mu, or is doing startup relocation before guest threads run
-    for (int i = 0; i < g_nloaded; i++) { void *p = module_sym(g_loaded[i], name); if (p) return p; }
-    return NULL;
-}
-void *guest_sym(const char *name) {
-    pthread_rwlock_rdlock(&g_modules_mu); void *p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
-    return p;
-}
-void *guest_module_sym(uintptr_t base, const char *name) {
-    void *symbol = NULL;
-    pthread_rwlock_rdlock(&g_modules_mu);
-    for (int i = 0; i < g_nloaded; ++i) {
-        module_t *m = g_loaded[i];
-        if ((uintptr_t)m->base == base) { symbol = module_sym(m, name); break; }
-    }
-    pthread_rwlock_unlock(&g_modules_mu);
-    return symbol;
-}
+#include "loader_symbols.inc"
+
 // For modules with the patch area before the base (patch_off < 0) addresses in the patch area count too, as for modules whose patch area follows the image (crash reports, the GC pause's "in guest code" test)
 module_t *module_of(const void *p) {
     for (int i = 0; i < g_nmod; i++) {

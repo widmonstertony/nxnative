@@ -14,10 +14,10 @@ if renderer not in ('legacy', 'metal4'): sys.exit('DM_IOS_RENDERER must be legac
 minimum = os.environ.get('DM_IOS_DEPLOYMENT_TARGET', '16.1') if renderer == 'legacy' else '26.0'
 subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum, f'PYTHON={sys.executable}'], check=True)
 cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum, f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
-# The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d: their objects go to
-# gen/vpx and gen/dav1d): header paths keep this order, so the host's headers are found first
+# The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d, opus: their objects go to
+# gen/vpx, gen/dav1d and gen/opus): header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/')) for a in t))
+lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/')) for a in t))
 srcs, incs, defs, fws = [], [], [], []
 for toks in lines:
     i = 0
@@ -27,7 +27,8 @@ for toks in lines:
         if t.startswith('-I'):
             d = os.path.normpath(os.path.join(host, t[2:]))
             if d not in incs: incs.append(d)
-        elif t.startswith('-D'): defs.append(t)
+        elif t.startswith('-D'):
+            if t not in defs: defs.append(t)
         elif t.endswith(('.c', '.m', '.S')): srcs.append(os.path.normpath(os.path.join(host, t)))
         i += 1
 assert srcs, 'no source files in the compile command'

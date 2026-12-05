@@ -5,7 +5,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "gfx/nvn/nvn_mtl_legacy.inc"
+SOURCE = ROOT / "gfx/nvn/legacy/nvn_mtl_legacy.inc"
 DISPATCH = ROOT / "gfx/nvn/nvn_mtl.m"
 
 
@@ -54,13 +54,13 @@ class ZAReadbackDiagnosticTests(unittest.TestCase):
 
     def test_host_tracks_inline_texture_implementation_dependencies(self):
         makefile = (ROOT / "host/Makefile").read_text()
-        self.assertIn("../gfx/nvn/*.inc", makefile)
-        self.assertIn("../gfx/tex/*.inc", makefile)
+        self.assertIn("-MMD -MP", makefile)
+        self.assertIn("-include $(HOST_OBJ:.o=.d)", makefile)
 
     def test_ios_dispatches_to_the_legacy_renderer(self):
         dispatch = DISPATCH.read_text()
-        self.assertIn("#if TARGET_OS_IPHONE", dispatch)
-        self.assertIn('#include "nvn_mtl_legacy.inc"', dispatch)
+        self.assertIn("TARGET_OS_IPHONE && !defined(DM_NVN_MODERN_RENDERER)", dispatch)
+        self.assertIn('#include "legacy/nvn_mtl_legacy.inc"', dispatch)
 
 
 if __name__ == "__main__":

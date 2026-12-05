@@ -893,3 +893,15 @@ void front_web_attach(UIView *box) {
     if (g_root.game) [v insertSubview:box aboveSubview:g_root.game]; else [v addSubview:box];
 }
 void front_web_detach(UIView *box) { (void)box; }
+
+// Match the modern screenshot menu's Files fallback on this renderer.
+void front_screenshot_take(void) {
+    if (!g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    const char *configured = getenv("DM_ALBUM_DIR");
+    NSString *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *album = configured && *configured ? @(configured) : [documents stringByAppendingPathComponent:@"album"];
+    if (![NSFileManager.defaultManager createDirectoryAtPath:album withIntermediateDirectories:YES attributes:nil error:nil]) return;
+    NSString *path = [album stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"png"]];
+    extern void dm_gfx_shot_at(long, const char *);
+    dm_gfx_shot_at(1, path.fileSystemRepresentation);
+}

@@ -126,6 +126,10 @@ static uint64_t num(const char *v, uint64_t dflt) {
 #ifndef DM_GAME_ENV
 #define DM_GAME_ENV ""
 #endif
+#ifndef DM_GAME_MEM_ALIAS_ALIGN
+#define DM_GAME_MEM_ALIAS_ALIGN 0ull
+#endif
+
 static void defaults(void) {
     memset(&P, 0, sizeof P);
     copy_str(P.id, sizeof P.id, DM_GAME_ID);
@@ -134,7 +138,7 @@ static void defaults(void) {
     P.program_id = DM_GAME_PROGRAM_ID;
     { const char *m[] = DM_GAME_MODULES; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
       for (int i = 0; i < n; i++) { copy_str(P.modbuf[i], sizeof P.modbuf[i], m[i]); P.modules[i] = P.modbuf[i]; } P.nmod = n; }
-    P.mem_reserve = DM_GAME_MEM_RESERVE; P.mem_alias = DM_GAME_MEM_ALIAS; P.mem_stack = DM_GAME_MEM_STACK;
+    P.mem_reserve = DM_GAME_MEM_RESERVE; P.mem_alias = DM_GAME_MEM_ALIAS; P.mem_alias_align = DM_GAME_MEM_ALIAS_ALIGN; P.mem_stack = DM_GAME_MEM_STACK;
     P.app_pool = DM_GAME_APP_POOL; P.mem_used = DM_GAME_MEM_USED; P.sys_resource = DM_GAME_SYS_RESOURCE;
     P.mem_map_limit = DM_GAME_MEM_MAP_LIMIT;
     { const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
@@ -188,6 +192,7 @@ static void set_kv(const char *k, const char *v) {
     }
     else if (!strcmp(k, "mem_reserve")) P.mem_reserve = num(v, P.mem_reserve);
     else if (!strcmp(k, "mem_alias")) P.mem_alias = num(v, P.mem_alias);
+    else if (!strcmp(k, "mem_alias_align")) P.mem_alias_align = num(v, P.mem_alias_align);
     else if (!strcmp(k, "mem_stack")) P.mem_stack = num(v, P.mem_stack);
     else if (!strcmp(k, "app_pool")) P.app_pool = num(v, P.app_pool);
     else if (!strcmp(k, "mem_used")) P.mem_used = num(v, P.mem_used);
@@ -269,7 +274,7 @@ static void read_file(const char *path) {
 
 // Environment: DM_PROF_<KEY> with the game.tsv key upper-cased (DM_PROF_MEM_RESERVE=0x140000000).
 static void read_env(void) {
-    static const char *keys[] = {"TITLE_ID","NAME","ROMFS_MARKER","PROGRAM_ID","MODULES","MEM_RESERVE","MEM_ALIAS","MEM_STACK","APP_POOL",
+    static const char *keys[] = {"TITLE_ID","NAME","ROMFS_MARKER","PROGRAM_ID","MODULES","MEM_RESERVE","MEM_ALIAS","MEM_ALIAS_ALIGN","MEM_STACK","APP_POOL",
         "MEM_USED","SYS_RESOURCE","MEM_MAP_LIMIT","PRESENT_INTERVAL","CORE_PREEMPT","ALLOC_BIG_ALIGN","FPS_TARGET","FPS_HOLD","PRESENT_SNAP",
         "PSO_MTL4","SHARED_FONT","PAD_LAYOUT","OP_MODE","PERF_MODE","FEEDBACK_SNAP","TEX_FLUSH_UPLOAD","TEX_DIRTY_UPLOAD",
         "TEX_DYN_SLOTS","GPU_TIMESTAMPS","VCONV_RANGE","DEVICE_API","STDALLOC_CAP","SHADER_KEY_SKIP","TEX_BC_CPU","UE_TEXTURE_POOL","ENC_THREAD","DRAW_BARRIERS","GAME_ARGS","GAME_ENV", NULL};

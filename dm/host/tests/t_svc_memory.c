@@ -122,6 +122,7 @@ void dm_guest_write_prepare(void *addr, size_t size) {
 }
 
 static int fail_protect, fail_mmap;
+static size_t mmap_size_limit;
 static uint64_t *failure_regs, failure_input[3];
 static int64_t failure_mapped;
 static size_t failure_heap;
@@ -135,7 +136,7 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
     return mprotect(addr, size, prot);
 }
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
-    if (fail_mmap) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
 }
 static _Noreturn void memory_abort(void) {
@@ -853,8 +854,65 @@ static void layout_order(void) {
     assert(info(I_HeapSize) == DM_GAME_MEM_RESERVE + g_pool_extra - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000);   // DM_HEAP_EXTRA grows the heap region (0 by default)
     assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == DM_GAME_MEM_STACK);
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
+    if (DM_GAME_MEM_ALIAS_ALIGN) assert(info(I_AliasAddr) % DM_GAME_MEM_ALIAS_ALIGN == 0);
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
+}
+static void ios_alias_expansion(void) {
+    // Policy predicate: only VAM profiles (sys_resource != 0 and mem_alias > 256 MB) under 16 GiB with DM_ALIAS_SIZE unset.
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("", 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("0x98000000", 0x1800000, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x2000000, 0x10000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS + 0x10000000) == 0);
+
+    // TotK's iOS layout: alias_offset = 2.625 GiB (256 MB front + 2.125 GiB heap + 256 MB stack), base_alias = 2.375 GiB.
+    const size_t off = 0xa8000000ull, base = 0x98000000ull;
+    size_t got = 0;
+
+    // Entitled iOS task (64 GiB single-mmap ceiling): probe of 34.625 GiB succeeds, trims 16 GiB headroom, keeps 18.625 GiB.
+    mmap_size_limit = (size_t)64 << 30;
+    uint8_t *p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
+    assert(!munmap(p, off + got));
+
+    // Alignment padding is included in the probe and preserved in the returned mapping.
+    size_t pad = (size_t)0x100000000ull - (size_t)memory_getpagesize();
+    p = reserve_guest_as(off, base, pad, 1, &got);
+    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
+    assert(!munmap(p, off + got + pad));
+
+    // Unentitled iOS task (6 GiB ceiling): probe fails cleanly and falls back to the 5.0 GiB profile block.
+    mmap_size_limit = (size_t)6 << 30;
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Borderline VA (enough for 18.625 GiB alone, not enough for +16 GiB headroom): falls back to preserve headroom.
+    mmap_size_limit = off + IOS_PROBE_ALIAS + ((size_t)4 << 30);
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Expansion disabled (DM_ALIAS_SIZE override or non-VAM profile): keeps base even with 64 GiB VA.
+    mmap_size_limit = (size_t)64 << 30;
+    p = reserve_guest_as(off, base, 0, 0, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Profile already >= 16 GiB: keeps base untouched.
+    const size_t wide = (size_t)20 << 30;
+    p = reserve_guest_as(off, wide, 0, 1, &got);
+    assert(p != MAP_FAILED && got == wide);
+    assert(!munmap(p, off + got));
+
+    // When even the base reservation exceeds the task limit, return MAP_FAILED with base recorded.
+    mmap_size_limit = (size_t)1 << 30;
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p == MAP_FAILED && got == base && errno == ENOMEM);
+    mmap_size_limit = 0;
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
@@ -897,6 +955,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
     if (!getenv("DM_HEAP_EXTRA")) assert(!g_pool_extra && info(I_TotalMem) == DM_GAME_APP_POOL);   // off by default: the profile's pool, as before
+    assert(info(I_CoreMask) == (dm_sdk_ounce() ? 0x3f : 0x7));
 #if !TARGET_OS_IPHONE
     if (!getenv("DM_ALIAS_SIZE")) {
         size_t want_alias = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
@@ -915,6 +974,9 @@ int main(int argc, char **argv) {
 #endif
     assert(!g_nmap && !g_alias_mapped && !g_heap_cur);
     assert(info(I_UsedMem) == DM_GAME_MEM_USED);
+    uint64_t unknown_info[31] = {0, 0x55};
+    svc_dispatch(0x29, unknown_info, 0);
+    assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
     // Offline NRO copies are not extra guest memory: the game allocates their buffers in its heap. Ordinary modules' large bss still counts.
     g_nmod = 2;
     g_mod[0] = (module_t){.size=0x10000000, .file_image_len=0x100000, .patch_off=-0x2000000};
@@ -946,6 +1008,7 @@ int main(int argc, char **argv) {
     unsetenv("DM_ALIAS_WINDOWS");
     dm_guest_memory_release(1);
     assert(g_as == NULL && g_reserve == 0 && g_alias_bits == NULL && g_alias_exposed == NULL && g_alias_rel == NULL && g_alias_aged == NULL && !atomic_load(&g_alias_hw) && !atomic_load(&g_gf_punched) && g_gf_n == 0 && !g_aw_th_on);
+    ios_alias_expansion();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), gf_was);
     return 0;
 }
