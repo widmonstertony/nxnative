@@ -38,3 +38,33 @@ def early_fragment_tests(ctl):
     vtables, one per control section version, so the byte means the same in every version. Ampere's SPH has no such bit (NVK sends a fragment shader's
     early_fragment_tests as the 3D method SET_API_MANDATED_EARLY_Z). Measurements: docs/reference/shaders.md, Early fragment tests from the control section"""
     return len(ctl) > EARLY_FRAGMENT_TESTS and ctl[EARLY_FRAGMENT_TESTS] != 0
+
+
+def transform_feedback(ctl):
+    """Read the NVN2 layout whose entries name scalar varying components."""
+    if len(ctl) < 0xcc:
+        return None
+    start, end = struct.unpack_from('<II', ctl, 0xc4)
+    if not start or not end or start == end:
+        return None
+    if not 0xcc <= start <= end - 4 or end > len(ctl):
+        raise ValueError('transform feedback table extends outside its control section')
+    # SDK 19.3.11 Ounce reads the buffer count at +0x54. Layout 1 stores
+    # parallel arrays of strides, stream indices and scalar counts for those buffers.
+    buffers = ctl[0x54]
+    table = start + 4 + 4 * buffers
+    if struct.unpack_from('<I', ctl, start)[0] != 1 or not 1 <= buffers <= 4 or table > end:
+        raise ValueError(f'unsupported transform feedback layout ({buffers} buffers)')
+    strides = struct.unpack_from(f'<{buffers}H', ctl, start + 4)
+    streams = ctl[start + 4 + 2 * buffers:start + 4 + 3 * buffers]
+    counts = ctl[start + 4 + 3 * buffers:table]
+    feedback = [[] for _ in range(4)]  # type: list[dict | list]
+    for index, (stride, stream, count) in enumerate(zip(strides, streams, counts)):
+        if stream != 0 or not 1 <= count <= 128 or stride != count * 4 or table + 3 * count > end:
+            raise ValueError(f'unsupported transform feedback layout (buffer {index}, stream {stream}, stride {stride}, {count} scalar outputs)')
+        attributes = ctl[table:table + count]
+        if any(not 0x20 <= a < 0xa0 for a in attributes) or any(ctl[table + count:table + 2 * count]) or ctl[table + 2 * count:table + 3 * count] != b'\x01' * count:
+            raise ValueError('unsupported transform feedback varying table')
+        feedback[index] = {'stride': stride, 'outputs': [[(a - 0x20) // 4, a % 4, 1] for a in attributes]}
+        table += 3 * count
+    return feedback

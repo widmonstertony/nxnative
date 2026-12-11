@@ -54,6 +54,7 @@ int dm_detclock_enabled(void);
 uint64_t dm_guest_frame(void);        // Incremented each time the host presents a frame; unaffected by machine load
 void guest_clock_freeze(int on);
 void dm_movie_active(int active);   // iOS movie decoder recovery waits for activation
+const char *dm_system_dir(char *buf, size_t n) __attribute__((warn_unused_result));   // hle_fs.c: $DM_SYSTEM_DIR, default $DM_ROOT/run/platform/system; buf is fallback scratch only, use the return value
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
 
 // Forced takeover: even if the SDK module has a definition, all references to that symbol at load time (JUMP_SLOT/GLOB_DAT/ABS64) are resolved to the host implementation.
@@ -130,6 +131,7 @@ typedef struct { const char *name; sf_answer answer; } sf_service_ent;
 int dm_opmode(void);
 void dm_set_opmode(int m);          // On change, push notification 30 / 31 according to the switches the game has turned on
 void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console mode; signals the style event of each npad whose style changed
+int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
@@ -148,6 +150,8 @@ int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing (
 void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
 void dm_audio_suspend(int on);
+void dm_audio_pause(int on);
+void dm_audren_pause(int on);
 // iOS classic: join the session's AudioUnit watchdog, once its guest and
 // AudioRenderer workers have stopped. Returns false if it could not join.
 int dm_audio_legacy_join_watchdog(void);
@@ -168,3 +172,5 @@ int dm_audio_route(void);             // cached route, initialized on the callin
 enum { DM_AUDIO_SINK_CHANNELS = 8 };
 void *dm_pcmout_open_sink(void);
 void dm_audio_device_changed(void);   // signal the game's bound output-device notifications (hle_audren.c)
+void dm_audio_input_device_changed(void);   // signal the game's bound input-device notifications (hle_audren.c)
+void dm_audio_input_watch(void);      // start observing host microphone device changes (audio_input.c)

@@ -51,38 +51,27 @@ def frame_step(ctx):
 
 FRAME_STEP = {'b1f12fd919eae86ab8a978317677e64b': frame_step}
 
+# The exact build uses the adaptive clock above in place of the static cut.
+CUTS = {build: [] for build in FRAME_STEP}
+
+# The frame clock uses the mode byte for both the present interval and the simulation step.
+# Mode 0 is one 60 Hz tick per frame; mode 1 is two. Keep the engine's own timing paths.
+
+MATCH_CUTS = {'main': [
+    {
+        'name': 'Legends Z-A native 60 fps mode',
+        'size': 0x17c,
+        'fingerprints': ['3318c40b3f6070a656a2fe7719559b16c3f67b6f65ec3b87a44b51d5d2b303b3'],
+        'cuts': [(0x78, '3481c039', 'f4031f2a', 'select one vsync in the frame clock')],
+    },
+]}
+
 BINDING = [
     {'what': 'adaptive 30/60 fps native clock interval', 'now': 'build', 'goal': 'game',
      'purpose': 'frame rate', 'why': "Trinity's clock and graphics interval selector",
      'blocked': 'this build\'s clock adapter has not been validated for function matching across game builds'},
+] + [
+    {'what': 'Legends Z-A native 60 fps mode', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the same game clock input controls presentation and simulation. The host and SDK see the resulting present interval",
+     'checked': "one complete frame-clock function match in Z-A 1.0.0 and 2.0.2. Scarlet 1.0.0 and 4.0.0 have no matching function body"},
 ]
-
-# TonTon build-specific allocator cut and independent diagnostics.
-# Pokémon Legends: Z-A (0100F43008C44000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
-# CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
-CUTS = {
-  # Pokémon Legends: Z-A 2.0.2 (v393216) main: nninitStartup (main+0x1b2e650) initializes its StandardAllocator with virtual address memory over 12 GB of address space (main+0x1b3e3e4), which
-  # the Switch's 64 GB alias region holds and an iPhone's single 6 GB reservation cannot. The allocator commits pages as it goes and the pool (3.2 GB) bounds what it maps (profile mem_map_limit);
-  # its largest block is nninitStartup's own probe of pool − used (3.15 GB, allocated and freed at once), so 4 GB of address space holds it
-  'b1f12fd919eae86ab8a978317677e64b': [
-    (0x1b3e3e4, '6200c0d2', '2200c0d2', 'StandardAllocator::Initialize(nullptr, size): address space mov x2,#0x300000000 → mov x2,#0x100000000 (12 GB → 4 GB)'),
-  ],
-}
-
-# No timing behavior changes by default. Both callbacks return without touching
-# guest registers unless their diagnostics / experiment is explicitly enabled.
-# hle_za_timing.c checks the same build ID again at runtime.
-OBS = {
-  'b1f12fd919eae86ab8a978317677e64b': [
-    # Clock channel 0 returns {total_ns, delta_ns}. The next instructions convert
-    # delta_ns / 1e9 to float and hand it to engine updates (main+0x1b29314/334).
-    (0x1b292dc, 26, 'fd400400', 'Trinity base-clock delta: orig ldr d0,[x0,#8]; observe game seconds versus monotonic time'),
-    # Generic layout visibility, filtered by the exact WazaLayoutView vtable in
-    # the host. Diagnostics only: no input remapping or register changes.
-    (0x425c70, 28, 'f9405408', 'Layout visibility: orig ldr x8,[x0,#0xa8]; observe the actual battle move layout, not ZL alone'),
-    (0x2b7bfbc, 29, 'a9be7bfd', 'Waza layout destructor: orig stp x29,x30,[sp,#-0x20]!; expire the observed skill context'),
-    (0x1802f50, 30, '3cc04120', 'HUD rectangle: orig ldur q0,[x9,#4]; optional screen-aspect shadow rectangle'),
-  ],
-}
-
-BINDING += [{"what": 'Z-A startup cuts and camera, HUD and clock observations', "now": "build", "goal": "unreviewed", "purpose": 'runtime', "why": "Exact instructions and offsets are verified only for the registered builds; general matching has not been reviewed."}]

@@ -20,9 +20,9 @@ final class ToolsAge: ObservableObject {
     func check(games: [LibraryGame], repo: String) {
         generation += 1
         let mine = generation
-        let builds = games.map { (id: $0.id, titleID: $0.titleID, commit: $0.toolsCommit) }
         DispatchQueue.global(qos: .utility).async {
-            let result = Self.olderGames(builds, repo: repo).union(Self.shaderChainMismatches(games, repo: repo))
+            let engines = LocalMacBuild.configurations().compactMapValues(\.engine)
+            let result = Self.differences(games, repo: repo, engines: engines)
             DispatchQueue.main.async {
                 guard mine == self.generation, result != self.older else { return }
                 self.older = result
@@ -30,19 +30,41 @@ final class ToolsAge: ObservableObject {
         }
     }
 
-    /// The packer stamps the chain in NVN bundles. A missing stamp is normal for other graphics backends.
-    nonisolated private static func shaderChainMismatches(_ games: [LibraryGame], repo: String) -> Set<UUID> {
+    /// A Mac app carries its own build metadata, even if a bridge chose a different engine than the launcher recorded.
+    nonisolated static func differences(_ games: [LibraryGame], repo: String, engines: [String: LocalMacBuild.Engine]) -> Set<UUID> {
         let pattern = #"\A[0-9a-f]{12}\z"#
-        guard let current = EngineLayout.shaderChain(repo: repo),
-              current.range(of: pattern, options: .regularExpression) != nil else { return [] }
-        return Set(games.compactMap { game in
-            guard !game.appPath.isEmpty,
-                  let app = try? MacGameBundle.read(URL(fileURLWithPath: game.appPath)),
-                  app.titleID == game.titleID,
-                  let chain = app.shaderChain, chain != current,
-                  chain.range(of: pattern, options: .regularExpression) != nil else { return nil }
-            return game.id
-        })
+        let apps = games.map { game in (game: game, bundle: game.playableMacBundle) }
+        let groups = Dictionary(grouping: apps) { item in
+            item.bundle == nil ? nil : engines[item.game.titleID]
+        }
+        var marked: Set<UUID> = []
+        for (engine, items) in groups {
+            let checkout = engine?.path ?? repo
+            let currentCommit = head(repo: checkout)
+            if let engine, currentCommit != engine.commit { continue }
+            let builds = items.map { item in
+                // Older routed Mac builds can carry a library stamp from the unrelated launcher checkout.
+                let commit = item.bundle?.toolsCommit ?? (engine == nil ? item.game.toolsCommit : "")
+                return (id: item.game.id, titleID: item.game.titleID, commit: commit)
+            }
+            if let currentCommit {
+                marked.formUnion(olderGames(builds, repo: checkout, currentCommit: currentCommit))
+            }
+            if let localHost = engine?.hostRevision {
+                marked.formUnion(items.filter { $0.bundle?.hostRevision != localHost }.map { $0.game.id })
+            }
+            // A missing shader stamp is normal for graphics backends other than NVN.
+            if let currentChain = EngineLayout.shaderChain(repo: checkout),
+               currentChain.range(of: pattern, options: .regularExpression) != nil {
+                for item in items {
+                    if let chain = item.bundle?.shaderChain, chain != currentChain,
+                       chain.range(of: pattern, options: .regularExpression) != nil {
+                        marked.insert(item.game.id)
+                    }
+                }
+            }
+        }
+        return marked
     }
 
     /// The engine's folders and files a build reads (scripts/build_ipa_from_nsp.py's `repo / …` paths): the host, the
@@ -86,9 +108,9 @@ final class ToolsAge: ObservableObject {
     }
 
     /// The games marked: one `git diff` per distinct recorded commit, then each game's files are filtered by its title ID.
-    nonisolated static func olderGames(_ builds: [(id: UUID, titleID: String, commit: String)], repo: String) -> Set<UUID> {
+    nonisolated static func olderGames(_ builds: [(id: UUID, titleID: String, commit: String)], repo: String, currentCommit: String? = nil) -> Set<UUID> {
         let recorded = builds.filter { !$0.commit.isEmpty }
-        guard !recorded.isEmpty, let head = head(repo: repo) else { return [] }
+        guard !recorded.isEmpty, let head = currentCommit ?? head(repo: repo) else { return [] }
         var diffs: [String: [String]] = [:]
         var marked: Set<UUID> = []
         for build in recorded where build.commit != head {

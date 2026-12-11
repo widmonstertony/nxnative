@@ -1,4 +1,5 @@
 {
+  "tonton.engineRevisionUnavailable": "The verified build tool revision for this game is unavailable.",
   "_language": {
     "locales": [
       "en"
@@ -1468,6 +1469,8 @@
   "launch.set.DM_FULLSCREEN": "Display mode",
   "launch.set.DM_SCREEN_MATCH": "Match refresh rate in fullscreen",
   "launch.set.DM_SCREEN_MATCH.note": "Use a fixed display refresh rate that matches the game's frame pacing. The screen may briefly go black when it switches.",
+  "launch.set.DM_TOUCH_GAMEPAD": "Touchscreen sticks and buttons",
+  "launch.set.DM_TOUCH_GAMEPAD.note": "Show two sticks and game buttons on a Mac with a direct touch screen. You can also toggle them with the gear above the game.",
   "launch.set.DM_KEYMAP": "Customize keyboard and mouse",
   "launch.set.DM_LANG": "Game language",
   "launch.set.DM_LANG.note": "This game's files do not list its languages, so some of these may not be in the game. It may then show another one.",
@@ -2265,6 +2268,7 @@
   "tonton.syncLocal": "From TonTon: using local saves for this configuration",
   "tonton.icloudGameFound": "An existing iCloud backup was found for this game",
   "tonton.icloudGameMissing": "No existing iCloud backup was found for this game",
+  "tonton.pilotSourceRequired": "Select the registered Arceus 1.1.1 game folder to build it with the pinned upstream Mac engine.",
   "tonton.icloud": "Original TonTon iCloud backups",
   "tonton.icloudBackups": "Read-only check confirmed existing cloud backups for %d games",
   "tonton.icloudCheck": "Check backups (read only)",

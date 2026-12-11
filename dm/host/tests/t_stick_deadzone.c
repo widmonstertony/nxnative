@@ -1,186 +1,192 @@
+// Radial stick deadzone (stick_deadzone.h) and decoder-boundary integration across raw HID, GIP, XUSB, Switch 1 Pro/Joy-Con,
+// and Switch 2 controllers: verifies parsing, radial rescaling, monotonicity, explicit 0% off, replacement (no double deadzoning),
+// and Joy-Con per-device stick coverage.
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
-#include <unistd.h>
+#include <string.h>
+#include "../stick_deadzone.h"
+#include "../pad_hid.h"
+#include "../pad_gip.h"
+#include "../pad_xusb.h"
+#include "../pad_pro.h"
+#include "../pad_jc1.h"
+#include "../switch2_proto.h"
 
-static int dz_clock_gettime(clockid_t clock, struct timespec *ts) { (void)clock; *ts = (struct timespec){.tv_sec = 1}; return 0; }
-static int dz_usleep(useconds_t usec) { (void)usec; return 0; }
-#define clock_gettime dz_clock_gettime
-#define usleep dz_usleep
-#include "../hle_hid.c"
-#undef clock_gettime
-#undef usleep
-
-static int g_mode = 1;
-int dm_opmode(void) { return g_mode; }
-uint64_t guest_ns(void) { return 1000000000ull; }
-uint64_t now_ns(void) { return 1000000000ull; }
-uint64_t guest_ns_at_host_time(uint64_t host_ns) { return host_ns; }
-int guest_clock_pinned(void) { return 0; }
-uint64_t dm_guest_frame(void) { return 0; }
-void dm_oe_execute(int index, const void *param, size_t n) { (void)index; (void)param; (void)n; }
-void front_web_shot(const char *path) { (void)path; }
-int front_ctrl_support(int min, int max) { (void)min; (void)max; return -1; }
-void (*_Atomic dm_touch_observer)(const dm_touch *t, int n);
-void dm_touch_set(const dm_touch *t, int n) { (void)t; (void)n; }
-void dm_touch_script(const dm_touch *t, int n) { (void)t; (void)n; }
-int touch_fill_n(void *out, int max, uint64_t now, int points) { (void)out; (void)max; (void)now; (void)points; return 0; }
-int gesture_fill(void *out, int n, uint64_t now) { (void)out; (void)n; (void)now; return 0; }
-void dm_gfx_memtrim(void) {}
-void dm_gfx_shot_at(long frame, const char *path) { (void)frame; (void)path; }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
-void hle_signal_system_event(void *g) { (void)g; }
-int hle_signal_bound_system_event(void *g) { (void)g; return 1; }
-void dm_gfx_texlist(int target) { (void)target; }
-void dm_gfx_restop(void) {}
-void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }
-void dm_ctl_peek(uint64_t a, int n) { (void)a; (void)n; }
-void crash_dump_now(const char *why) { (void)why; }
-void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path) { (void)a; (void)n; (void)path; }
-void dm_ctl_cvar_i32(uint64_t off, int32_t v) { (void)off; (void)v; }
-void dm_ctl_cvar_f32(uint64_t off, float v) { (void)off; (void)v; }
-void dm_gfx_texdump_next(const char *path) { (void)path; }
-void dm_gfx_passdump_next(long n) { (void)n; }
-void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }
-void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) { (void)key; (void)a; (void)n; (void)path; }
-void probe_atrace(uint64_t lo, uint64_t n) { (void)lo; (void)n; }
-void dm_applet_enter(const char *name) { (void)name; }
-void dm_applet_leave(void) {}
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 
-static void reset_deadzone_cache(const char *l, const char *r) {
+static void set_dz_env(const char *l, const char *r) {
     if (l) setenv("DM_STICK_DEADZONE_L", l, 1); else unsetenv("DM_STICK_DEADZONE_L");
     if (r) setenv("DM_STICK_DEADZONE_R", r, 1); else unsetenv("DM_STICK_DEADZONE_R");
-    atomic_store(&g_stick_dz[0], -1);
-    atomic_store(&g_stick_dz[1], -1);
+    stick_deadzone_env_reset();
 }
 
 static void t_percent(void) {
-    assert(stick_deadzone_percent(NULL) == 0 && stick_deadzone_percent("") == 0);   // unset: the stick is left alone
-    assert(stick_deadzone_percent("0") == 0 && stick_deadzone_percent("25") == 25 && stick_deadzone_percent("50") == 50);
-    assert(stick_deadzone_percent("51") == 0 && stick_deadzone_percent("-3") == 0 && stick_deadzone_percent("12x") == 0 && stick_deadzone_percent("1.5") == 0);
+    assert(stick_deadzone_percent(NULL) == -1 && stick_deadzone_percent("") == -1 && stick_deadzone_percent("default") == -1);
+    assert(stick_deadzone_percent("0") == 0 && stick_deadzone_percent("1") == 1 && stick_deadzone_percent("25") == 25 && stick_deadzone_percent("50") == 50);
+    assert(stick_deadzone_percent("51") == -1 && stick_deadzone_percent("-3") == -1 && stick_deadzone_percent("+5") == -1);
+    assert(stick_deadzone_percent(" 5") == -1 && stick_deadzone_percent("12x") == -1 && stick_deadzone_percent("1.5") == -1);
+    assert(stick_deadzone_percent("9999999999999999999999") == -1);
 }
-static void t_unset_is_unchanged(void) {
-    int32_t x = 1234, y = -4321;
-    stick_deadzone_apply(&x, &y, 0);
-    assert(x == 1234 && y == -4321);
+
+static void t_env_and_fallback(void) {
+    set_dz_env(NULL, NULL);
+    assert(stick_deadzone_env(0) == -1 && stick_deadzone_env(1) == -1);
+    assert(fabsf(stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT) - 0.10f) < 1e-6f);
+    assert(fabsf(stick_deadzone_for(1, PAD_HID_DEAD) - 0.12f) < 1e-6f);
+
+    set_dz_env("default", "0");
+    assert(stick_deadzone_env(0) == -1 && stick_deadzone_env(1) == 0);
+    assert(fabsf(stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT) - 0.10f) < 1e-6f);
+    assert(stick_deadzone_for(1, PAD_HID_DEAD) == 0.f);
+
+    set_dz_env("20", "35");
+    assert(fabsf(stick_deadzone_for(0, PAD_HID_DEAD) - 0.20f) < 1e-6f);
+    assert(fabsf(stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT) - 0.35f) < 1e-6f);
+    set_dz_env(NULL, NULL);
 }
-static void t_inside_reads_centred(void) {
-    int32_t x = DM_STICK_MAX / 10, y = DM_STICK_MAX / 10;   // radius 0.14, inside 20%
-    stick_deadzone_apply(&x, &y, 20);
+
+static void t_math(void) {
+    int32_t x = 0, y = 0;
+    // 0% deadzone: passes small inputs through unchanged and clamps out-of-range inputs
+    stick_deadzone_stick_f(0.05f, -0.08f, 0.f, &x, &y);
+    assert(abs(x - (int32_t)lrintf(0.05f * DM_STICK_MAX)) <= 1);
+    assert(abs(y + (int32_t)lrintf(0.08f * DM_STICK_MAX)) <= 1);
+    stick_deadzone_stick_f(1.5f, -1.5f, 0.f, &x, &y);
+    assert(x == DM_STICK_MAX && y == -DM_STICK_MAX);
+
+    // Inside deadzone reads centered
+    stick_deadzone_stick_f(0.10f, 0.10f, 0.20f, &x, &y);   // radius ~0.141 inside 0.20
     assert(x == 0 && y == 0);
-}
-static void t_outside_is_rescaled_and_radial(void) {
-    int32_t x = DM_STICK_MAX / 2, y = 0;   // half travel with a 20% deadzone: (0.5-0.2)/(0.8) = 0.375 of the range
-    stick_deadzone_apply(&x, &y, 20);
-    assert(abs(x - (int32_t)(0.375f * DM_STICK_MAX)) <= 1 && y == 0);
-    int32_t dx = DM_STICK_MAX * 6 / 10, dy = DM_STICK_MAX * 6 / 10;   // a diagonal keeps its angle
-    stick_deadzone_apply(&dx, &dy, 20);
-    assert(dx == dy && dx > 0);
-}
-static void t_full_travel_stays_full(void) {
-    int32_t x = DM_STICK_MAX, y = 0;
-    stick_deadzone_apply(&x, &y, 50);
+
+    // Outside deadzone rescales smoothly and preserves diagonal angle
+    stick_deadzone_stick_f(0.50f, 0.f, 0.20f, &x, &y);     // (0.5 - 0.2) / 0.8 = 0.375
+    assert(abs(x - (int32_t)lrintf(0.375f * DM_STICK_MAX)) <= 1 && y == 0);
+    stick_deadzone_stick_f(0.60f, 0.60f, 0.20f, &x, &y);
+    assert(x == y && x > 0);
+
+    // Full travel and square corners stay full
+    stick_deadzone_stick_f(1.f, 0.f, 0.50f, &x, &y);
     assert(x == DM_STICK_MAX && y == 0);
-    int32_t cx = DM_STICK_MAX, cy = DM_STICK_MAX;   // a square corner is beyond a full radius: not rotated
-    stick_deadzone_apply(&cx, &cy, 30);
-    assert(cx == DM_STICK_MAX && cy == DM_STICK_MAX);
-    int32_t nx = -DM_STICK_MAX, ny = 0;
-    stick_deadzone_apply(&nx, &ny, 10);
-    assert(nx == -DM_STICK_MAX);
-}
-static void t_monotonic(void) {
+    stick_deadzone_stick_f(-1.f, 0.f, 0.10f, &x, &y);
+    assert(x == -DM_STICK_MAX && y == 0);
+    stick_deadzone_stick_f(1.f, -1.f, 0.30f, &x, &y);
+    assert(x == DM_STICK_MAX && y == -DM_STICK_MAX);
+
+    // Monotonic output
     int32_t last = -1;
     for (int v = 0; v <= DM_STICK_MAX; v += 97) {
-        int32_t x = v, y = 0;
-        stick_deadzone_apply(&x, &y, 35);
-        assert(x >= last); last = x;
+        stick_deadzone_stick_f(v / (float)DM_STICK_MAX, 0.f, 0.35f, &x, &y);
+        assert(x >= last && y == 0);
+        last = x;
     }
 }
-static void t_joy_set_deadzones(void) {
-    g_mode = 1;
-    uint32_t ids[] = {0, 1};
-    h_hid_SetIds(ids, 2);
-    h_hid_SetStyles(STYLE_FULLKEY | STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT);
 
-    // Unset deadzones leave Joy-Con sticks untouched
-    reset_deadzone_cache(NULL, NULL);
-    dm_pad_players(1u);
-    dm_joy_attach(0, 3);
-    dm_joy_set(0, 0, DM_BTN_DOWN, 1234, -2345);
-    dm_joy_set(0, 1, DM_BTN_A, -3456, 4567);
-    NpadState s = {0};
-    h_hid_StatesJoyDual(&s, 1, &(uint32_t){0});
-    assert(s.attributes != 0 && s.lx == 1234 && s.ly == -2345 && s.rx == -3456 && s.ry == 4567);
+static void t_pad_hid_gip_xusb_replace(void) {
+    // Raw HID: override replaces PAD_HID_DEAD (0.12), never compounds it
+    pad_hid h; int32_t s[4];
+    pad_hid_init(&h, NULL, PAD_HID_DEFAULT);
+    h.has[PH_X] = h.has[PH_Y] = h.has[PH_Z] = h.has[PH_RZ] = 1;
+    set_dz_env("20", "0");
+    h.axis[PH_X] = 0.19f; h.axis[PH_Y] = 0.f; h.axis[PH_Z] = 0.05f; h.axis[PH_RZ] = 0.f;
+    pad_hid_sticks(&h, s);
+    assert(s[0] == 0 && s[1] == 0);                                       // 0.19 inside 20%
+    assert(abs(s[2] - (int32_t)lrintf(0.05f * DM_STICK_MAX)) <= 1);       // R=0% passes 0.05 through (no 12% default)
+    h.axis[PH_X] = 0.60f;
+    pad_hid_sticks(&h, s);
+    assert(abs(s[0] - DM_STICK_MAX / 2) <= 1);                            // (0.60 - 0.20) / 0.80 = 0.50 (not compounded with 12%)
 
-    // Distinct left (20%) and right (30%) deadzones apply to JoyDual (side 0 = left, side 1 = right)
-    reset_deadzone_cache("20", "30");
-    dm_joy_set(0, 0, DM_BTN_DOWN, DM_STICK_MAX / 10, DM_STICK_MAX / 10);   // radius ~0.14 < 0.20 -> zero
-    dm_joy_set(0, 1, DM_BTN_A, DM_STICK_MAX / 4, 0);                       // radius 0.25 < 0.30 -> zero on right
-    h_hid_StatesJoyDual(&s, 1, &(uint32_t){0});
-    assert(s.lx == 0 && s.ly == 0 && s.rx == 0 && s.ry == 0);
-    assert((s.buttons & 0xffffull) == (DM_BTN_DOWN | DM_BTN_A));
+    // GIP Xbox One: 0.60 on L with 20% override -> 0.50, small value on R with 0% -> passthrough
+    pad_gip g = {0}; uint8_t pkt[18] = {GIP_CMD_INPUT, 0, 0, 14}; uint8_t ack[GIP_PACKET_MAX]; size_t ack_len = 0;
+    int16_t lx = (int16_t)lrintf(0.60f * 32767.f), rx = (int16_t)lrintf(0.05f * 32767.f);
+    pkt[10] = (uint8_t)(lx & 0xff); pkt[11] = (uint8_t)((lx >> 8) & 0xff);
+    pkt[14] = (uint8_t)(rx & 0xff); pkt[15] = (uint8_t)((rx >> 8) & 0xff);
+    assert(pad_gip_decode(&g, pkt, sizeof pkt, ack, &ack_len) == 1);
+    assert(abs(g.s[0] - DM_STICK_MAX / 2) <= 2);
+    assert(abs(g.s[2] - (int32_t)lrintf(0.05f * DM_STICK_MAX)) <= 2);
 
-    // Smooth radial rescaling outside the deadzone on paired JoyDual
-    dm_joy_set(0, 0, 0, DM_STICK_MAX / 2, 0);           // (0.50 - 0.20) / 0.80 = 0.375
-    dm_joy_set(0, 1, 0, DM_STICK_MAX * 65 / 100, 0);    // (0.65 - 0.30) / 0.70 = 0.500
-    h_hid_StatesJoyDual(&s, 1, &(uint32_t){0});
-    assert(abs(s.lx - (int32_t)(0.375f * DM_STICK_MAX)) <= 2 && s.ly == 0);
-    assert(abs(s.rx - (int32_t)(0.5f * DM_STICK_MAX)) <= 2 && s.ry == 0);
-
-    // Smooth transition across the 20% threshold on dm_joy_set
-    int32_t prev = 0;
-    for (int pct = 0; pct <= 100; pct += 5) {
-        dm_joy_set(0, 0, 0, DM_STICK_MAX * pct / 100, 0);
-        h_hid_StatesJoyDual(&s, 1, &(uint32_t){0});
-        if (pct <= 20) assert(s.lx == 0);
-        else assert(s.lx > 0);
-        assert(s.lx >= prev);
-        prev = s.lx;
-    }
-    assert(prev == DM_STICK_MAX);
-
-    // Auto-split single assignment (JoyLeft on No1, JoyRight on No2)
-    h_hid_JoySingle(&(uint32_t){0});
-    dm_joy_set(0, 0, DM_BTN_LSL, DM_STICK_MAX * 15 / 100, 0);
-    dm_joy_set(0, 1, DM_BTN_RSR, 0, -DM_STICK_MAX * 28 / 100);
-    NpadState sl = {0}, sr = {0};
-    h_hid_StatesJoyLeft(&sl, 1, &(uint32_t){0});
-    h_hid_StatesJoyRight(&sr, 1, &(uint32_t){1});
-    assert(sl.attributes != 0 && sl.lx == 0 && sl.ly == 0);
-    assert(sr.attributes != 0 && sr.rx == 0 && sr.ry == 0);
-    dm_joy_set(0, 0, DM_BTN_LSL, 0, DM_STICK_MAX * 60 / 100);          // (0.60 - 0.20) / 0.80 = 0.500
-    dm_joy_set(0, 1, DM_BTN_RSR, -DM_STICK_MAX * 65 / 100, 0);         // -(0.65 - 0.30) / 0.70 = -0.500
-    h_hid_StatesJoyLeft(&sl, 1, &(uint32_t){0});
-    h_hid_StatesJoyRight(&sr, 1, &(uint32_t){1});
-    assert(abs(sl.ly - DM_STICK_MAX / 2) <= 2 && sl.lx == 0);
-    assert(abs(sr.rx + DM_STICK_MAX / 2) <= 2 && sr.ry == 0);
-
-    // Independent single Joy-Con slots (sideways JoyLeft on player 1, sideways JoyRight on player 2)
-    dm_joy_attach(0, 0);
-    dm_pad_players(0x3u);
-    dm_joy_attach(0, 1);
-    dm_joy_attach(1, 2);
-    dm_joy_set(0, 0, 0, -DM_STICK_MAX / 10, 0);
-    dm_joy_set(1, 1, 0, DM_STICK_MAX / 5, 0);
-    h_hid_StatesJoyLeft(&sl, 1, &(uint32_t){0});
-    h_hid_StatesJoyRight(&sr, 1, &(uint32_t){1});
-    assert(sl.lx == 0 && sl.ly == 0 && sr.rx == 0 && sr.ry == 0);
-    dm_joy_set(0, 0, 0, -DM_STICK_MAX, 0);
-    dm_joy_set(1, 1, 0, 0, DM_STICK_MAX);
-    h_hid_StatesJoyLeft(&sl, 1, &(uint32_t){0});
-    h_hid_StatesJoyRight(&sr, 1, &(uint32_t){1});
-    assert(sl.lx == -DM_STICK_MAX && sr.ry == DM_STICK_MAX);
-
-    dm_joy_attach(0, 0);
-    dm_joy_attach(1, 0);
-    dm_pad_players(1u);
-    reset_deadzone_cache(NULL, NULL);
+    // XUSB Xbox 360: same replacement contract
+    pad_xusb xu = {0}; uint8_t xpkt[20] = {0x00, 0x14};
+    xpkt[6] = (uint8_t)(lx & 0xff); xpkt[7] = (uint8_t)((lx >> 8) & 0xff);
+    xpkt[10] = (uint8_t)(rx & 0xff); xpkt[11] = (uint8_t)((rx >> 8) & 0xff);
+    assert(pad_xusb_decode(&xu, xpkt, sizeof xpkt) == 1);
+    assert(abs(xu.s[0] - DM_STICK_MAX / 2) <= 2);
+    assert(abs(xu.s[2] - (int32_t)lrintf(0.05f * DM_STICK_MAX)) <= 2);
+    set_dz_env(NULL, NULL);
 }
+
+static void pro_report(uint8_t r[49], int lx, int ly, int rx, int ry) {
+    memset(r, 0, 49); r[0] = 0x30;
+    r[6] = lx & 0xff; r[7] = (lx >> 8 & 0x0f) | (ly & 0x0f) << 4; r[8] = ly >> 4;
+    r[9] = rx & 0xff; r[10] = (rx >> 8 & 0x0f) | (ry & 0x0f) << 4; r[11] = ry >> 4;
+}
+
+static void t_pad_pro_and_jc1_replace(void) {
+    pad_pro s = {0}; uint8_t r[49]; uint64_t m = 0; int32_t st[4] = {0};
+    pro_report(r, 2048, 2048, 2048, 2048);
+    assert(pad_pro_decode(&s, r, sizeof r, &m, st) == 1);   // establishes rest=2048, reach=1200
+
+    set_dz_env("20", "0");
+    pro_report(r, 2048 + 200, 2048, 2048 + 48, 2048);       // L=16.7% inside 20%, R=4% passes through with 0%
+    assert(pad_pro_decode(&s, r, sizeof r, &m, st) == 1);
+    assert(st[0] == 0 && st[1] == 0);
+    assert(abs(st[2] - (int32_t)lrintf((48.f / 1200.f) * DM_STICK_MAX)) <= 1);
+
+    pro_report(r, 2048 + 600, 2048, 2048 + 600, 2048);      // L=50% with 20% -> 37.5%, R=50% with 0% -> 50%
+    assert(pad_pro_decode(&s, r, sizeof r, &m, st) == 1);
+    assert(abs(st[0] - (int32_t)lrintf(0.375f * DM_STICK_MAX)) <= 1);
+    assert(abs(st[2] - (int32_t)lrintf(0.50f * DM_STICK_MAX)) <= 1);
+
+    // Switch 1 Joy-Con per-device path (jc1_joy_stick -> dm_joy_set): right Joy-Con uses DM_STICK_DEADZONE_R
+    int32_t jst[2] = {0};
+    set_dz_env("0", "30");
+    pro_report(r, 2048, 2048, 2048 + 300, 2048);            // R=25% inside 30%
+    assert(jc1_joy_stick(&s, r, sizeof r, 1, jst) == 1 && jst[0] == 0 && jst[1] == 0);
+    pro_report(r, 2048, 2048, 2048 + 780, 2048);            // R=65% with 30% -> (0.65 - 0.30) / 0.70 = 0.50
+    assert(jc1_joy_stick(&s, r, sizeof r, 1, jst) == 1 && abs(jst[0] - DM_STICK_MAX / 2) <= 1);
+    set_dz_env(NULL, NULL);
+}
+
+static void t_switch2_replace(void) {
+    s2_pad_state pad; uint64_t m = 0; int32_t st[4] = {0};
+    memset(&pad, 0, sizeof pad);
+    pad.pro.have = 1; pad.pro.pid = S2_PID_PRO;
+    s2_cal_default(&pad.pro.cal[0]); s2_cal_default(&pad.pro.cal[1]);
+
+    // Pro Controller 2: L=20% replaces S2_DEAD_SHARE (10%), R=0% disables it
+    set_dz_env("20", "0");
+    pad.pro.r.lx = 2048 + 720; pad.pro.r.ly = 2048;         // 60% -> (0.60 - 0.20) / 0.80 = 0.50
+    pad.pro.r.rx = 2048 + 60;  pad.pro.r.ry = 2048;         // 5% -> passthrough
+    assert(s2_pad_input(&pad, &m, st) == 1);
+    assert(abs(st[0] - DM_STICK_MAX / 2) <= 1 && st[1] == 0);
+    assert(abs(st[2] - (int32_t)lrintf(0.05f * DM_STICK_MAX)) <= 1 && st[3] == 0);
+
+    // Joy-Con 2 per-device stick (dm_joy_set) and lone right Joy-Con 2 (FullKey fallback) both use DM_STICK_DEADZONE_R
+    memset(&pad, 0, sizeof pad);
+    pad.right.have = 1; pad.right.pid = S2_PID_JOYCON_R;
+    s2_cal_default(&pad.right.cal[0]);
+    set_dz_env("0", "30");
+    pad.right.r.rx = 2048 + 300; pad.right.r.ry = 2048;     // 25% inside 30%
+    int32_t jst[2] = {0};
+    s2_joy_stick(&pad.right, 1, jst);
+    assert(jst[0] == 0 && jst[1] == 0);
+    assert(s2_pad_input(&pad, &m, st) == 1 && st[0] == 0 && st[1] == 0);
+
+    pad.right.r.rx = 2048 + 780;                            // 65% -> (0.65 - 0.30) / 0.70 = 0.50
+    s2_joy_stick(&pad.right, 1, jst);
+    assert(abs(jst[0] - DM_STICK_MAX / 2) <= 1 && jst[1] == 0);
+    assert(s2_pad_input(&pad, &m, st) == 1 && abs(st[0] - DM_STICK_MAX / 2) <= 1 && st[1] == 0);
+    set_dz_env(NULL, NULL);
+}
+
 int main(void) {
-    t_percent(); t_unset_is_unchanged(); t_inside_reads_centred(); t_outside_is_rescaled_and_radial(); t_full_travel_stays_full(); t_monotonic();
-    t_joy_set_deadzones();
+    t_percent();
+    t_env_and_fallback();
+    t_math();
+    t_pad_hid_gip_xusb_replace();
+    t_pad_pro_and_jc1_replace();
+    t_switch2_replace();
     puts("t_stick_deadzone: ok");
     return 0;
 }

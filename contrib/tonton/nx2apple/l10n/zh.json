@@ -1,4 +1,5 @@
 {
+  "tonton.engineRevisionUnavailable": "找不到这款游戏已核对的构建工具版本。",
   "_language": {
     "locales": [
       "zh",
@@ -1469,6 +1470,8 @@
   "launch.set.DM_FULLSCREEN": "显示模式",
   "launch.set.DM_SCREEN_MATCH": "全屏时匹配刷新率",
   "launch.set.DM_SCREEN_MATCH.note": "全屏时可切换到与游戏帧率匹配的固定刷新率。切换时屏幕可能短暂黑一下。",
+  "launch.set.DM_TOUCH_GAMEPAD": "触屏摇杆与按键",
+  "launch.set.DM_TOUCH_GAMEPAD.note": "在支持直接触屏的 Mac 上显示双摇杆和游戏按键。也可以在游戏画面上方的齿轮里开关。",
   "launch.set.DM_KEYMAP": "自定义键盘与鼠标",
   "launch.set.DM_LANG": "游戏语言",
   "launch.set.DM_LANG.note": "这份游戏文件没有提供语言列表，部分选项可能不受支持，游戏可能改用其他语言。",
@@ -2266,6 +2269,7 @@
   "tonton.syncLocal": "当前配置从 TonTon 启动时仅使用本机存档",
   "tonton.icloudGameFound": "已找到这款游戏的原有 iCloud 备份",
   "tonton.icloudGameMissing": "这款游戏还没有原有 iCloud 备份",
+  "tonton.pilotSourceRequired": "请选择已登记的《阿尔宙斯》1.1.1 游戏目录，再使用已固定的上游 Mac 引擎构建。",
   "tonton.icloud": "TonTon 原有 iCloud 备份",
   "tonton.icloudBackups": "已只读确认 %d 款游戏的原有云端备份",
   "tonton.icloudCheck": "只读检查备份",

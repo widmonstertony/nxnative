@@ -22,7 +22,7 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 CLASSIC = 'b5ac83de5c3c01ab30b3e0dbac8eaf32fe2f9b14'
 TARGETS = ('16.1', '17.0', '26.0')
-OVERLAY_VERSION = 7
+OVERLAY_VERSION = 8
 
 
 def say(message):
@@ -117,6 +117,9 @@ def classic_engine(cache):
             for rel, dest in pairs:
                 shutil.copyfile(REPO / rel, engine / dest)
                 additions.append(engine / dest)
+            replace('dm/gfx/nvn/nvn_zero_image_runtime.h',
+                    "id<MTLTexture> texture = nil; (void)tex_fast_rid(tid, &texture);",
+                    "void *view = NULL; (void)tex_fast_rid(tid, &view); id<MTLTexture> texture = (__bridge id<MTLTexture>)view;")
             replace('dm/gfx/nvn/nvn_refl.m', '[k isEqualToString:@"img_atomic_2d"])',
                     '[k isEqualToString:@"img_atomic_2d"] || [k isEqualToString:@"img_atomic_2d_array"])')
             replace('dm/gfx/nvn/nvn_refl.m', 'r->dtt = MTLTextureType2D; r->dpf = NVN_DPF_UINT;',
@@ -347,7 +350,7 @@ def main():
         stamp = work / 'tonton-ios-target.json'
         if stamp.exists():
             old = json.loads(stamp.read_text())
-            if old.get('overlay_version') in (2, 3, 4, 5):
+            if old.get('overlay_version') in (2, 3, 4, 5, 7):
                 old['overlay_version'] = OVERLAY_VERSION  # Reuse work; chain and MSL cache keys control shader invalidation.
             if old != identity:
                 raise ValueError('Build target changed; select a separate work directory')

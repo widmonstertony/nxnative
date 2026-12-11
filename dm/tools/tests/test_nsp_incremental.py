@@ -390,18 +390,44 @@ class DeriveProfile(Base):
         (moved / 'game.tsv').write_text('\n'.join(text) + '\n')
         self.assertEqual(dmsh_chain.inputs(game.Game(moved)), dmsh_chain.inputs(g))
 
+    def test_provisional_prep_seeds_manifest_from_repo_manifest_only_folder(self):
+        F = {'romfs': {'dirs': collections.Counter(), 'extb': {}, 'exts': {}, 'extc': {}, 'biggest': (0, 'big.bin')}, 'sdk': '14', 'program': None, 'mods': {'main': {'bid': BID}}}
+        fake_repo = self.tmp / 'repo'
+        repo_dir = fake_repo / 'dm/games' / f'{TID:016X}'
+        repo_dir.mkdir(parents=True)
+        seed = game.gzip_bytes('# Prewarm\nC\t0000000000000001_b\n')
+        (repo_dir / 'pso_manifest.tsv.gz').write_bytes(seed)
+
+        pdir = self.tmp / 'provisional_seeded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir))
+        self.assertEqual((pdir / 'pso_manifest.tsv.gz').read_bytes(), seed)
+        self.assertFalse((pdir / 'pso_manifest.tsv').exists())
+
+        # Existing non-empty local pso_manifest.tsv is preserved.
+        pdir2 = self.tmp / 'provisional_recorded' / f'{TID:016X}'
+        with mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}):
+            nsp.write_profile(pdir2, TID, {'F': F, 'name': 'Some Game', 'survey': 'survey.md', 'version': 'v0', 'display': '1.0.0'})
+        (pdir2 / 'pso_manifest.tsv').write_text('# Local\nC\t0000000000000002_b\n')
+        nsp.provisional_prep(sys.executable, fake_repo, {}, self.tmp, game.Game(pdir2))
+        self.assertFalse((pdir2 / 'pso_manifest.tsv.gz').exists())
+        self.assertIn('0000000000000002_b', (pdir2 / 'pso_manifest.tsv').read_text())
+
     def test_region_stamp_follows_the_rewrite(self):   # a derived build is checked once per rewrite: a new cut checks again, a reused derivation keeps the stamp
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x80000000\n')   # every profile has one (the host is built with it)
         self.derive(); patched = self.tmp / 'work/patched_v65536'
         logs = self.tmp / 'logs'; logs.mkdir()
+        aoc = self.tmp / 'aoc'
         def boot(host, patched_dir, henv, *args):
             self.assertNotIn('DM_ALIAS_SIZE', henv)
             self.assertEqual(henv.get('DM_KEEP_ALIAS_CUTS'), '1')
+            self.assertEqual(henv.get('DM_AOC_DIR'), str(aoc))
             (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text('# table\n'); return 0
         def check(key):
             patched.with_name(patched.name + '.key').parent.mkdir(parents=True, exist_ok=True); patched.with_name(patched.name + '.key').write_text(key + '\n')
             with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
-                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir))
+                return nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {'DM_ALIAS_SIZE': '0x118000000'}, logs, game.Game(self.pdir), aoc=aoc)
         g = check('a' * 64)
         self.assertTrue(nsp.region_checked(g, patched))
         self.derive(); self.assertTrue(nsp.region_checked(game.Game(self.pdir), patched))   # the derivation's inputs are unchanged: its stamp stays
@@ -468,7 +494,7 @@ class DeriveProfile(Base):
 
     def test_main_tells_the_region_check_the_builds_target(self):   # the stamp and the verdict above depend on it
         text = (Path(REPO) / 'scripts/build_ipa_from_nsp.py').read_text()
-        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac)', text)
+        self.assertIn('not region_checked(g, patched, mac)', text); self.assertIn('g = region_check(repo, game, patched, work, env, logs, g, mac, aoc=aoc)', text)
 
     def test_region_check_sets_stdalloc_cap(self):   # set when the regions need it, worked out again by a later check, never over a value set by hand
         with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\n')
@@ -503,6 +529,41 @@ class DeriveProfile(Base):
              mock.patch.object(nsp.pg, 'stdalloc_cap_needed', side_effect=AssertionError('a value the heap check set is checked, not worked out again')):
             g = nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
         self.assertEqual(g.get('stdalloc_cap'), '0x40000000')
+
+    def test_region_check_reads_unreal_region_site_from_fixups(self):
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0xC8000000\n')
+        self.derive(); patched = self.tmp / 'work/patched_v65536'; key = patched.with_name(patched.name + '.key')
+        patched.mkdir(parents=True); key.write_text('a' * 64 + '\n')
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# UE_REGION_RET\t0x14394\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        row = ['# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+               '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n']
+        def boot(*args): (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text(row[0]); return 0
+        def run():
+            said, ok = [], []
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), \
+                 mock.patch.object(nsp, 'say', side_effect=said.append), mock.patch.object(nsp.PROG, 'end', side_effect=lambda *a, **kw: ok.append(kw.get('ok', True))):
+                nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
+            return said, ok[-1]
+        said, ok = run()
+        self.assertTrue(ok, said)
+        self.assertFalse(any(m.startswith('[RED]') for m in said), said)
+        self.assertTrue(any("only by Unreal's engine region, which the host makes fit" in m for m in said), said)
+
+        # opened past the 2.81 GB the host gives it on the 3.12 GB alias region: stays red
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0xc0000000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'more than the 2.81 GB the host gives it' in m for m in said), said)
+
+        # without UE_REGION_RET in main.fixups.tsv, the 62 GB request stays red
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'takes 62.00 GB' in m for m in said), said)
 
     def test_provisional_run_invalidates_derivation(self):
         self.derive()
@@ -1254,9 +1315,15 @@ class RewriteWorkers(Base):
             with self.subTest(value=value):
                 out = self.tmp / f'patched-{value or "auto"}'
                 env = {'DM_GAME': str(self.src), 'DM_REWRITE_J': value}
+                def fake_rewrite(cmd, **kw):
+                    dst, mod = Path(cmd[3]), cmd[4]
+                    (dst / f'{mod}.patched.bin').write_bytes(b'rewritten')
+                    (dst / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                    (dst / f'{mod}.gates.tsv').write_text('')
+                    return mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])
                 with mock.patch.object(nsp, 'collect_nros', return_value={}), mock.patch.object(nsp, 'patch_files', return_value=[]), \
                      mock.patch.object(nsp.os, 'cpu_count', return_value=14), mock.patch.object(nsp.time, 'sleep'), \
-                     mock.patch.object(nsp.proc_group, 'Group', return_value=mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])) as popen:
+                     mock.patch.object(nsp.proc_group, 'Group', side_effect=fake_rewrite) as popen:
                     nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
                 self.assertEqual(popen.call_args.kwargs['env']['DM_REWRITE_J'], expected)
                 self.assertEqual(env['DM_REWRITE_J'], value)
@@ -1331,6 +1398,24 @@ class CollectNrosDiscovery(Base):
 
 
 class LayerShaders(Base):
+    def test_loose_vulkan_gro_digest_tracks_shader_content(self):
+        import zipfile
+
+        root = self.tmp / 'gro'; root.mkdir()
+        cache = root / 'shaders.gro'
+
+        def write(path, member, data):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(member, data)
+
+        member = 'ShaderCache/VLK-SPV/shader.shc'
+        write(cache, member, b'LOMS' + bytes(30))
+        initial = nsp.layer_shader_content(root, 'vk')
+        write(root / 'pipelines.gro', member, b'ZIPO' + bytes(30))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        write(cache, member, b'LOMS' + bytes(29) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
@@ -1463,6 +1548,235 @@ class LayerShaders(Base):
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
 
+    def test_equal_length_registered_base_image_and_loose_capture_rebuild(self):
+        import romfs_image
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'library')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(cmd)
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/a.frag', b'#version 330\nvoid main(){int a=1;}\n', b'#version 330\nvoid main(){int b=2;}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/a.spv', b'\x03\x02\x23\x07AAAA', b'\x03\x02\x23\x07BBBB'),
+            )
+            for api, build, rel, first, second in cases:
+                self.assertEqual(len(first), len(second))
+                with self.subTest(api=api):
+                    # 1. Registered packed base RomFS.img: equal-length replacement rebuilds once, then reuses
+                    src = self.tmp / f'{api}_base_src'; (src / 'shaders').mkdir(parents=True)
+                    (src / rel).write_bytes(first)
+                    img = self.tmp / f'{api}_RomFS.img'
+                    romfs_image.pack(src, img)
+                    sh_img = self.tmp / f'{api}-base-img'
+                    roots_img = [nsp.rfs.Path(img), self.ex / 'ExeFS/main']
+                    go_img = partial(build, sys.executable, REPO, roots_img, sh_img, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False)
+                    runs.clear()
+                    go_img(); self.assertEqual(len(runs), 1)
+                    key1 = (sh_img / f'{api}.key').read_text()
+                    go_img(); self.assertEqual(len(runs), 1)
+                    (src / rel).write_bytes(second)
+                    romfs_image.pack(src, img)
+                    go_img(); self.assertEqual(len(runs), 2)
+                    key2 = (sh_img / f'{api}.key').read_text()
+                    self.assertNotEqual(key1, key2)
+                    go_img(); self.assertEqual(len(runs), 2)
+
+                    # 2. Registered loose root + loose capture: timestamp-only touch reuses; same-size edit (even same mtime) rebuilds once
+                    loose = self.tmp / f'{api}_loose'; (loose / 'shaders').mkdir(parents=True)
+                    cap = self.tmp / f'{api}_cap'; cap.mkdir(parents=True)
+                    lp = loose / rel; lp.write_bytes(first)
+                    cp = cap / Path(rel).name; cp.write_bytes(first)
+                    sh_loose = self.tmp / f'{api}-loose-reg'
+                    roots_loose = [loose, self.ex / 'ExeFS/main', cap]
+                    go_loose = partial(build, sys.executable, REPO, roots_loose, sh_loose, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False)
+                    runs.clear()
+                    go_loose(); self.assertEqual(len(runs), 1)
+                    self.redump(lp); self.redump(cp)
+                    go_loose(); self.assertEqual(len(runs), 1)   # timestamp-only touch with identical shader bytes reuses
+                    st_lp = lp.stat()
+                    lp.write_bytes(second)
+                    os.utime(lp, ns=(st_lp.st_atime_ns, st_lp.st_mtime_ns))
+                    go_loose(); self.assertEqual(len(runs), 2)   # same-size edit in loose root rebuilds once
+                    go_loose(); self.assertEqual(len(runs), 2)
+                    st_cp = cp.stat()
+                    cp.write_bytes(second)
+                    os.utime(cp, ns=(st_cp.st_atime_ns, st_cp.st_mtime_ns))
+                    go_loose(); self.assertEqual(len(runs), 3)   # same-size edit in loose capture rebuilds once
+                    go_loose(); self.assertEqual(len(runs), 3)
+
+                    # 3. Provisional loose root: timestamp touch still invalidates
+                    sh_prov = self.tmp / f'{api}-loose-prov'
+                    go_prov = partial(build, sys.executable, REPO, [loose], sh_prov, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=True)
+                    runs.clear()
+                    go_prov(); self.assertEqual(len(runs), 1)
+                    self.redump(lp)
+                    go_prov(); self.assertEqual(len(runs), 2)
+
+    def test_real_vulkan_stage_rebuilds_on_equal_length_base_image_edit(self):
+        import romfs_image, struct, vk_shaders as vs
+        def min_frag_spv(float_bits):
+            words = [
+                0x07230203, 0x00010000, 0, 11, 0,
+                (2 << 16) | 17, 1,
+                (3 << 16) | 14, 0, 1,
+                (6 << 16) | 15, 4, 1, 0x6E69616D, 0, 9,
+                (3 << 16) | 16, 1, 7,
+                (4 << 16) | 71, 9, 30, 0,
+                (2 << 16) | 19, 2,
+                (3 << 16) | 33, 3, 2,
+                (3 << 16) | 22, 4, 32,
+                (4 << 16) | 23, 5, 4, 4,
+                (4 << 16) | 43, 4, 6, float_bits,
+                (7 << 16) | 44, 5, 7, 6, 6, 6, 6,
+                (4 << 16) | 32, 8, 3, 5,
+                (4 << 16) | 59, 8, 9, 3,
+                (5 << 16) | 54, 2, 1, 0, 3,
+                (2 << 16) | 248, 10,
+                (3 << 16) | 62, 9, 7,
+                (1 << 16) | 253,
+                (1 << 16) | 56,
+            ]
+            return struct.pack(f'<{len(words)}I', *words)
+        spv1, spv2 = min_frag_spv(0x3E800000), min_frag_spv(0x3F400000)
+        self.assertEqual(len(spv1), len(spv2))
+        key1 = hashlib.sha256(spv1).hexdigest()[:16]
+        key2 = hashlib.sha256(spv2).hexdigest()[:16]
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        src = self.tmp / 'real_vk_src'; (src / 'shaders').mkdir(parents=True)
+        (src / 'shaders/s.spv').write_bytes(spv1)
+        img = self.tmp / 'real_vk_RomFS.img'
+        romfs_image.pack(src, img)
+        sh = self.tmp / 'real_vk_sh'
+        env = dict(os.environ, WORK=str(self.tmp))
+        calls = []
+        def run_vk(cmd, log, **kw):
+            calls.append(cmd)
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                lib = Path(out_dir) / 'vk_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            argv = [str(x) for x in cmd[1:]]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(vs, 'metallib', side_effect=fake_metallib):
+                vs.main()
+            Path(log).write_text('macosx: 1\n')
+        with mock.patch.object(nsp, 'run', side_effect=run_vk), mock.patch.object(nsp, 'toolchain', return_value=()):
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 1)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key1, tsv); self.assertNotIn(key2, tsv)
+            (src / 'shaders/s.spv').write_bytes(spv2)
+            romfs_image.pack(src, img)
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key2, tsv); self.assertNotIn(key1, tsv)
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)   # unchanged run reuses
+
+    def test_vk_and_gl_fingerprints_exclude_profile_and_unrelated_tools_and_track_min_os(self):
+        # Verify exact resolved tool sets against the real repo first.
+        vk_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'vk')]
+        gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
+        self.assertIn('dm/mac/min_os.mk', vk_rels)
+        self.assertIn('dm/mac/min_os.mk', gl_rels)
+        for name in ('decode.cpp', 'smolv.cpp', 'smolv.h'):
+            self.assertIn(f'dm/gfx/tools/smolv/{name}', vk_rels)
+        self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
+        self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
+        for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):
+            self.assertNotIn(rel, vk_rels)
+            self.assertNotIn(rel, gl_rels)
+
+        # Build a miniature editable repo copy to test warm hits and invalidations end-to-end.
+        fake_repo = self.tmp / 'repo'
+        for rel in set(vk_rels) | set(gl_rels) | {'dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'}:
+            dst = fake_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes((REPO / rel).read_bytes())
+
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        runs = []
+        env = {'WORK': str(self.tmp), 'PATH': ''}
+        roots = [self.ex / 'RomFS']
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            ios_out = Path(cmd[cmd.index('--ios') + 1]) if '--ios' in cmd else None
+            mac_out = Path(cmd[2 + len(roots)])
+            for target_root in [mac_out] + ([ios_out] if ios_out else []):
+                out = target_root / api
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f'{api}_shaders.metallib').write_bytes(b'library')
+                (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\niphoneos: 1\n')
+            runs.append((api, '--fixed-function' in cmd, '--ios' in cmd))
+
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            for mac in (True, False):
+                sh_vk = self.tmp / f'sh-vk-{mac}'
+                sh_gl = self.tmp / f'sh-gl-{mac}'
+                go_vk = partial(nsp.build_vk_shaders, sys.executable, fake_repo, roots, sh_vk, env, logs, g, mac=mac, provisional=False)
+                go_gl = partial(nsp.build_gl_shaders, sys.executable, fake_repo, roots, sh_gl, env, logs, g, mac=mac, provisional=False)
+                runs.clear()
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing profile files or unrelated NVN tools must keep both VK and GL warm.
+                (g.dir / 'README.md').write_text('# changed note\n')
+                (g.dir / 'usage.tsv').write_text('x\t1\n')
+                (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text() + '# comment\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_build.py').write_text('# unrelated edit\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_chain.lock').write_text('changed\n')
+                (fake_repo / 'dm/games/game.py').write_text('# unrelated edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing mvgl.py invalidates GL only; VK stays warm.
+                mvgl = fake_repo / 'dm/gfx/tools/mvgl.py'
+                mvgl.write_text(mvgl.read_text() + '\n# edit\n')
+                go_vk(); self.assertEqual(len(runs), 2)
+                go_gl(); self.assertEqual(len(runs), 3)
+
+                # Editing dm/mac/min_os.mk invalidates both VK and GL.
+                min_os = fake_repo / 'dm/mac/min_os.mk'
+                min_os.write_text(min_os.read_text() + '\n# bump\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 5)
+
+                # Editing shared imported helper ios_metal.py invalidates both VK and GL.
+                ios_metal = fake_repo / 'dm/ios/tools/ios_metal.py'
+                ios_metal.write_text(ios_metal.read_text() + '\n# edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 7)
+
+                # Deleting an expected output forces a rebuild despite a matching stamp.
+                missing = (sh_vk / 'vk/vk_shaders.tsv') if mac else (sh_vk / 'ios/vk/vk_shaders.metallib')
+                missing.unlink()
+                go_vk()
+                self.assertEqual(len(runs), 8)
+
+            # GL fixed-function toggle invalidates and reuses independently.
+            sh_fx = self.tmp / 'sh-gl-fixed'
+            runs.clear()
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            self.assertEqual(len(runs), 1)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            self.assertEqual(len(runs), 2)
+            self.assertEqual([r[1] for r in runs], [False, True])
+
 
 class MacApp(Base):
     def test_packer_reports_reuse_and_first_pack_steps(self):
@@ -1496,6 +1810,18 @@ class GlslcCapture(Base):
         self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
         self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
         self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
+
+    def test_interactive_capture_uses_the_profile_route_and_requires_an_output(self):
+        with (self.src / 'game.tsv').open('a') as f:
+            f.write('glslc_capture_route\t75\t18:L+R,21:A\tRacer\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, env, rd, log, secs, done):
+            self.assertEqual((secs, env['DM_KEYS'], env['DM_KBD']), (75, '18:L+R,21:A', 'Racer'))
+            log.write_text('[RED] shader 0123456789abcdef is not in the shader map\n')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
 
 
 class GlslcCacheCoverage(Base):
@@ -1594,7 +1920,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods): self.calls.append((exefs, romfs, list(mods))); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1602,7 +1928,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'])])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1615,6 +1941,12 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 7)   # the modules the profile loads
         st = (self.game / 'RomFS.img').stat(); os.utime(self.game / 'RomFS.img', ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))   # the image written again, the same size
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 8)
+
+    def test_capture_evidence_invalidates_the_memo(self):
+        self.sources()
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
+        self.assertEqual([call[-1] for call in self.calls], [False, True])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()
@@ -1818,6 +2150,156 @@ class StreamedFingerprints(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual(digest, self._ref_files_fp([big]))
         self.assertLess(peak, 3 << 20)
+
+
+class ExtractAocCleanup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.work = self.tmp / 'work'; self.work.mkdir()
+        self.logs = self.tmp / 'logs'; self.logs.mkdir()
+
+    def _make_img(self, dst):
+        import romfs_image
+        src = self.tmp / f'src_{dst.stem}_{len(list(self.tmp.iterdir()))}'
+        src.mkdir(parents=True)
+        (src / 'dlc.bin').write_bytes(b'dlc-data')
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        romfs_image.pack(src, dst)
+
+    def test_removed_dlc_retires_cached_aoc_and_keeps_external_dlc(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        dlc_nsp = self.tmp / 'dlc1.nsp'; dlc_nsp.write_bytes(b'nsp-dlc-1')
+        ext_dir = self.tmp / 'ext_dlc'; self._make_img(ext_dir / '1.img')
+
+        def fake_run(cmd, log, **kw):
+            self._make_img(Path(cmd[4]))
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'run', side_effect=fake_run):
+            ext_out = nsp.stage_external_dlc(self.work, ext_dir)
+            self.assertEqual(ext_out, self.work / 'external-dlc/aoc')
+
+            out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': [(tid, 0, dlc_nsp)]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            self.assertTrue((self.work / 'aoc/1.img').is_file())
+            self.assertTrue((self.work / 'aoc.key').is_file())
+
+            # Seed leftover partials and decoder source memo alongside work/aoc.
+            (self.work / 'aoc.partial').mkdir()
+            (self.work / 'aoc.old.partial').mkdir()
+            (self.work / 'aoc.sources').write_text('stale\n')
+
+            # Source rebuild with 0 DLC removes all cached DLC artifacts and does not touch external-dlc.
+            res = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': []}, self.logs)
+            self.assertIsNone(res)
+            for stale in ('aoc', 'aoc.key', 'aoc.partial', 'aoc.old.partial', 'aoc.sources'):
+                self.assertFalse((self.work / stale).exists(), stale)
+            self.assertTrue((self.work / 'external-dlc/aoc/1.img').is_file())
+
+            # Subsequent existing-build repack sees no ghost DLC.
+            repack = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'extracted': True, 'dlc': []}, self.logs)
+            self.assertIsNone(repack)
+
+    def test_nup_and_dump_pack_dlc_clear_stale_nsp_key(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        with mock.patch.object(nsp, 'PROG', mock.Mock()):
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_nup, 'pack_dlc') as pack_nup_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'nup': object(), 'dlc': [(tid, 0, 'k')]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_nup_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_dump, 'pack_dlc') as pack_dump_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dump': True, 'dlc': [(tid, 0, [])]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_dump_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+
+class CheckFormatsStamp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _pack_zs(self, name, payload):
+        import romfs_image
+        src = self.tmp / f'src_{name}'; src.mkdir()
+        (src / 'a.zs').write_bytes(payload)
+        img = self.tmp / f'{name}.img'
+        romfs_image.pack(src, img)
+        return img
+
+    def test_same_size_and_mtime_replacement_invalidates_stamp(self):
+        import romfs_image
+        vdir = self.tmp / 'v0'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        good = self._pack_zs('good', b'\x28\xb5\x2f\xfd' + b'x' * 28)
+        bad = self._pack_zs('bad', b'\x00\x00\x00\x00' + b'x' * 28)
+        shutil.copyfile(good, img)
+        orig_st = img.stat()
+        stamp = vdir / 'RomFS.img.formats'
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            with mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text().splitlines()[0], json.dumps(romfs_image.file_identity(img)))
+                # Unchanged image reuses the stamp without rescanning.
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+
+            # Replace with damaged image of identical size and identical mtime_ns.
+            os.utime(bad, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(bad, img)
+            new_st = img.stat()
+            self.assertEqual(new_st.st_size, orig_st.st_size)
+            self.assertEqual(new_st.st_mtime_ns, orig_st.st_mtime_ns)
+            with self.assertRaisesRegex(nsp.BuildError, r'v0: 1 file'):
+                nsp.check_formats({'v0': vdir})
+
+    def test_legacy_and_malformed_stamps_trigger_rescan(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_malformed'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good2', b'\x28\xb5\x2f\xfd' + b'y' * 28), img)
+        st = img.stat()
+        ident = json.dumps(romfs_image.file_identity(img))
+        stamp = vdir / 'RomFS.img.formats'
+
+        for label, body in (
+            ('legacy', f'{st.st_size} {st.st_mtime_ns}\n'),
+            ('truncated_cols', f'{ident}\na.zs\t32\n'),
+            ('bad_size', f'{ident}\na.zs\tnotanint\t0000\n'),
+            ('bad_hex', f'{ident}\na.zs\t32\tzzzz\n'),
+        ):
+            with self.subTest(label=label):
+                stamp.write_text(body)
+                with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+                     mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                    nsp.check_formats({'v0': vdir})
+                    self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text(), f'{ident}\n')
+
+    def test_image_changed_mid_scan_fails_without_stamping(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_race'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good3', b'\x28\xb5\x2f\xfd' + b'z' * 28), img)
+        replacement = self._pack_zs('rep3', b'\x00\x00\x00\x00' + b'z' * 28)
+        stamp = vdir / 'RomFS.img.formats'
+
+        def mutate_during_scan(path, cb=None):
+            os.replace(replacement, path)
+            return []
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+             mock.patch.object(romfs_image, 'format_mismatches', side_effect=mutate_during_scan):
+            with self.assertRaisesRegex(nsp.BuildError, 'changed while checking file formats'):
+                nsp.check_formats({'v0': vdir})
+        self.assertFalse(stamp.exists())
 
 
 if __name__ == '__main__': unittest.main()

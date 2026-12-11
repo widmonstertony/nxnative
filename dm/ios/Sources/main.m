@@ -16,6 +16,7 @@
 #include "DataBookmark.h"
 #include "romfs_identity.h"
 #include "player_env.h"
+#include "session_events.h"
 #ifndef DM_PLAYER_BUILD
 #define DM_PLAYER_BUILD 0
 #endif
@@ -304,6 +305,7 @@ static int boot_env(void) {
     if (!set_data_env(romfs, NO)) { if (!romfs) romfs_identity_report(doc);   // a slim build says why its romfs.img was not used
         fprintf(stderr, "boot: no game data yet (Documents/romfs.img, Documents/romfs or <App>/romfs); the launcher asks for it\n"); }
     setenv("DM_ALBUM_DIR", [doc stringByAppendingPathComponent:@"album"].fileSystemRepresentation, 0);   // local album screenshots (hle_album.c), visible in Files; created lazily on first save
+    setenv("DM_SDCARD", [doc stringByAppendingPathComponent:@"sdmc"].fileSystemRepresentation, 0);   // SD card (hle_fs.c MountSdCard), visible in Files; created lazily on first mount
     setenv("DM_SYSTEM_DIR", [doc stringByAppendingPathComponent:@"system"].fileSystemRepresentation, 0);
     setenv("DM_GUEST_FILE_DIR", NSTemporaryDirectory().fileSystemRepresentation, 0);   // DM_GUEST_FILE (hle_svc.c) keeps the guest's memory in files there
     NSString *program_dir = g_prog ? [res stringByAppendingPathComponent:g_prog] : res;
@@ -358,7 +360,40 @@ static NSString *program_env(NSString **msl_out) {
         setenv("DM_EXEC_OUT", rec.fileSystemRepresentation, 0);
         dmdir = [dmdir stringByAppendingPathComponent:prog]; msl = [msl stringByAppendingPathComponent:prog];
         setenv("DM_APP_DM", dmdir.fileSystemRepresentation, 1);   // the launcher's settings (Launcher.swift)
+        // Expose every bundled program's RomFS and NVN shader library in the same DM_PROGRAMS table the Mac uses (hle_fs.c cross-program MountRom, nvn_mtl.m sibling shaders)
+        NSMutableString *rows = [NSMutableString stringWithString:@"# The programs of this iOS app (main.m; hle_fs.c, nvn_mtl.m)\n"];
+        for (NSString *tok in have) {
+            if (!tok.length) continue;
+            char *end = NULL; long idx = strtol(tok.UTF8String, &end, 10);
+            if (!end || *end || idx < 0 || idx > 0xfff) continue;
+            NSString *pk = [NSString stringWithFormat:@"p%ld", idx];
+            NSString *pdir = [res stringByAppendingPathComponent:pk];
+            NSString *pimg = [pdir stringByAppendingPathComponent:@"romfs.img"];
+            NSString *pfold = [pdir stringByAppendingPathComponent:@"romfs"];
+            BOOL isDir = NO;
+            NSString *prom = [fm fileExistsAtPath:pimg] ? pimg : ([fm fileExistsAtPath:pfold isDirectory:&isDir] && isDir ? pfold : nil);
+            NSString *pmsl = [[res stringByAppendingPathComponent:@"msl"] stringByAppendingPathComponent:pk];
+            NSString *pshmap = [[[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:pk] stringByAppendingPathComponent:@"shader_map.tsv"];
+            [rows appendFormat:@"%ld", idx];
+            if (prom) [rows appendFormat:@"\tDM_ROMFS=%@", prom];
+            if ([fm fileExistsAtPath:pmsl]) [rows appendFormat:@"\tDM_MSL_DIR=%@", pmsl];
+            if ([fm fileExistsAtPath:pshmap]) [rows appendFormat:@"\tDM_NVN_SHMAP=%@", pshmap];
+            [rows appendString:@"\n"];
+        }
+        NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
+        if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
+    } else {
+        // RestartProgram of a single-program app saves its opaque parameter before asking the player to reopen.
+        NSString *record = [doc stringByAppendingPathComponent:@"restart_param.bin"];
+        NSString *param = [doc stringByAppendingPathComponent:@"launch_param.bin"];
+        setenv("DM_RESTART_OUT", record.fileSystemRepresentation, 1);
+        if (!rename(record.fileSystemRepresentation, param.fileSystemRepresentation)) {
+            setenv("DM_LAUNCH_PARAM", param.fileSystemRepresentation, 1);
+            setenv("DM_LAUNCHER", "0", 1);
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
+        }
     }
     g_prog = prog; *msl_out = msl;   // boot_env locates the game data (romfs_locate(g_prog)), so a game with none yet still reaches the launcher (per-game data folders)
     return dmdir;
@@ -388,6 +423,7 @@ int front_ios_boot_ok(void) { return g_boot_ok; }
 }
 // Replaces the Info.plist orientation list: Rotation (DM_ROTATION) can turn a phone upright, auto keeps the list (front_ios.m front_ios_app_orientations)
 - (UIInterfaceOrientationMask)application:(UIApplication *)a supportedInterfaceOrientationsForWindow:(UIWindow *)w { return front_ios_app_orientations(); }
+- (void)applicationWillTerminate:(UIApplication *)a { (void)a; dm_session_events_end_quit(); }
 @end
 
 // Scene lifecycle: create the window + hand focus events to front_ios.m

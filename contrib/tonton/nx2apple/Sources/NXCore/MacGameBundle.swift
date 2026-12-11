@@ -6,6 +6,8 @@ package struct MacGameBundle {
     package let name: String
     package let version: String?
     package let shaderChain: String?
+    package let toolsCommit: String?
+    package let hostRevision: String?
     let displayName: String?
     package var titleNames: [String: String] = [:]
 
@@ -23,6 +25,8 @@ package struct MacGameBundle {
         let displayName: String?
         let version: String?
         let shaderChain: String?
+        let toolsCommit: String?
+        let hostRevision: String?
         let titleNames: [String: String]
     }
 
@@ -52,7 +56,8 @@ package struct MacGameBundle {
                 throw Invalid.notGame
             }
             return MacGameBundle(titleID: entry.titleID, name: entry.displayName ?? url.deletingPathExtension().lastPathComponent,
-                                 version: entry.version, shaderChain: entry.shaderChain, displayName: entry.displayName,
+                                 version: entry.version, shaderChain: entry.shaderChain, toolsCommit: entry.toolsCommit,
+                                 hostRevision: entry.hostRevision, displayName: entry.displayName,
                                  titleNames: entry.titleNames)
         }
         LauncherWork.count(.infoPlistRead)
@@ -74,12 +79,19 @@ package struct MacGameBundle {
         let upperID = rawID.uppercased()
         let ver = displayVersion(info)
         let chain = info["DMChain"] as? String
+        let host = (info["DMHostRevision"] as? String).flatMap { candidate in
+            candidate.range(of: #"\A[0-9a-f]{12}\z"#, options: .regularExpression) == nil ? nil : candidate
+        }
+        let commit = ((info["DMCommit"] as? String)?.lowercased()).flatMap { stamp -> String? in
+            let candidate = host != nil && stamp.hasSuffix("+dirty") ? String(stamp.dropLast(6)) : stamp
+            return candidate.range(of: #"\A[0-9a-f]{7,64}\z"#, options: .regularExpression) == nil ? nil : candidate
+        }
         let names = GameTitleNames.read(info)
         storeCached(CachedEntry(plistInode: plistInode, plistSize: plistSize, plistModified: plistModified,
                                 executable: executable, titleID: upperID, displayName: title, version: ver,
-                                shaderChain: chain, titleNames: names), for: bundleKey)
+                                shaderChain: chain, toolsCommit: commit, hostRevision: host, titleNames: names), for: bundleKey)
         return MacGameBundle(titleID: upperID, name: title ?? url.deletingPathExtension().lastPathComponent,
-                             version: ver, shaderChain: chain, displayName: title,
+                             version: ver, shaderChain: chain, toolsCommit: commit, hostRevision: host, displayName: title,
                              titleNames: names)
     }
 

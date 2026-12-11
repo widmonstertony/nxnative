@@ -112,7 +112,7 @@ final class OlderToolsTests: IsolatedDefaultsTestCase {
     private let currentChain = "95ba69b5403e"
     private let previousChain = "e047be1b6829"
 
-    private func macGame(_ name: String, chain: String?, bundleTitleID: String? = nil,
+    private func macGame(_ name: String, chain: String?, commit: String? = nil, hostRevision: String? = nil, bundleTitleID: String? = nil,
                          hasHost: Bool = true) throws -> LibraryGame {
         let app = temporary.appendingPathComponent(name + ".app")
         let executables = app.appendingPathComponent("Contents/MacOS")
@@ -123,6 +123,8 @@ final class OlderToolsTests: IsolatedDefaultsTestCase {
         }
         var info = ["DMTitleID": bundleTitleID ?? titleID, "CFBundleExecutable": "nxnative"]
         info["DMChain"] = chain
+        info["DMCommit"] = commit
+        info["DMHostRevision"] = hostRevision
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
         return LibraryGame(titleID: titleID, name: name, appPath: app.path)
@@ -192,6 +194,29 @@ final class OlderToolsTests: IsolatedDefaultsTestCase {
         let changedHost = LibraryGame(titleID: titleID, name: "Older host", toolsCommit: built)
         let changedChain = try macGame("Older shader chain", chain: previousChain)
         check(ToolsAge(), games: [changedHost, changedChain], repo: repo, marks: [changedHost.id, changedChain.id])
+    }
+
+    func testRoutedMacGamesCompareTheBundleAgainstTheirOwnEngine() throws {
+        let (repo, previous) = try fixture()
+        let routed = temporary.appendingPathComponent("upstream")
+        try git("clone", repo.path, routed.path, in: temporary)
+        try commit(["dm/gfx/nvn/dmsh_chain.h": "#define DMSH_CHAIN \"\(previousChain)\"\n"], in: repo)
+        let latest = try commit(["dm/host/hle_fs.c": "upstream host", "dm/gfx/nvn/dmsh_chain.h": "#define DMSH_CHAIN \"\(currentChain)\"\n"], in: routed)
+        let engines = [titleID: LocalMacBuild.Engine(path: routed.path, commit: latest)]
+
+        var current = try macGame("Current routed build", chain: currentChain, commit: String(latest.prefix(12)))
+        current.toolsCommit = previous
+        let oldHost = try macGame("Earlier routed host", chain: currentChain, commit: String(previous.prefix(12)))
+        let oldChain = try macGame("Earlier routed shaders", chain: previousChain, commit: latest)
+        XCTAssertEqual(ToolsAge.differences([current, oldHost, oldChain], repo: repo.path, engines: engines), [oldHost.id, oldChain.id])
+
+        let unstamped = try macGame("Other graphics backend", chain: nil, commit: latest)
+        XCTAssertTrue(ToolsAge.differences([unstamped], repo: repo.path, engines: engines).isEmpty)
+
+        let hostRevision = "a0123456789b"
+        let patched = try macGame("Local touch host", chain: currentChain, commit: String(latest.prefix(12)) + "+dirty", hostRevision: hostRevision)
+        let patchedEngine = LocalMacBuild.Engine(path: routed.path, commit: latest, hostRevision: hostRevision)
+        XCTAssertEqual(ToolsAge.differences([current, patched], repo: repo.path, engines: [titleID: patchedEngine]), [current.id])
     }
 
     func testWhatABuildReads() {

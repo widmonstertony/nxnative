@@ -53,3 +53,4 @@ fps_target	60
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shader/ApplicationPackage=layout /Shader/=shader /Effect/=effect /UI/=layout
 shader_note	Tears of the Kingdom shaders
+mac_variable_step	1

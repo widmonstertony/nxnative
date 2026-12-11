@@ -20,12 +20,22 @@ struct Setting: Decodable, Identifiable {
     func isDefault(_ v: String) -> Bool {   // a range compares as numbers (a slider writes 1.00 for 1.0)
         kind == "range" ? abs((Double(v) ?? .nan) - (Double(def) ?? .nan)) < 1e-6 : v == def
     }
+    var rangeSpec: (bounds: ClosedRange<Double>, step: Double)? {
+        guard kind == "range",
+              let lo = min, let hi = max, lo.isFinite, hi.isFinite, lo <= hi else { return nil }
+        let st = step ?? 0.05
+        guard st.isFinite, st > 0 else { return nil }
+        return (lo...hi, st)
+    }
+    func validRangeValue(_ v: String) -> Double? {
+        guard let spec = rangeSpec, !v.contains(where: { $0 == "x" || $0 == "X" }),
+              let n = Double(v), n.isFinite, spec.bounds.contains(n) else { return nil }
+        return n
+    }
     func accepts(_ v: String) -> Bool {   // a saved choice the game still offers
         switch kind {
         case "choice": return options?.contains { $0[0] == v } ?? false
-        case "range":
-            guard !v.contains(where: { $0 == "x" || $0 == "X" }), let n = Double(v), n.isFinite, let lo = min, let hi = max else { return false }
-            return n >= lo && n <= hi
+        case "range": return validRangeValue(v) != nil
         case "toggle": return v == onValue || v == offValue
         case "keymap", "padmap":
             if v.isEmpty { return true }
@@ -66,8 +76,11 @@ final class LauncherModel: ObservableObject {
     let fromLaunch: Set<String>   // of those, the ones the launch environment set (a front end's launch overrides, Xcode; DM_ENV_LAUNCH_KEYS from launcher.c or main.m)
     let ignoreSaved: Bool   // DM_SAVED_CHOICES=0: start from the defaults, and leave the saved choices as they are
     @Published var values: [String: String] = [:]
+    @Published private(set) var padPrefsChanged = false
 
+    private static let padPrefKeys = ["DmMenuPosition", "DmPadSwapFace", "DmPadShow", "DmPadScale", "DmPadOpacity"]
     private let defaults: UserDefaults
+    private var clearPadPrefsOnApply = false
 
     init(_ settings: [Setting], defaults: UserDefaults = .standard,
          environment env: [String: String] = ProcessInfo.processInfo.environment) {
@@ -76,6 +89,7 @@ final class LauncherModel: ObservableObject {
         fromLaunch = Set((env["DM_ENV_LAUNCH_KEYS"] ?? "").split(separator: " ").map(String.init))
         fixed = fromLaunch.union((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init))
         ignoreSaved = env["DM_SAVED_CHOICES"] == "0"
+        padPrefsChanged = !ignoreSaved && settings.contains { $0.env == "DM_MENU_BUTTON" } && Self.padPrefKeys.contains { defaults.object(forKey: $0) != nil }
         if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
         for s in settings {
             if fixed.contains(s.env), let v = env[s.env] {
@@ -121,20 +135,52 @@ final class LauncherModel: ObservableObject {
         settings.filter { $0.basic == basic }.reduce(into: []) { if !$0.contains($1.sectionTitle) { $0.append($1.sectionTitle) } }
     }
     func rows(in section: String, basic: Bool) -> [Setting] { rows(in: section).filter { $0.basic == basic } }
-    // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
-    func rangeLabel(_ s: Setting, _ v: Double) -> String {
-        let p = "\(Int((v * 100).rounded())) %"
-        guard let b = s.base else { return p }
-        let size = (values["DM_OPMODE"] ?? "1") == "0" ? b.handheld : b.docked
-        guard size.count == 2 else { return p }
-        return "\(Int((Double(size[0]) * v).rounded())) × \(Int((Double(size[1]) * v).rounded())) (\(p))"
+    enum RangeDisplay: Equatable {
+        case slider(value: Double, bounds: ClosedRange<Double>, step: Double, label: String)
+        case raw(String)
     }
-    var changed: Bool { settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } }
+
+    var handheld: Bool { (values["DM_OPMODE"] ?? "1") == "0" }   // the chosen console mode
+
+    private static func formattedRangeLabel(_ s: Setting, _ v: Double, handheld: Bool) -> String? {
+        guard v.isFinite, let pct = Int(exactly: (v * 100).rounded()) else { return nil }
+        let p = "\(pct) %"
+        guard let b = s.base else { return p }
+        let size = handheld ? b.handheld : b.docked
+        guard size.count == 2 else { return p }
+        guard let w = Int(exactly: (Double(size[0]) * v).rounded()),
+              let h = Int(exactly: (Double(size[1]) * v).rounded()) else { return nil }
+        return "\(w) × \(h) (\(p))"
+    }
+
+    // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
+    static func rangeLabel(_ s: Setting, _ v: Double, handheld: Bool) -> String {
+        formattedRangeLabel(s, v, handheld: handheld) ?? String(v)
+    }
+    func rangeLabel(_ s: Setting, _ v: Double) -> String {
+        Self.rangeLabel(s, v, handheld: handheld)
+    }
+
+    // Safe display state for a range row: only finite in-range values with valid bounds construct a Slider and formatted label;
+    // out-of-range, nonfinite or unparseable locked overrides render verbatim without a Slider.
+    static func rangeDisplay(_ s: Setting, raw: String, handheld: Bool) -> RangeDisplay {
+        guard let spec = s.rangeSpec,
+              let n = s.validRangeValue(raw),
+              let label = formattedRangeLabel(s, n, handheld: handheld) else { return .raw(raw) }
+        return .slider(value: n, bounds: spec.bounds, step: spec.step, label: label)
+    }
+    func rangeDisplay(_ s: Setting) -> RangeDisplay {
+        Self.rangeDisplay(s, raw: values[s.env] ?? s.def, handheld: handheld)
+    }
+    var changed: Bool {
+        settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } || padPrefsChanged
+    }
 
     // Reset every launcher choice to the game's defaults on the screen; values fixed by an env file or at launch stay. The saved choices are forgotten when Play applies
     // the defaults (apply() keeps no default), so Quit after Reset keeps them, and a choice a launch override hides is kept
     func reset() {
         for s in settings where !fixed.contains(s.env) { values[s.env] = s.def }
+        if padPrefsChanged { padPrefsChanged = false; clearPadPrefsOnApply = true }
         fputs("launcher: settings reset to the game's defaults\n", stderr)
     }
 
@@ -143,6 +189,10 @@ final class LauncherModel: ObservableObject {
     // With persist=false (no window: DM_LAUNCHER=0, --no-launcher, or "Show this window at launch" off), the same resolved values (saved choices, else launcher.json defaults) go into the
     // environment without writing UserDefaults.
     func apply(persist: Bool = true) {
+        if persist && !ignoreSaved && clearPadPrefsOnApply {
+            for key in Self.padPrefKeys { defaults.removeObject(forKey: key) }
+            clearPadPrefsOnApply = false
+        }
         for s in settings {
             let v = values[s.env] ?? s.def
             if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(v) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }

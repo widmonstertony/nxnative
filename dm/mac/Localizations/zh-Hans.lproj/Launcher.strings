@@ -290,3 +290,7 @@
 "MetalFX temporal" = "MetalFX 时域超分";
 "Requires an HDR display and HDR game content. Experimental; off by default." = "需要支持 HDR 的屏幕及游戏内容。实验功能，默认关闭。";
 "Needs a screen that shows HDR, such as a MacBook Pro's XDR display. Only games that render HDR look different (experimental)." = "需要支持 HDR 的屏幕，例如 MacBook Pro 的 XDR 屏幕。仅原生 HDR 游戏有效（实验功能）。";
+"Touchscreen sticks and buttons" = "触屏摇杆与按键";
+"Show virtual controls for a direct touch screen." = "在触摸屏上显示虚拟摇杆和按键。";
+"TonTon iCloud backup" = "TonTon 原有 iCloud 备份";
+"Choose Folder…" = "选择文件夹…";

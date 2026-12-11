@@ -38,7 +38,7 @@ struct LibraryGame: Codable, Identifiable, Equatable {
     var defaultsApplied = false
 
     /// An empty path means there is no Mac build. It is not read, because URL(fileURLWithPath:) would make it the current folder.
-    private var playableMacBundle: MacGameBundle? {
+    var playableMacBundle: MacGameBundle? {
         guard !appPath.isEmpty, let app = try? MacGameBundle.read(URL(fileURLWithPath: appPath)),
               app.titleID == titleID else { return nil }
         return app
@@ -567,7 +567,7 @@ final class GameLibrary: ObservableObject {
         game.appPath = path
         game.name = app.name
         if !app.titleNames.isEmpty { game.titleNames = app.titleNames }
-        game.toolsCommit = commit   // empty for a checkout without git: nothing to compare, rather than an older build's commit
+        game.toolsCommit = app.toolsCommit ?? commit
         upsert(game)
         if game.launchOptions[MacGameMode.optionEnv] == "1" {
             applyMacGameModeOption(enabled: true, for: game.id, appPath: path)

@@ -10,6 +10,7 @@
 #include <stdio.h>
 
 void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }   // loader.c: DM_SCREEN_ASPECT only
+int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
 static int opmode = 1;
 int dm_opmode(void) { return opmode; }
 const struct dm_profile *dm_profile(void) {

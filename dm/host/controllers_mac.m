@@ -13,7 +13,7 @@
 #include "input_preferences_mac.h"
 #include "steam_input.h"
 #include "pad_motion.h"
-#include "pad_hid_mac.h"
+#include "pad_hid_mac_compat.h"
 #include "pad_gip_mac.h"
 #include "pad_joycon_mac.h"
 #include "pad_switch2_apple.h"

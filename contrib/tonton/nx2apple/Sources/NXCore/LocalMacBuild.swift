@@ -3,6 +3,12 @@ import Foundation
 /// Verified local inputs and retained work directories for imported TonTon games.
 /// An unrelated folder or another version never inherits these build settings.
 package struct LocalMacBuild: Codable, Equatable, Sendable {
+    package struct Engine: Codable, Equatable, Hashable, Sendable {
+        package let path: String
+        package let commit: String
+        package var hostRevision: String?
+    }
+
     package let sourceDirectory: String
     package let workDirectory: String
     package let outputDirectory: String
@@ -13,10 +19,15 @@ package struct LocalMacBuild: Codable, Equatable, Sendable {
     package let icon: String
     package let profileDirectories: [String]
     package var nvnCapture: String?
+    package var engine: Engine?
+
+    package static func configurations(file: String? = ProcessInfo.processInfo.environment["TONTON_BUILD_CONFIG"]) -> [String: Self] {
+        guard let file, let data = FileManager.default.contents(atPath: file) else { return [:] }
+        return (try? JSONDecoder().decode([String: Self].self, from: data)) ?? [:]
+    }
 
     package static func registered(titleID: String, file: String? = ProcessInfo.processInfo.environment["TONTON_BUILD_CONFIG"]) -> Self? {
-        guard let file, let data = FileManager.default.contents(atPath: file) else { return nil }
-        return (try? JSONDecoder().decode([String: Self].self, from: data))?[titleID]
+        configurations(file: file)[titleID]
     }
 
     package static func load(titleID: String, source: String, file: String? = ProcessInfo.processInfo.environment["TONTON_BUILD_CONFIG"]) -> Self? {

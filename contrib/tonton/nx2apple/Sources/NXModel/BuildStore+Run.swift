@@ -40,17 +40,27 @@ extension BuildStore {
             fail(repo.path.isEmpty ? t("msg.repoInvalidEmpty") : String(format: t("msg.repoInvalid"), shortPath(repo.path)))
             return
         }
+        let folder = gameFolder
+        let baseDir = inputFolder
+        let tidHex = buildKey
+        let local = target == BuildTarget.mac ? LocalMacBuild.load(titleID: tidHex, source: folder?.scriptInput ?? baseDir) : nil
+        let pinned = local?.engine
+        let buildRepo = pinned?.path ?? repo.path
+        let engine = EngineLayout.root(buildRepo)
+        if let pinned, EngineLayout.head(engine) != pinned.commit {
+            fail(t("tonton.engineRevisionUnavailable")); return
+        }
         // The experimental builder runs `nxb build` and never the script: no nxb, or one too old, stops here (#749). A game nxb does not take ends with its own exit code 4
-        nxbRun = ExperimentalBuilder.featureEnabled && experimentalBuilder && !requiresCompatibilityIPA
-        if !requiresCompatibilityIPA, let why = experimentalBuilderProblem() { fail(why); return }
+        nxbRun = ExperimentalBuilder.featureEnabled && experimentalBuilder && !requiresCompatibilityIPA && pinned == nil
+        if pinned == nil, !requiresCompatibilityIPA, let why = experimentalBuilderProblem() { fail(why); return }
         // Resolve the interpreter here if the dependency check has not landed yet. checkDeps()
         // runs on a background queue and startBuild() can beat it — for a moment deps.pythonPath is
         // empty, and the old fallback was Apple's /usr/bin/python3 (3.9), which the script then
         // rejected with "require Python 3.12 or newer" whatever the machine actually had (#53).
         let py = deps.pythonPath.isEmpty ? Toolchain.findPython().path : deps.pythonPath
         // engine/ is the only engine and is stale or missing (#214): make it, then start again
-        if EngineLayout.needsSyncBeforeBuild(repo.path) {
-            _ = engine.syncEngine { ok in
+        if pinned == nil, EngineLayout.needsSyncBeforeBuild(repo.path) {
+            _ = self.engine.syncEngine { ok in
                 self.running = false
                 if ok && !EngineLayout.needsSyncBeforeBuild(self.repo.path) { self.runBuild() }
                 else { self.fail(String(format: self.t("msg.toolsOld"), "engine/ (python3 tools/engine.py sync, see the log)")) }
@@ -58,7 +68,7 @@ extension BuildStore {
             return
         }
         // The tools this app runs, before a build that takes an hour finds one missing at its last step (#87)
-        let missing = RepoLayout.missingTools(in: repo.path)
+        let missing = RepoLayout.missingTools(in: buildRepo)
         if !missing.isEmpty {
             fail(String(format: t("msg.toolsOld"), missing.joined(separator: ", ")))
             return
@@ -69,9 +79,7 @@ extension BuildStore {
         // script takes one game per folder and refuses one with several ("more than one game in the
         // folder"), even when only the base game was picked (issue #58; ufooer's PR #31).
         // A game folder (BuildStore+GameFolder.swift) goes to the script as it is: the engine must have its packer and the game's profile.
-        let folder = gameFolder
-        if let folder, !nxbRun, let why = gameFolderEngineProblem(folder) { fail(why); return }   // nxb reads the folder itself
-        let baseDir = inputFolder
+        if let folder, !nxbRun, let why = gameFolderEngineProblem(folder, engine: engine) { fail(why); return }   // nxb reads the folder itself
         let allPaths = folder != nil ? [] : [basePath, updatePath] + dlcPaths
         let dirs = Set(allPaths.filter { !$0.isEmpty }.map { ($0 as NSString).deletingLastPathComponent })
         let picked = Set(allPaths.filter { !$0.isEmpty }.map { ($0 as NSString).lastPathComponent })
@@ -95,12 +103,9 @@ extension BuildStore {
                 staged.append(baseDir + "/" + f)
             }
         }
-        let tidHex = buildKey
-        let local = target == BuildTarget.mac ? LocalMacBuild.load(titleID: tidHex, source: folder?.scriptInput ?? baseDir) : nil
         if local != nil, LocalMacBuild.updating(titleID: tidHex) {
             fail(t("tonton.buildAlreadyUpdating")); return
         }
-        let engine = EngineLayout.root(repo.path)   // the checkout's engine/ (#214)
         if let problem = local?.shaderInputProblem(titleID: tidHex, engine: engine) {
             fail(shaderInputMessage(problem)); return
         }
@@ -134,7 +139,7 @@ extension BuildStore {
         // option and would stop with "unrecognized arguments" (issue #5), so ask the script; without
         // it the script's own default (<input>/<title ID>_build) is used and the archive step follows
         // whatever folder the build reports.
-        let hasWorkDir = nxbRun || RepoLayout.supportsWorkDir(repo.path)
+        let hasWorkDir = nxbRun || RepoLayout.supportsWorkDir(buildRepo)
         if !hasWorkDir {
             say(t("msg.noWorkDir"))
         }
@@ -185,7 +190,7 @@ extension BuildStore {
         // The image of this game the other platform's build left (the iPhone build's games/<id>/romfs.img, the Mac app's): the
         // script takes it in place of extracting the RomFS again once it checks out as this version's (#708). A game folder is packed, not extracted.
         // Only for the script: the experimental builder gets these arguments too, and `nxb build` has no such option (0.6.3 and 0.6.4 stop at it).
-        if folder == nil, !nxbRun, !requiresCompatibilityIPA, RepoLayout.supportsRomfsFrom(repo.path) {
+        if folder == nil, !nxbRun, !requiresCompatibilityIPA, RepoLayout.supportsRomfsFrom(buildRepo) {
             for image in RomFSArchive.reusableImages(root: outDir.isEmpty ? baseDir : outDir, key: tidHex) { args += ["--romfs-from", image] }
         }
         let macApp = target == BuildTarget.mac
@@ -202,7 +207,7 @@ extension BuildStore {
         } else if let macOutput {
             macAppPath = ""
             args += ["--platform", "mac-app", "-o", macOutput.builderURL.path]
-            if !nxbRun, RepoLayout.supportsFallbackIcon(repo.path) { args += macFallbackIconArguments(tidHex) }
+            if !nxbRun, RepoLayout.supportsFallbackIcon(buildRepo) { args += macFallbackIconArguments(tidHex) }
         } else {
             // Only the game's framework: the one shared app is made and signed after the script (installShell)
             args += ShellInstall.buildArguments(workDir: workDir, team: exportsShell ? "" : devices.signingTeam)
@@ -210,7 +215,10 @@ extension BuildStore {
         // The archive step packs whatever folder the build reported; without --work-dir that is the
         // script's default, which is the same workDir unless a separate output folder was chosen.
         effectiveWorkDir = hasWorkDir ? workDir : (inputDir as NSString).appendingPathComponent(tidHex + "_build")
-        if let local { args += local.arguments }
+        if let local {
+            let script = try? String(contentsOfFile: engine + "/" + RepoLayout.buildScript, encoding: .utf8)
+            args += local.arguments.filter { $0 != "--mac-compact-shaders" || script?.contains("'--mac-compact-shaders'") == true }
+        }
         args = BuildFailureClassifier.arguments(args, adding: override)
         if let override { say(String(format: t("fail.override.note"), override)) }
         say(String(format: t("msg.running"), py) + " " + args.joined(separator: " "))
