@@ -17,7 +17,7 @@ struct DesktopControlsView: View {
         ("Q",12),("W",13),("E",14),("R",15),("Y",16),("T",17),("1",18),("2",19),("3",20),("4",21),
         ("6",22),("5",23),("9",25),("7",26),("8",28),("0",29),("O",31),("U",32),("I",34),("P",35),
         ("+",24),("-",27),("Numpad+",69),("Numpad-",78),("Enter",36),("L",37),("J",38),("K",40),("N",45),("M",46),("Tab",48),("Space",49),("Escape",53),
-        ("Shift",56),("Alt",58),("Ctrl",59),("Left",123),("Right",124),("Down",125),("Up",126),
+        ("Shift",56),("Alt",58),("Ctrl",59),("Right Shift",60),("Right Option",61),("Right Control",62),("Left",123),("Right",124),("Down",125),("Up",126),
         ("MouseLeft",128),("MouseRight",129),("MouseMiddle",130)
     ]
     private var base: [String: Int] {

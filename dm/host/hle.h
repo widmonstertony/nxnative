@@ -151,6 +151,8 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
 void dm_audio_suspend(int on);
 void dm_audio_pause(int on);
+void dm_audio_mute_set(int on);
+int dm_audio_muted(void);
 void dm_audren_pause(int on);
 // iOS classic: join the session's AudioUnit watchdog, once its guest and
 // AudioRenderer workers have stopped. Returns false if it could not join.

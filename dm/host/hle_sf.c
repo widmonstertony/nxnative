@@ -26,7 +26,7 @@ typedef struct {
 // Handle table: each slot keeps handle-specific flags (domain) and a reference to its shared owner.
 static struct { int used, domain; sf_obj *obj; } g_sf[SF_MAX];
 static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
-// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c)
+// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c), bt and btm:u (hle_bt_sv.c)
 static const sf_service_ent *sf_registered(unsigned long *n) {
     unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swsf", &sz);
     *n = e ? sz / sizeof *e : 0; return e;

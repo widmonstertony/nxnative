@@ -1,4 +1,10 @@
 {
+  "key.left_shift": "Left Shift",
+  "key.left_option": "Left Option",
+  "key.left_control": "Left Control",
+  "key.right_shift": "Right Shift",
+  "key.right_option": "Right Option",
+  "key.right_control": "Right Control",
   "tonton.engineRevisionUnavailable": "The verified build tool revision for this game is unavailable.",
   "_language": {
     "locales": [

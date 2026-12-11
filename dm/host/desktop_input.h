@@ -29,7 +29,7 @@ static const struct { const char *name; int code; } desktop_keys[] = {
     {"Q",12},{"W",13},{"E",14},{"R",15},{"Y",16},{"T",17},{"1",18},{"2",19},{"3",20},{"4",21},
     {"6",22},{"5",23},{"9",25},{"7",26},{"8",28},{"0",29},{"O",31},{"U",32},{"I",34},{"P",35},
     {"+",24},{"-",27},{"Numpad+",69},{"Numpad-",78},{"Enter",36},{"L",37},{"J",38},{"K",40},{"N",45},{"M",46},{"Tab",48},{"Space",49},{"Escape",53},
-    {"Shift",56},{"Alt",58},{"Ctrl",59},{"Left",123},{"Right",124},{"Down",125},{"Up",126},
+    {"Shift",56},{"Alt",58},{"Ctrl",59},{"Right Shift",60},{"Right Option",61},{"Right Control",62},{"Left",123},{"Right",124},{"Down",125},{"Up",126},
     {"MouseLeft",DESKTOP_MOUSE_LEFT},{"MouseRight",DESKTOP_MOUSE_RIGHT},{"MouseMiddle",DESKTOP_MOUSE_MIDDLE}
 };
 static int desktop_key(const char *name) {
@@ -103,22 +103,30 @@ static int desktop_load(desktop_input *s, const char *path) {
 }
 // NX2Apple's DM_KEYMAP protocol moves a function, including all aliases, to one physical key.
 // Profiles remain the defaults; this override is kept in the game's launcher preferences.
+static int desktop_remap_one(void *ctx, int function, const char *value, size_t length) {
+    int8_t *map = ctx;
+    int code = length == 4 && !strncasecmp(value, "none", length) ? -1 : im_key_code(value, length);
+    if (code != -1 && !key_code_bindable((unsigned)code) && (code < DESKTOP_MOUSE_LEFT || code >= DESKTOP_KEYS)) return 0;
+    for (int key = 0; key < DESKTOP_KEYS; key++) if (map[key] == function) map[key] = -1;
+    if (code >= 0) map[code] = (int8_t)function;
+    return 1;
+}
 static int desktop_remap(desktop_input *s, const char *spec) {
-    key_map map;
-    memset(map.fn, -1, sizeof map.fn);
+    int8_t map[DESKTOP_KEYS];
+    memset(map, -1, sizeof map);
     for (int c = 0; c < DESKTOP_KEYS; c++) {
         uint64_t b = s->binding[c];
-        if (b == DESKTOP_RUN) map.fn[c] = IM_RUN;
-        else for (int f = 0; f < 16; f++) if (b == (1ull << f)) map.fn[c] = (int8_t)f;
+        if (b == DESKTOP_RUN) map[c] = IM_RUN;
+        else for (int f = 0; f < 16; f++) if (b == (1ull << f)) map[c] = (int8_t)f;
     }
     if (s->movement != 3) {
-        map.fn[0] = s->movement == 2 ? 12 : IM_LLEFT;
-        map.fn[2] = s->movement == 2 ? 14 : IM_LRIGHT;
-        if (s->movement != 1) { map.fn[13] = s->movement == 2 ? 13 : IM_LUP; map.fn[1] = s->movement == 2 ? 15 : IM_LDOWN; }
+        map[0] = s->movement == 2 ? 12 : IM_LLEFT;
+        map[2] = s->movement == 2 ? 14 : IM_LRIGHT;
+        if (s->movement != 1) { map[13] = s->movement == 2 ? 13 : IM_LUP; map[1] = s->movement == 2 ? 15 : IM_LDOWN; }
     }
-    int bad = key_map_parse(&map, spec);
+    int bad = im_parse(spec, im_name, desktop_remap_one, map, 1);
     for (int c = 0; c < DESKTOP_KEYS; c++) {
-        int f = map.fn[c];
+        int f = map[c];
         s->binding[c] = f >= 0 && f < 16 ? 1ull << f : f == IM_RUN ? DESKTOP_RUN : f == IM_SHAKE ? DM_BTN_SHAKE : 0;
         s->axis[c] = f >= IM_LUP && f <= IM_RRIGHT ? (int8_t)f : -1;
     }
@@ -148,9 +156,10 @@ static uint64_t desktop_sample(desktop_input *s, int32_t axes[4]) {
     uint64_t buttons = 0;
     // Typing + on an ANSI keyboard uses Shift+=. Do not turn that modifier
     // into Sprint/Cancel, including the gap between releasing = and Shift.
-    if (!s->down[56]) s->plus_shift = 0;
-    if (s->down[56] && s->down[24] && s->binding[24] == DM_BTN_PLUS) s->plus_shift = 1;
-    for (int i = 0; i < DESKTOP_KEYS; i++) if (s->down[i] && !(s->plus_shift && i == 56)) buttons |= s->binding[i];
+    int shift = s->down[56] || s->down[60];
+    if (!shift) s->plus_shift = 0;
+    if (shift && s->down[24] && s->binding[24] == DM_BTN_PLUS) s->plus_shift = 1;
+    for (int i = 0; i < DESKTOP_KEYS; i++) if (s->down[i] && !(s->plus_shift && (i == 56 || i == 60))) buttons |= s->binding[i];
     double scale = buttons & DESKTOP_RUN ? 1 : s->walk;
     axes[0] = axes[1] = 0;
     {

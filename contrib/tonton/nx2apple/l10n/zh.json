@@ -1,4 +1,10 @@
 {
+  "key.left_shift": "左 Shift",
+  "key.left_option": "左 Option",
+  "key.left_control": "左 Control",
+  "key.right_shift": "右 Shift",
+  "key.right_option": "右 Option",
+  "key.right_control": "右 Control",
   "tonton.engineRevisionUnavailable": "找不到这款游戏已核对的构建工具版本。",
   "_language": {
     "locales": [

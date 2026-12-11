@@ -11,6 +11,21 @@ final class ControlsTests: IsolatedDefaultsTestCase {
 
     private func fn(_ id: String) -> ControlLayout.Function { ControlLayout.functions.first { $0.id == id }! }
 
+    func testLeftAndRightModifierBindingsPersist() {
+        let layout = ControlLayout(defaults: defaults)
+        layout.assign(fn("A"), key: 56)
+        layout.assign(fn("B"), key: 60)
+        layout.assign(fn("X"), key: 62)
+        layout.assign(fn("Y"), key: 61)
+        layout.assign(fn("Y"), key: 55)
+        XCTAssertEqual(ControlLayout(defaults: defaults).environment["DM_KEYMAP"], "A=56,B=60,X=62,Y=61")
+        XCTAssertEqual(ControlLayout.keyName(60), "Right Shift")
+        XCTAssertTrue(ControllerMap.modifierPressed(60, flags: 0x20004))
+        XCTAssertFalse(ControllerMap.modifierPressed(56, flags: 0x20004))
+        XCTAssertTrue(ControllerMap.modifierPressed(59, flags: 0x40000))
+        XCTAssertFalse(ControllerMap.modifierPressed(55, flags: 0x100000))
+    }
+
     func testDefaultsPassNothing() {
         let layout = ControlLayout(defaults: defaults)
         XCTAssertTrue(layout.isDefault)
