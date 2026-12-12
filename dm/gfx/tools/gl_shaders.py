@@ -693,6 +693,9 @@ def translate(src, stage, key, tmp):
     if r.returncode: return 'glslang -E: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     at = r.stdout.find('#version')   # warnings can come first
     pre = r.stdout[at:] if at >= 0 else r.stdout
+    # Vulkan SPIR-V requires GLSL ES 3.10. Expand macros under the game's
+    # original version before raising the version used by the compiler.
+    pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
     fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
