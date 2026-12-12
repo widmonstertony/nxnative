@@ -42,7 +42,7 @@ final class SavedChoicesTests: IsolatedDefaultsTestCase {
 
     private func macList(_ rows: [String], preferred: [String]) throws -> [LaunchSetting] {
         try XCTUnwrap(LaunchSetting.forMac(app: try app(rows), titleID: titleID, repo: temporary.path, labels: { L10n.string($0, .en) },
-                                           preferred: preferred)).filter { $0.env != "DM_FULLSCREEN" }   // the Display mode row forMac adds
+                                           preferred: preferred)).filter { $0.env == "DM_LANG" || $0.env == "DM_FPS_TARGET" }   // exclude Mac-only rows added by forMac
     }
 
     func testTheMacsLanguageIsPreselectedWhenTheGameHasIt() throws {

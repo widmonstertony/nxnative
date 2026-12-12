@@ -568,6 +568,12 @@ final class GameLibrary: ObservableObject {
         game.name = app.name
         if !app.titleNames.isEmpty { game.titleNames = app.titleNames }
         game.toolsCommit = app.toolsCommit ?? commit
+        if let rows = LaunchSetting.read(app: path) {
+            let store = SavedChoices(app: path, titleID: game.titleID)
+            // A legacy library choice still has priority on the first rebuild.
+            for key in store.migrate(game.launchOptions, settings: rows) { game.launchOptions[key] = nil }
+            if let preset = store.graphics(game.titleID, rows) { store.applyGraphics(preset) }
+        }
         upsert(game)
         if game.launchOptions[MacGameMode.optionEnv] == "1" {
             applyMacGameModeOption(enabled: true, for: game.id, appPath: path)
@@ -657,7 +663,9 @@ final class GameLibrary: ObservableObject {
         applyPersonalDefaults()   // before the Mac's language fills what is still empty
         for game in games where !game.appPath.isEmpty {
             guard let settings = LaunchSetting.read(app: game.appPath) else { continue }
-            SavedChoices(app: game.appPath, titleID: game.titleID).preselectLanguage(settings)
+            let store = SavedChoices(app: game.appPath, titleID: game.titleID)
+            store.preselectLanguage(settings)
+            if let preset = store.graphics(game.titleID, settings) { store.applyGraphics(preset) }
         }
         if changed { save() }
     }

@@ -219,6 +219,30 @@ import NXModel
         XCTAssertTrue(FileManager.default.fileExists(atPath: image.path))
     }
 
+    func testBalancedGraphicsSurviveReplacementWithoutRestoringAManuallyDisabledToggle() throws {
+        let id = "01006F8002326000"
+        let game = LibraryGame(titleID: id, name: "Island")
+        let file = temporary.appendingPathComponent("library.json")
+        try JSONEncoder().encode([game]).write(to: file)
+        let library = GameLibrary(file: file)
+        let store = SavedChoices(domain: bundleID)
+        for name in ["Original", "Rebuilt"] {
+            let app = try makeApp(id, name: name)
+            let dm = app.appendingPathComponent("Contents/Resources/dm")
+            try FileManager.default.createDirectory(at: dm, withIntermediateDirectories: true)
+            let json = #"{"settings":[{"env":"DM_FRAMEGEN","kind":"toggle","label":"Generate","note":"","default":"0"},{"env":"DM_PRESENT_UPSCALE","kind":"choice","label":"Scale","note":"","default":"off","options":[["off","Off"],["metalfx4k","4K"]]}]}"#
+            try Data(json.utf8).write(to: dm.appendingPathComponent("launcher.json"))
+            library.recordCompletedApp(path: app.path, for: game.id)
+            let rows = try XCTUnwrap(LaunchSetting.read(app: app.path))
+            XCTAssertEqual(store.current(rows[1]), "metalfx4k")
+            XCTAssertEqual(store.current(rows[0]), name == "Original" ? "1" : "0")
+            store.set(rows[0], "0")
+        }
+        library.migrateLaunchOptions()
+        XCTAssertNil(store.raw("DM_FRAMEGEN"))
+        XCTAssertEqual(store.raw("DM_PRESENT_UPSCALE") as? String, "metalfx4k")
+    }
+
     func testSuccessfulBuildMustMatchTheLibraryEntry() throws {
         let app = try makeApp(titleID)
         let file = temporary.appendingPathComponent("library.json")

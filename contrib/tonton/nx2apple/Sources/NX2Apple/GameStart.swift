@@ -31,6 +31,20 @@ enum GameStart {
                                                 store: store,
                                                 appReadsStore: SavedChoices.appReadsStore(app: game.appPath),
                                                 controllerStore: mappings, savingEnabled: savingEnabled)
+        if game.titleID.uppercased() == TonTonGraphics.storm,
+           let row = settings.first(where: { $0.env == "DM_FRAMEGEN" }),
+           let bundle = Bundle(path: game.appPath),
+           let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let support = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/nxnative/").appendingPathComponent(game.titleID)
+            let files = GameboxCloud.launchSettings(support: support, bundle: bundle)
+            let enabled = environment[row.env] ?? files[row.env] ?? store.current(row)
+            if environment["DM_PRESENT_HZ"] == nil, files["DM_PRESENT_HZ"] == nil,
+               let rate = TonTonGraphics.presentationRate(title: game.titleID, version: version,
+                                                          settings: settings, enabled: enabled == "1") {
+                environment["DM_PRESENT_HZ"] = rate
+            }
+        }
         if fullscreen, settings.contains(where: { $0.env == "DM_FULLSCREEN" }) { environment["DM_FULLSCREEN"] = "1" }
         // Older installed bundles switch the screen by default and cannot read this saved choice themselves.
         environment["DM_SCREEN_MATCH"] = settings.first { $0.env == "DM_SCREEN_MATCH" }.map(store.current) ?? "0"

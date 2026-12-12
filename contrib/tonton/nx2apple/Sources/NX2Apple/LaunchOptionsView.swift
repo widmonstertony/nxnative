@@ -180,6 +180,17 @@ struct LaunchOptionsView: View {
                 .padTarget("opt.controllerMapping", scope: "launch") { mappingPresentation.wrappedValue = true }
         }
         if let settings, !settings.isEmpty {
+            if category == .performance, let store, let preset = store.graphics(game.titleID, settings) {
+                let applied = preset.matches(store)
+                card {
+                    actionRow(title: loc.t("tonton.graphics.title"), detail: graphicsSummary(preset),
+                              button: loc.t(applied ? "tonton.graphics.active" : "tonton.graphics.apply"),
+                              id: "opt.tonTonGraphics") {
+                        store.applyGraphics(preset, replace: true)
+                        choicesRevision += 1
+                    }.disabled(applied)
+                }
+            }
             let mine = settings.filter { LaunchCategory.of($0) == category }
             if category == .performance, let note = ResolutionNote.text(settings, shown: { $0.isShown(in: settings) { value($0, game) } }, t: loc.t) { resolutionNote(note) }
             groups(mine.filter(\.isBasic), game, all: settings)
@@ -372,6 +383,17 @@ struct LaunchOptionsView: View {
     }
     private func label(_ s: LaunchSetting) -> String { text("launch.set." + s.env, s.label) }
     private func note(_ s: LaunchSetting) -> String { s.note.isEmpty ? "" : text("launch.set." + s.env + ".note", s.note) }
+
+    private func graphicsSummary(_ preset: TonTonGraphics) -> String {
+        let summary = preset.choices.map { row, v -> String in
+            if row.env == "DM_FRAMEGEN" { return loc.t("tonton.graphics.interpolated") }
+            if row.kind == "toggle" { return label(row) }
+            if row.env == "DM_NVN_ANISO" { return label(row) + " " + v + "×" }
+            let fallback = row.options?.first(where: { $0.first == v })?.dropFirst().first ?? v
+            return text("launch.opt." + row.env + "." + v, fallback)
+        }
+        return summary.joined(separator: " · ") + "\n" + loc.t("tonton.graphics.detail")
+    }
 
     private func set(_ s: LaunchSetting, _ value: String) {
         if s.storeBacked { store?.set(s, value) } else { library.setLaunchOption(s, value, for: gameID) }
