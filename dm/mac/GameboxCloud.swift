@@ -147,8 +147,28 @@ enum GameboxCloud {
         NSRunningApplication.runningApplications(withBundleIdentifier: id).first { !$0.isTerminated }
     }
 
+    // The save store is locked until the mounting process exits. Keep the
+    // launcher's session lock, but let a short-lived child own the preflight
+    // mount so the game and the post-exit sender can each acquire the store.
+    // Use explicit receipts: an early return from main (status 0) is not success.
+    enum Preparation: Int32 {
+        case compared = 20
+        case deferred = 21
+    }
+
+    static func prepareForLaunch(_ process: Process) throws -> Bool {
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit,
+              let result = Preparation(rawValue: process.terminationStatus) else {
+            throw NSError(domain: "TonTonCloud", code: Int(process.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "Save preparation did not complete. Launch stopped."])
+        }
+        return result == .compared
+    }
+
     @MainActor static func run(_ args: [String]) async {
-        guard enabled, args.count == 4, valid(args[1]), ["0", "1"].contains(args[3]) else { return }
+        guard enabled, args.count == 4, valid(args[1]), ["0", "1", "prepare"].contains(args[3]) else { return }
         let title = args[1]
         let app = URL(fileURLWithPath: args[2]).standardizedFileURL.resolvingSymlinksInPath()
         let fm = FileManager.default
@@ -161,12 +181,6 @@ enum GameboxCloud {
             .appendingPathComponent(title)
         do {
             try fm.createDirectory(at: support, withIntermediateDirectories: true)
-            let lock = Darwin.open(support.appendingPathComponent(".tonton-cloud.lock").path,
-                                   O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
-            guard lock >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-            defer { close(lock) }
-            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
-            if let game = running(id) { game.activate(); return }
             let settings = launchSettings(support: support, bundle: bundle)
             let launchData = ProcessInfo.processInfo.environment["TONTON_GAME_ENV"]?.data(using: .utf8)
             let overrides = launchData.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
@@ -174,15 +188,32 @@ enum GameboxCloud {
             // The managed path and the standalone launcher must agree on the save location.
             let useCloud = usesOriginalBackups(overrides: overrides, settings: settings)
             let save = support.appendingPathComponent("save").path
-            var compared = false
             if useCloud {
                 unsetenv("DM_SAVE_SYNC")
                 setenv("DM_SAVE_SYNC_CHOICE", "ask", 1)
+            }
+            if args[3] == "prepare" {
+                guard useCloud else { return }
                 guard syncMount(save, title) == 0 else {
-                    fputs("TonTon: interrupted save recovery is incomplete; game launch stopped to keep the save intact\n", stderr)
+                    fputs("TonTon: save busy or recovery incomplete, launch stopped\n", stderr)
                     return
                 }
-                compared = syncFlush(18_000) != 0
+                let result: Preparation = syncFlush(18_000) != 0 ? .compared : .deferred
+                exit(result.rawValue)
+            }
+            let lock = Darwin.open(support.appendingPathComponent(".tonton-cloud.lock").path,
+                                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard lock >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            defer { close(lock) }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
+            if let game = running(id) { game.activate(); return }
+            var compared = false
+            if useCloud {
+                guard let exe = Bundle.main.executableURL else { return }
+                let preflight = Process()
+                preflight.executableURL = exe
+                preflight.arguments = ["--cloud-game", title, app.path, "prepare"]
+                compared = try prepareForLaunch(preflight)
             }
             let configuration = NSWorkspace.OpenConfiguration()
             if args[3] == "1" { configuration.arguments = ["--no-launcher"] }
