@@ -575,6 +575,7 @@ final class GameLibrary: ObservableObject {
             if let preset = store.graphics(game.titleID, rows) { store.applyGraphics(preset) }
         }
         upsert(game)
+        updateTonTonDefaults(game.id)
         if game.launchOptions[MacGameMode.optionEnv] == "1" {
             applyMacGameModeOption(enabled: true, for: game.id, appPath: path)
         }
@@ -634,7 +635,9 @@ final class GameLibrary: ObservableObject {
     /// Only a choice that differs from the game's default is kept, so a setting left at its default follows a later build's.
     func setLaunchOption(_ setting: LaunchSetting, _ value: String, for id: UUID) {
         guard var game = games.first(where: { $0.id == id }) else { return }
-        game.launchOptions[setting.env] = setting.isDefault(value) ? nil : value
+        if TonTonDefaults.enabled && setting.env == MacGameMode.optionEnv {
+            game.launchOptions[setting.env] = value
+        } else { game.launchOptions[setting.env] = setting.isDefault(value) ? nil : value }
         upsert(game)
         if setting.env == MacGameMode.optionEnv {
             applyMacGameModeOption(enabled: value == setting.onValue, for: id, appPath: game.appPath)
@@ -660,6 +663,7 @@ final class GameLibrary: ObservableObject {
             let store = SavedChoices(app: games[i].appPath, titleID: games[i].titleID)
             for env in store.migrate(games[i].launchOptions, settings: settings) { games[i].launchOptions[env] = nil; changed = true }
         }
+        updateTonTonDefaults()
         applyPersonalDefaults()   // before the Mac's language fills what is still empty
         for game in games where !game.appPath.isEmpty {
             guard let settings = LaunchSetting.read(app: game.appPath) else { continue }
@@ -675,6 +679,7 @@ final class GameLibrary: ObservableObject {
         let resetGameMode = game.macGameModeDesired
         game.launchOptions = [:]
         upsert(game)
+        if TonTonDefaults.enabled { updateTonTonDefaults(id, reset: true); return }
         if resetGameMode {
             applyMacGameModeOption(enabled: false, for: id, appPath: game.appPath)
         }

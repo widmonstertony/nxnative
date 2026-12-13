@@ -83,8 +83,8 @@
 "iPhone Duo screen (1.43:1)" = "iPhone Duo 屏幕（1.43:1）";
 "Swap A / B" = "A / B 互换";
 "Swap X / Y" = "X / Y 互换";
-"Exchanges the physical controller's A and B buttons for this game." = "交换这款游戏的实体手柄 A、B 按键。";
-"Exchanges the physical controller's X and Y buttons for this game." = "交换这款游戏的实体手柄 X、Y 按键。";
+"Swap A and B on the controller and touch controls. In-game prompts stay the same." = "互换手柄和触屏上的 A、B 键。游戏内的按键提示保持原样。";
+"Swap X and Y on the controller and touch controls. In-game prompts stay the same." = "互换手柄和触屏上的 X、Y 键。游戏内的按键提示保持原样。";
 "PC keyboard controls" = "电脑键鼠方案";
 "Uses this game's keyboard profile. Escape or F8 releases the mouse; clicking the game captures it again." = "使用这款游戏的电脑键位。Esc 或 F8 释放鼠标，单击游戏画面重新捕获。";
 "Keep mouse in game" = "将鼠标限制在游戏中";

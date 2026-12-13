@@ -20,6 +20,12 @@
 #include <time.h>
 #include <math.h>
 #include "motion_fusion.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+extern void dm_mac_swipe_sample(uint64_t frame, int32_t *x, int32_t *y, uint64_t *buttons) __attribute__((weak_import));
+#endif
+#endif
 
 // The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
 // (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
@@ -112,6 +118,12 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t 
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     shake_note(p);
 }
+#if defined(__APPLE__) && TARGET_OS_OSX
+int dm_mac_focus_held(void);
+int dm_mac_focus_held(void) {
+    return !!((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_ZL);
+}
+#endif
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
 void dm_input_hold(int on) {
@@ -773,6 +785,14 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
+#if defined(__APPLE__) && TARGET_OS_OSX
+        if (dm_mac_swipe_sample) {
+            int32_t x, y;
+            dm_mac_swipe_sample(dm_guest_frame(), &x, &y, &b);
+            a[2] = pick(a[2], x);
+            a[3] = pick(a[3], y);
+        }
+#endif
     }
     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);

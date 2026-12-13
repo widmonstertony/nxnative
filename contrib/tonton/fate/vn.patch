@@ -1,0 +1,820 @@
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+index 75f5e62243f81b8330bfb5b43902436f91fc5d37..326ff156ddd94ac6049e0ef20f048b5270cc3bdd 100644
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -36,3 +36,6 @@ DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first st
+ DM_NVN_ENC_THREAD	toggle	-	1|DM_GAME_ENC_THREAD	gfxapi:nvn	Performance	Encode thread
+ DM_FPS_HOLD	toggle	on/off	DM_GAME_FPS_HOLD	DM_GAME_FPS_TARGET!=0	Performance	Hold frames when late
+ DM_METAL_HUD	toggle	-	0	always	Performance	Performance HUD
++DM_PAD_SWAP_AB	toggle	-	0	platform:mac	Controls	Swap A / B	Swap A and B on the controller and touch controls. In-game prompts stay the same.	level=basic
++DM_PAD_SWAP_XY	toggle	-	0	platform:mac	Controls	Swap X / Y	Swap X and Y on the controller and touch controls. In-game prompts stay the same.	level=basic
++DM_TOUCH_GAMEPAD	toggle	-	0	platform:mac	Controls	Touchscreen sticks and buttons	Show virtual controls for a direct touch screen.	level=basic
+diff --git a/dm/host/front_mac.m b/dm/host/front_mac.m
+index 7cd59bb10e55e59a8de911d120d07b1a7ce88cd9..a4ee01f36b0fca6f247ace22884b24a55585764c 100644
+--- a/dm/host/front_mac.m
++++ b/dm/host/front_mac.m
+@@ -28,6 +28,7 @@
+ #include "ctrl_prompt.h"
+ #include <signal.h>
+ #include <math.h>
++#include "desktop_input.h"
+ #include <sys/stat.h>
+
+ static CAMetalLayer *g_layer;
+@@ -82,7 +83,7 @@ static CGError screen_set_mode(CGDirectDisplayID id, CGDisplayModeRef m) {   //
+     CGDisplayModeRelease(g_match_orig); g_match_orig = NULL;
+ }
+ static void screen_match_apply(void) {   // main thread: on a new frame rate, on entering and leaving fullscreen and on a move to another screen
+-    static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = e && !strcmp(e, "0"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
++    static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = !e || strcmp(e, "1"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
+     NSScreen *scr = g_win.screen; int want = g_match_want, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
+     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id);
+@@ -115,17 +116,135 @@ void front_screen_match(int fps) {
+     if (!g_layer || g_match_want == fps) return;   // no window (a windowless run's main thread runs the guest), or the rate as before
+     g_match_want = fps; dispatch_async(dispatch_get_main_queue(), ^{ screen_match_apply(); });
+ }
++// Follow nxnative's mouse-stick proposal (issue #2346, SanteeMarcel's 0637a9c):
++// only camera mode captures, a click starts it, and focus loss releases it.
++static desktop_input g_desktop;
++static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
++static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
++static int g_mouse_lock, g_capture_enabled = 1;
++static NSTimer *g_mouse_camera_timer;
++static double g_mouse_camera_time;
++static NSString *g_desktop_path;
++static void push(void);
++static void touchpad_release(void);
++static int mouse_camera_capture_enabled(void) {
++    return g_capture_enabled && g_desktop.enabled && g_desktop.look;
++}
++static int mouse_input_active(void) {
++    return g_input_on && g_win.isKeyWindow && NSApp.isActive && !g_win.miniaturized && !NSApp.modalWindow
++        && !cp_blocks_input(g_cp.phase) && !hq_blocks_input(g_hq.phase);
++}
++static void mouse_capture_end(void) {
++    if (!g_mouse_lock) return;
++    CGAssociateMouseAndMouseCursorPosition(true);
++    [NSCursor unhide];
++    [g_mouse_camera_timer invalidate];
++    g_mouse_camera_timer = nil;
++    g_mouse_lock = 0;
++    g_desktop.dx = g_desktop.dy = g_desktop.rx = g_desktop.ry = g_desktop.quiet = 0;
++    for (int code = DESKTOP_MOUSE_LEFT; code <= DESKTOP_MOUSE_MIDDLE; code++) g_desktop.down[code] = 0;
++    push();
++    LOG("front end: mouse capture released");
++}
++static void mouse_capture_begin(void) {
++    if (g_mouse_lock || !mouse_camera_capture_enabled() || !mouse_input_active()) return;
++    CGError error = CGAssociateMouseAndMouseCursorPosition(false);
++    if (error != kCGErrorSuccess) { LOG("[RED] front end: mouse capture failed (%d)", error); return; }
++    [NSCursor hide];
++    g_mouse_lock = 1;
++    g_mouse_camera_time = NSProcessInfo.processInfo.systemUptime;
++    g_mouse_camera_timer = [NSTimer timerWithTimeInterval:1.0 / 120 repeats:YES block:^(NSTimer *timer) {
++        (void)timer;
++        double time = NSProcessInfo.processInfo.systemUptime, dt = time - g_mouse_camera_time;
++        g_mouse_camera_time = time;
++        desktop_camera_tick(&g_desktop, dt);
++        push();
++    }];
++    [NSRunLoop.mainRunLoop addTimer:g_mouse_camera_timer forMode:NSRunLoopCommonModes];
++    LOG("front end: mouse captured by click (relative camera); Escape or F8 releases it");
++}
++static void mouse_capture_motion(NSEvent *event) {
++    if (!g_mouse_lock || !mouse_input_active() || (event.window && event.window != g_win)) return;
++    if (!isfinite(event.deltaX) || !isfinite(event.deltaY)) return;
++    g_desktop.dx += event.deltaX;
++    g_desktop.dy += event.deltaY;
++}
++static int desktop_mouse_button(int code, int down) {
++    if (!mouse_input_active() || !g_desktop.enabled) return 0;
++    if (mouse_camera_capture_enabled() && !g_mouse_lock) return 1;
++    if (!desktop_mouse_bound(&g_desktop, code)) return 0;
++    g_desktop.down[code] = down;
++    push();
++    return 1;
++}
++static void desktop_configure(void) {
++    const char *profile = getenv("DM_DESKTOP_PROFILE");
++    NSString *path = profile ? @(profile) : [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"dm/desktop.tsv"];
++    g_desktop_path = path;
++    int loaded = desktop_load(&g_desktop, path.fileSystemRepresentation);
++    if (loaded > 0) desktop_remap(&g_desktop, getenv("DM_KEYMAP"));
++    if (loaded < 0) LOG("[RED] front end: invalid desktop keyboard profile, using classic keys");
++    const char *enabled = getenv("DM_DESKTOP_CONTROLS"), *look = getenv("DM_MOUSE_LOOK");
++    if (enabled && !atoi(enabled)) g_desktop.enabled = 0;
++    if (look && strcmp(look,"auto")) g_desktop.look = !strcmp(look,"on");
++    const char *capture = getenv("DM_MOUSE_CAPTURE"), *sensitivity = getenv("DM_MOUSE_SENSITIVITY"), *invert = getenv("DM_MOUSE_INVERT_Y");
++    g_capture_enabled = !(capture && !atoi(capture));
++    if (sensitivity) { double v = atof(sensitivity); if (isfinite(v) && v >= 0.1 && v <= 3) g_desktop.sensitivity = v; }
++    g_desktop.invert_y = invert && atoi(invert);
++    if (g_desktop.enabled) LOG("front end: PC keyboard profile loaded, mouse camera %s", g_desktop.look ? "on" : "off");
++}
++static NSString *desktop_text(NSString *text) {
++    return [NSBundle.mainBundle localizedStringForKey:text value:text table:@"Launcher"];
++}
++static void desktop_show_help(void) {
++    mouse_capture_end(); desktop_release(&g_desktop); push();
++    NSMutableArray *rows = [NSMutableArray array];
++    NSMutableDictionary *labels = [NSMutableDictionary dictionary];
++    NSString *text = g_desktop_path ? [NSString stringWithContentsOfFile:g_desktop_path encoding:NSUTF8StringEncoding error:nil] : nil;
++    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
++        NSArray *parts = [line componentsSeparatedByString:@"\t"];
++        if (parts.count == 3 && ![line hasPrefix:@"#"]) labels[[parts[1] uppercaseString]] = desktop_text(parts[2]);
++    }
++    for (int f = 0; f < IM_N; f++) {
++        NSMutableArray *keys = [NSMutableArray array];
++        for (size_t k = 0; k < sizeof desktop_keys / sizeof *desktop_keys; k++) {
++            int c = desktop_keys[k].code;
++            uint64_t mask = f < 16 ? 1ull << f : f == IM_RUN ? DESKTOP_RUN : f == IM_SHAKE ? DM_BTN_SHAKE : 0;
++            if ((mask && g_desktop.binding[c] == mask) || (f >= IM_LUP && f <= IM_RRIGHT && g_desktop.axis[c] == f))
++                [keys addObject:strlen(desktop_keys[k].name) == 1 ? @(desktop_keys[k].name) : desktop_text(@(desktop_keys[k].name))];
++        }
++        if (keys.count) {
++            NSString *name = @(im_names[f]);
++            [rows addObject:[NSString stringWithFormat:@"%@   %@", [keys componentsJoinedByString:@" / "], labels[name.uppercaseString] ?: desktop_text(name)]];
++        }
++    }
++    [rows addObject:@""];
++    if (mouse_camera_capture_enabled())
++        [rows addObject:desktop_text(@"Click the game to capture the camera. Escape, F8 or switching windows releases it.")];
++    NSAlert *alert = [NSAlert new]; alert.messageText = desktop_text(@"Keyboard and mouse controls");
++    alert.informativeText = [rows componentsJoinedByString:@"\n"];
++    [alert addButtonWithTitle:desktop_text(@"Back to game")];
++    [alert runModal];
++}
+ // The pointer hides on game input while it is over the picture of the active game window (issue #675): AppKit shows it again when the mouse moves, input_release when
+ // the window loses focus. The title bar, other windows and other apps keep theirs; the mouse is the touch screen (DmGameView), and moving it shows the pointer
+ static void cursor_hide_for_input(void) {
+-    if (!g_win.isKeyWindow || !NSApp.isActive) return;
++    if (!g_win.isKeyWindow || !NSApp.isActive || mouse_camera_capture_enabled()) return;
+     NSView *v = g_win.contentView;
+     if (NSPointInRect([v convertPoint:g_win.mouseLocationOutsideOfEventStream fromView:nil], v.bounds)) [NSCursor setHiddenUntilMouseMoves:YES];
+ }
++static uint64_t g_touchpad_buttons;
++static int32_t g_touchpad_axes[4];
++static void touchpad_push(uint64_t b, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
++    int32_t a[] = {lx,ly,rx,ry};
++    for(int i=0;i<4;i++) if(abs(g_touchpad_axes[i])>abs(a[i])) a[i]=g_touchpad_axes[i];
++    dm_input_set(b|g_touchpad_buttons,a[0],a[1],a[2],a[3]);
++}
+ static void push(void) {
++    if (g_desktop.enabled) { int32_t axes[4]; uint64_t buttons = desktop_sample(&g_desktop, axes); touchpad_push(buttons, axes[0], axes[1], axes[2], axes[3]); return; }
+     int32_t lx = (g_d - g_a) * 32767, ly = (g_w - g_s) * 32767;
+     int32_t rx = (g_rr - g_rl) * 32767, ry = (g_ru - g_rd) * 32767;
+-    dm_input_set(g_btn, lx, ly, rx, ry);
++    touchpad_push(g_btn, lx, ly, rx, ry);
+ }
+ static int key_bit(unsigned short code) {
+     switch (code) {
+@@ -142,7 +261,6 @@ static int fn_shortcut(NSEvent *e) {
+     NSString *s = e.charactersIgnoringModifiers;
+     return (e.modifierFlags & NSEventModifierFlagFunction) && s.length == 1 && [[NSCharacterSet letterCharacterSet] characterIsMember:[s characterAtIndex:0]];
+ }
+-static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
+ static int cp_poll(void);
+ static void on_key(NSEvent *e, int down) {
+     if (!g_input_on) return;
+@@ -151,6 +269,15 @@ static void on_key(NSEvent *e, int down) {
+         if (down && g_cp.phase == CP_OPEN) { if (c == 53 || c == 40) g_cp_cancel = 1; else if (c == 36 || c == 38) g_cp_confirm = 1; cp_poll(); }
+         return;
+     }
++    if (c == 122) { if (down) desktop_show_help(); return; }   // F1
++    if (c == 100) { if (down) mouse_capture_end(); return; }
++    if (down && c == 53 && g_mouse_lock) { mouse_capture_end(); return; }
++    if (g_desktop.enabled) {
++        if (c < 128) g_desktop.down[c] = down;
++        if (down) cursor_hide_for_input();
++        push();
++        return;
++    }
+     switch (c) { case 13: g_w = down; break; case 0: g_a = down; break; case 1: g_s = down; break; case 2: g_d = down; break; }
+     // An arrow key pressed with Shift held is the right stick until it is released; without Shift, the D-pad. The keyboard had no right stick: a 3D game's camera
+     // could be turned only with a controller (Donkey Kong Bananza)
+@@ -179,7 +306,6 @@ static void pad_set(int p, uint64_t m, int32_t lx, int32_t ly, int32_t rx, int32
+     dm_pad_set_player(p, m, lx, ly, rx, ry);
+ }
+ static void hq_poll(void);
+-static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
+ static int g_press_to_join;   // DM_PAD_PRESS_TO_JOIN=1, below pad_read
+ static int pad_join(const void *owner, const char *name);
+ static const char *pad_name(GCController *c);
+@@ -313,9 +439,11 @@ static void input_release(void) {
+     [NSCursor setHiddenUntilMouseMoves:NO];
+     display_awake(0);
+     g_input_on = 0;
++    mouse_capture_end();
+     dm_motion_pro_active(0); hidpad_motion_clear();
++    desktop_release(&g_desktop);
+     g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+-    if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
++    touchpad_release();
+     pads_release();
+ }
+ static void input_resume(void) {
+@@ -410,6 +538,7 @@ static void hq_fade(NSView *v, int in) {
+ static void hq_hide_hold(void) { [g_hq_timer invalidate]; g_hq_timer = nil; [g_hq_hold removeFromSuperview]; g_hq_hold = nil; g_hq_ring = nil; }
+ static void hq_hide_prompt(void) { hq_fade(g_hq_prompt, 0); g_hq_prompt = nil; }
+ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
++    if (hq_blocks_input(now)) { mouse_capture_end(); desktop_release(&g_desktop); push(); }
+     if (was == HQ_HOLDING) hq_hide_hold();
+     NSView *cv = g_win.contentView;
+     switch (now) {
+@@ -418,7 +547,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
+         break;
+     case HQ_PROMPT: {
+         pads_release();   // nothing the game held stays pressed while the prompt has the controllers
+-        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
++        touchpad_release();
+         dm_focus_set(2);
+         GCExtendedGamepad *g = holder.extendedGamepad;
+         g_hq_prompt = hq_prompt_view(cv.bounds, @(g_hq_text[HQ_TEXT_TITLE]), @(g_hq_text[HQ_TEXT_NOTE]), @(g_hq_text[HQ_TEXT_QUIT]), @(g_hq_text[HQ_TEXT_CANCEL]),
+@@ -509,11 +638,13 @@ int front_ctrl_support(int min, int max) {
+     if (!g_layer) return -1;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+     dispatch_async(dispatch_get_main_queue(), ^{
++        desktop_release(&g_desktop);
+         g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();   // nothing the game held stays pressed while the prompt has the input
+-        if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
++        touchpad_release();
+         pads_release();
+         int a, b; cp_buttons(&a, &b);
+         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
++        if (cp_blocks_input(g_cp.phase)) mouse_capture_end();
+         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
+         cp_show(); cp_poll();
+     });
+@@ -541,20 +672,49 @@ static void pads_start(void) {
+ // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
+ static _Atomic double g_picture_aspect = 16.0 / 9.0;
+ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
++#include "front_mac_touchpad.h"
++static BOOL g_gear_click;
+ @interface DmGameView : NSView @end
+ @implementation DmGameView
+-- (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
++- (void)showDesktopHelp:(id)sender { (void)sender; desktop_show_help(); }
++- (void)releaseMouseCapture:(id)sender { (void)sender; mouse_capture_end(); }
++- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return mouse_camera_capture_enabled(); }
++- (void)mouseDown:(NSEvent *)e {
++    NSPoint where = [self convertPoint:e.locationInWindow fromView:nil];
++    if (g_touchpad_view && ([g_touchpad_view hitControl:where] == TP_GEAR || g_touchpad_view.settingsOpen)) {
++        g_gear_click = YES;
++        mouse_capture_end();
++        if ([g_touchpad_view hitControl:where]==TP_GEAR) g_touchpad_view.settingsOpen = !g_touchpad_view.settingsOpen;
++        else if (![g_touchpad_view performSettingAt:where]) g_touchpad_view.settingsOpen = NO;
++        touchpad_release();
++        [g_touchpad_view setNeedsDisplay:YES];
++        return;
++    }
++    g_gear_click = NO;
++    if (mouse_camera_capture_enabled() && !g_mouse_lock) {
++        mouse_capture_begin();   // the click that takes capture does not throw or attack
++        return;
++    }
++    if (!desktop_mouse_button(DESKTOP_MOUSE_LEFT, 1)) [self mouseDragged:e];
++}
+ - (void)mouseDragged:(NSEvent *)e {
+-    if (!g_input_on) return;
+-    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
+-    double w = b.width, h = b.height;
+-    if (w <= 0 || h <= 0) return;
+-    double a = g_picture_aspect; if (w / h > a) w = h * a; else h = w / a;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
+-    double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
+-    dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+-    dm_touch_set(&t, 1); g_mouse_down = 1;
+-}
+-- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
++    if (g_gear_click) return;
++    if (!mouse_input_active() || mouse_camera_capture_enabled()) return;
++    if (g_desktop.enabled && (!g_desktop.touch || desktop_mouse_bound(&g_desktop, DESKTOP_MOUSE_LEFT))) return;
++    NSRect picture = game_picture_rect(self);
++    if (NSIsEmptyRect(picture)) return;
++    g_mouse_touch = game_touch_point(0, picture, [self convertPoint:e.locationInWindow fromView:nil]);
++    g_mouse_down = 1;
++    publish_guest_touch();
++}
++- (void)mouseUp:(NSEvent *)e { if (g_gear_click) {g_gear_click=NO; return;}
++    (void)e; desktop_mouse_button(DESKTOP_MOUSE_LEFT, 0);
++    if (g_mouse_down) { g_mouse_down = 0; publish_guest_touch(); }
++}
++- (void)rightMouseDown:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 1); }
++- (void)rightMouseUp:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 0); }
++- (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_button(DESKTOP_MOUSE_MIDDLE, 1); }
++- (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_button(DESKTOP_MOUSE_MIDDLE, 0); }
+ // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
+ // scaled down to it and up again by the compositor
+ - (void)fitDrawable {
+@@ -1454,10 +1614,13 @@ void front_run(void (*guest)(void)) {
+         // stay unset: mode=default forces this layer's HUD on, so the Metal HUD menu's Hide HUD left it on screen
+         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
+         v.layer = g_layer; [(DmGameView *)v fitDrawable];
++        touchpad_attach(v);
+         [win center];
+         [win makeKeyAndOrderFront:nil];
+         screen_refresh(win.screen ?: NSScreen.mainScreen);
+         g_win = win;
++        desktop_configure();
++        win.acceptsMouseMovedEvents = YES;
+         [NSApp activateIgnoringOtherApps:YES];
+         // A host another process starts (scripts/regress.py) is not activated (its focus state stays 2), so its window opened wherever it landed in the window order, and behind
+         // another app's window macOS fires its display link about once a second: Breath of the Wild stepped up to 3 vsyncs at boot and never came back (20 fps runs).
+@@ -1470,6 +1633,8 @@ void front_run(void (*guest)(void)) {
+         NSMenu *bar = [NSMenu new], *app = [NSMenu new], *wm = [[NSMenu alloc] initWithTitle:@"Window"];
+         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
+         [app addItemWithTitle:[@"Quit " stringByAppendingString:@(DM_GAME_NAME)] action:@selector(terminate:) keyEquivalent:@"q"];
++        [app addItemWithTitle:desktop_text(@"Keyboard and mouse controls") action:@selector(showDesktopHelp:) keyEquivalent:@"?"].target = v;
++        [app addItemWithTitle:desktop_text(@"Release mouse") action:@selector(releaseMouseCapture:) keyEquivalent:@""].target = v;
+         // Cheats (hle_cheats.c): the rows rebuild on every open through the delegate, the same rows the file reload changes
+         g_cheats_menu = [DmCheatsMenuDelegate new];
+         NSMenu *cm = [[NSMenu alloc] initWithTitle:@"Cheats"];
+@@ -1519,18 +1684,29 @@ void front_run(void (*guest)(void)) {
+                 if (conn) hq_log_setting(); }];
+         dm_haptics_apple_init();
+         pads_start();
+-        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
++        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
+             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
++            if (e.type == NSEventTypeFlagsChanged) {
++                if (g_input_on && g_desktop.enabled && !cp_blocks_input(g_cp.phase) && !hq_blocks_input(g_hq.phase)) {
++                    g_desktop.down[56] = !!(e.modifierFlags & NSEventModifierFlagShift);
++                    g_desktop.down[59] = !!(e.modifierFlags & NSEventModifierFlagControl);
++                    g_desktop.down[58] = !!(e.modifierFlags & NSEventModifierFlagOption);
++                    push();
++                }
++                return e;
++            }
+             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
+             if (e.type == NSEventTypeKeyDown && fn_shortcut(e)) return e;   // fn (Globe) + a letter is the system's (fn+F full screen, GitHub issue #873), not the game's F
+             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
+             return nil;   // Swallow it to avoid the system beep
+         }];
+         [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:win queue:nil
+-                                                      usingBlock:^(NSNotification *n) { (void)n; exit(0); }];
++                                                      usingBlock:^(NSNotification *n) { (void)n; mouse_capture_end(); exit(0); }];
+         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
+         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
+         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
++        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_capture_end(); }];
++        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged handler:^NSEvent *(NSEvent *e) { mouse_capture_motion(e); return e; }];
+         [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
+         [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); }];
+         // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
+@@ -1599,8 +1775,10 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
+     dispatch_sync(dispatch_get_main_queue(), ^{
+         // The box takes the keyboard and the mouse, so the game window never sees the key-up of the button or the touch-up of the click that opened it: nothing may stay pressed
+         // while it is up, or the game reads the stuck button / touch the moment the box closes (Stardew Valley's character creation re-opened the keyboard endlessly)
++        desktop_release(&g_desktop);
+         g_btn = 0; g_w = g_a = g_s = g_d = 0; g_rl = g_ru = g_rr = g_rd = 0; push();
+-        dm_touch_set(NULL, 0);
++        touchpad_release();
++        mouse_capture_end();
+         int min_chars = g_swkbd_min_chars > 0 ? g_swkbd_min_chars : 0;
+         NSString *info = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+         for (;;) {
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 8e280577c6c1851524e2b2fc4797d8664de09dcb..17756e247f989ba6d26bc7338a031d75f734afd4 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -1,3 +1,8 @@
++#include <stdint.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++extern void dm_mac_swipe_sample(uint64_t, int32_t *, int32_t *, uint64_t *);
++#endif
+ // nn::hid (controller): on the real device shared memory is read through the hid service; the host takes the current state written by the front end (Mac keyboard / controller, iOS virtual gamepad / controller).
+ // Generic, game-independent version: player 1 is always connected, as the handheld controller (Npad id 0x20) with DM_OPMODE=0 (handheld), otherwise as the 1P full-key controller (id 0);
+ // players 2..8 are full-key controllers on No2..No8 (ids 1..7) while the front end reports a controller for them (dm_pad_players; the Mac gives each physical controller a player
+@@ -7,6 +12,7 @@
+ #include "hle.h"
+ #include "hle_haptics.h"
+ #include "dm_input.h"
++#include "input_map.h"
+ #include "front.h"
+ #include <stdatomic.h>
+ #include <stdbool.h>
+@@ -35,6 +41,17 @@ static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn, g_sc_axes, g_sc_latch,
+ static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the applet's reader)
+ static _Atomic int g_hold;              // an applet holds the input (dm_input_hold)
+ static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
++static pthread_once_t g_pad_swap_once = PTHREAD_ONCE_INIT;
++static pad_map g_button_map;
++static uint64_t g_pad_swap_mask;
++static void pad_swap_init(void) {
++    pad_map_default(&g_button_map);
++    pad_map_parse(&g_button_map, getenv("DM_PAD_MAP"));
++    const char *ab = getenv("DM_PAD_SWAP_AB"), *xy = getenv("DM_PAD_SWAP_XY");
++    if (ab && atoi(ab)) g_pad_swap_mask |= DM_BTN_A | DM_BTN_B;
++    if (xy && atoi(xy)) g_pad_swap_mask |= DM_BTN_X | DM_BTN_Y;
++    if (g_pad_swap_mask) LOG("controllers: swap A/B=%d, X/Y=%d", !!(g_pad_swap_mask & DM_BTN_A), !!(g_pad_swap_mask & DM_BTN_X));
++}
+ static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+     return (uint64_t)(uint16_t)lx | (uint64_t)(uint16_t)ly << 16 | (uint64_t)(uint16_t)rx << 32 | (uint64_t)(uint16_t)ry << 48;
+ }
+@@ -57,9 +74,21 @@ void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t
+ }
+ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+     if (p < 0 || p >= DM_PLAYERS) return;
++    pthread_once(&g_pad_swap_once, pad_swap_init);
++    buttons = pad_map_apply(&g_button_map, buttons);
++    // All physical controller paths publish Switch button positions here. Swap before latching presses,
++    // keeping simultaneous buttons, other controls, keyboard input and scripted input intact.
++    uint64_t face = buttons & g_pad_swap_mask;
++    buttons = (buttons & ~g_pad_swap_mask) | ((face & (DM_BTN_A | DM_BTN_X)) << 1) | ((face & (DM_BTN_B | DM_BTN_Y)) >> 1);
+     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
+     if (!p) shake_note();
+ }
++#if defined(__APPLE__) && TARGET_OS_OSX
++int dm_mac_focus_held(void);
++int dm_mac_focus_held(void) {
++    return !!((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_ZL);
++}
++#endif
+ static int32_t pick(int32_t a, int32_t b);
+ static int32_t ax(uint64_t v, int i);
+ void dm_input_hold(int on) {
+@@ -439,6 +468,14 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
+         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
+         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
+         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
++#if defined(__APPLE__) && TARGET_OS_OSX
++        {
++            int32_t x, y;
++            dm_mac_swipe_sample(dm_guest_frame(), &x, &y, &b);
++            a[2] = pick(a[2], x);
++            a[3] = pick(a[3], y);
++        }
++#endif
+     }
+     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
+         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
+diff --git a/dm/host/hle_touch.c b/dm/host/hle_touch.c
+index 773db9e648c5670afa6a07a7deec0dee01d2d48c..1c7e35ff859c7ebd89c1a74654623bf467bc823a 100644
+--- a/dm/host/hle_touch.c
++++ b/dm/host/hle_touch.c
+@@ -142,7 +142,7 @@ static void gesture_sample(uint64_t now) {
+             if (dt > 0) { s.vx = (float)s.dx / dt; s.vy = (float)s.dy / dt; }
+             g_gpan_dt = dt;
+             if (fabsf(g.dist - g_glast.dist) > 0.5f) { type = GT_PINCH; s.scale = g_glast.dist > 0 ? g.dist / g_glast.dist : 1; }
+-            float turn = atanf((g.angle - g_glast.angle) / (1 + g.angle * g_glast.angle));
++            float turn = remainderf(g.angle - g_glast.angle, 2 * (float)M_PI);
+             if (fabsf(turn) > 0.015f) { type = GT_ROTATE; s.scale = 0; s.rot = turn * 180.0f / (float)M_PI; }
+         } else if (ltype == GT_TOUCH) type = GT_PRESS;
+     } else if (g_glast.n) {   // released
+diff --git a/dm/mac/pack_app.py b/dm/mac/pack_app.py
+index 56f82c5ef52f468db60cf7a637cdf2620c4277ad..304c70a649cfdf1cc667385699fd44370e2f1f07 100755
+--- a/dm/mac/pack_app.py
++++ b/dm/mac/pack_app.py
+@@ -133,6 +133,21 @@ def info_plist(a, minos, icon):
+     return p
+
+
++def host_revision_sources():
++    base = HERE.parent
++    return [base / name for name in ('host/front_mac.m', 'host/front_mac_touchpad.h',
++                                    'host/front_mac_touchpad_layout.h', 'games/settings.tsv')]
++
++
++def host_revision():
++    # This local front end is rebuilt separately from the upstream shader chain.
++    value = hashlib.sha256()
++    for source in host_revision_sources():
++        value.update(source.relative_to(HERE.parent).as_posix().encode() + b'\0')
++        value.update(source.read_bytes())
++    return value.hexdigest()[:12]
++
++
+ def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; None outside a checkout
+     repo = HERE.parent.parent
+     try:
+@@ -345,6 +360,7 @@ def pack(a):
+     info['DMModuleFiles'] = [p.name for p in mods]
+     commit = source_commit()
+     if commit: info['DMCommit'] = commit
++    info['DMHostRevision'] = host_revision()
+     if msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries (a Vulkan or GL game's vk / gl has none)
+     (c / 'Info.plist').write_bytes(plistlib.dumps(info))
+     (c / 'PkgInfo').write_text('APPL????')
+diff --git a/scripts/build_ipa_from_nsp.py b/scripts/build_ipa_from_nsp.py
+index 2df134671430776fe951976004a2b3d7d17acb93..c9095f782251388415c81d2718db8d89dd34a6cf 100755
+--- a/scripts/build_ipa_from_nsp.py
++++ b/scripts/build_ipa_from_nsp.py
+@@ -2799,6 +2799,11 @@ def parse_args(argv):
+     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
+                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
+                     'Mac app of the game (default: <game name>.app in the NSP folder, -o names another) (default: the PLATFORM setting, ios)')
++    ap.add_argument('--icon', type=Path, help='custom app icon')
++    # These two GL profiles ship their existing small GL library and have
++    # no NVN archive compaction or PSO prebake step.
++    ap.add_argument('--mac-compact-shaders', action='store_true', help='NVN only, unused by these GL profiles')
++    ap.add_argument('--no-prebake', action='store_true', help='these GL profiles already skip PSO prebake')
+     ap.add_argument('--mac-sign', help='--platform mac-app: the codesign identity for the app, e.g. "Developer ID Application: <name> (<team>)" (default: the MAC_SIGN setting, else ad-hoc)')
+     ap.add_argument('--team-id', help='Apple developer team ID (default: TEAM_ID setting, DM_TEAM_ID environment, or saved Xcode selection)')
+     ap.add_argument('--xcode-workspace', help='workspace collecting prepared games (default: NxNative.xcworkspace beside the NSP folder; use with --prepare-xcode)')
+@@ -3098,7 +3103,7 @@ def main(args=None):
+     # the app version is the packed game's display version: the update's control data when an update is packed (nx_extract saves it next to the RomFS), else the base game's
+     app_version = nacp.version(game / 'control.nacp') or nacp.version(base / 'control.nacp')
+     if mac_pack and not (args.out or OUT_IPA): out_ipa = work.parent / f'{mac_app_name(app_name)}{"-provisional" if shadowed else ""}.app'
+-    icon = next((d / 'icon.jpg' for d in (game, base) if (d / 'icon.jpg').exists()), None)   # the game icon nx_extract saved from the control data (English, icon.jpg); the packed version's first, then the base game's
++    icon = args.icon or next((d / 'icon.jpg' for d in (game, base) if (d / 'icon.jpg').exists()), None)   # the game icon nx_extract saved from the control data (English, icon.jpg); the packed version's first, then the base game's
+     if (not mac or mac_pack) and getattr(args, 'in_programs', None) is None:   # an app is made, once: a program packed with the application's first (in_programs) is part of its app
+         say_game(app, app_name, app_version or '1.0', bundle_id, None if prepare_xcode else out_ipa, icon)
+     # the game language: Horizon gives the game one of the languages its control data lists (the packed version's, which an update may extend), so the one packed must be among them
+diff --git a/dm/host/desktop_input.h b/dm/host/desktop_input.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f19f48a2aa6876f20c28b3793e6b55b605dddf8
+--- /dev/null
++++ b/dm/host/desktop_input.h
+@@ -0,0 +1,171 @@
++// Keyboard profiles publish Switch buttons separately from physical controllers. The Mac front end owns capture and events.
++#pragma once
++#include "dm_input.h"
++#include "input_map.h"
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#define DESKTOP_KEYS 131
++#define DESKTOP_MOUSE_LEFT 128
++#define DESKTOP_MOUSE_RIGHT 129
++#define DESKTOP_MOUSE_MIDDLE 130
++#define DESKTOP_RUN (1ull << 62)
++
++typedef struct {
++    int enabled, look, movement, touch;   // movement: 0 stick, 1 steering, 2 D-pad, 3 none
++    unsigned char down[DESKTOP_KEYS];
++    uint64_t binding[DESKTOP_KEYS];
++    int8_t axis[DESKTOP_KEYS];   // NX2Apple function ids for the remappable stick directions
++    double walk, sensitivity, gain, deadzone, dx, dy, rx, ry, quiet;
++    int invert_y, plus_shift;
++    uint64_t look_focus, look_modifier;
++} desktop_input;
++
++static const struct { const char *name; int code; } desktop_keys[] = {
++    {"A",0},{"S",1},{"D",2},{"F",3},{"H",4},{"G",5},{"Z",6},{"X",7},{"C",8},{"V",9},
++    {"Q",12},{"W",13},{"E",14},{"R",15},{"Y",16},{"T",17},{"1",18},{"2",19},{"3",20},{"4",21},
++    {"6",22},{"5",23},{"9",25},{"7",26},{"8",28},{"0",29},{"O",31},{"U",32},{"I",34},{"P",35},
++    {"+",24},{"-",27},{"Numpad+",69},{"Numpad-",78},{"Enter",36},{"L",37},{"J",38},{"K",40},{"N",45},{"M",46},{"Tab",48},{"Space",49},{"Escape",53},
++    {"Shift",56},{"Alt",58},{"Ctrl",59},{"Left",123},{"Right",124},{"Down",125},{"Up",126},
++    {"MouseLeft",DESKTOP_MOUSE_LEFT},{"MouseRight",DESKTOP_MOUSE_RIGHT},{"MouseMiddle",DESKTOP_MOUSE_MIDDLE}
++};
++static int desktop_key(const char *name) {
++    for (size_t i = 0; i < sizeof desktop_keys / sizeof *desktop_keys; i++)
++        if (!strcasecmp(name, desktop_keys[i].name)) return desktop_keys[i].code;
++    return -1;
++}
++static int desktop_button(const char *name, uint64_t *button) {
++    static const char *const names[] = {"A","B","X","Y","LS","RS","L","R","ZL","ZR","PLUS","MINUS","LEFT","UP","RIGHT","DOWN"};
++    if (!strcmp(name,"RUN")) { *button = DESKTOP_RUN; return 1; }
++    if (!strcmp(name,"TOUCH") || !strcmp(name,"NONE")) { *button = 0; return 1; }
++    for (int i = 0; i < 16; i++) if (!strcmp(name,names[i])) { *button = 1ull << i; return 1; }
++    return 0;
++}
++static void desktop_release(desktop_input *s) {
++    memset(s->down,0,sizeof s->down);
++    s->dx = s->dy = s->rx = s->ry = s->quiet = 0; s->plus_shift = 0;
++}
++static int desktop_remap(desktop_input *s, const char *spec);
++// Validate a whole profile before enabling it. Unknown or malformed bindings keep the classic keyboard available.
++static int desktop_load(desktop_input *s, const char *path) {
++    memset(s,0,sizeof *s); s->walk = s->sensitivity = s->gain = 1; s->deadzone = 3600.0 / DM_STICK_MAX;
++    memset(s->axis, -1, sizeof s->axis);
++    FILE *f = path ? fopen(path,"r") : NULL;
++    if (!f) return 0;
++    desktop_input next = *s;
++    static const int aliases[] = {38,40,32,34,3,5,12,14,6,8,36,48,123,126,124,125};
++    for (int i = 0; i < 16; i++) next.binding[aliases[i]] = 1ull << i;
++    char line[1024]; int valid = 1, bindings = 0;
++    while (fgets(line,sizeof line,f)) {
++        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
++        char *end = strpbrk(line,"\r\n"); if (end) *end = 0;
++        char *value = strchr(line,'\t');
++        if (!value) { valid = 0; break; }
++        *value++ = 0;
++        char *note = strchr(value,'\t'); if (note) *note = 0;
++        if (!strcmp(line,"mouse_look")) {
++            if (strcmp(value,"0") && strcmp(value,"1")) { valid = 0; break; }
++            next.look = atoi(value);
++        } else if (!strcmp(line,"movement")) {
++            static const char *const modes[] = {"stick","steering","dpad","none"};
++            int found = 0;
++            for (int i = 0; i < 4; i++) if (!strcmp(value,modes[i])) { next.movement = i; found = 1; }
++            if (!found) { valid = 0; break; }
++        } else if (!strcmp(line,"mouse_focus_button") || !strcmp(line,"mouse_focus_modifier")) {
++            uint64_t mask;
++            if (!desktop_button(value,&mask) || !mask || mask >= (1ull << 16)) { valid = 0; break; }
++            if (!strcmp(line,"mouse_focus_button")) next.look_focus = mask; else next.look_modifier = mask;
++        } else if (!strcmp(line,"mouse_gain") || !strcmp(line,"mouse_deadzone")) {
++            char *tail; double v = strtod(value,&tail);
++            int gain = !strcmp(line,"mouse_gain");
++            if (*tail || !isfinite(v) || (gain ? (v <= 0 || v > 8) : (v < 0 || v > 0.8))) { valid = 0; break; }
++            if (gain) next.gain = v; else next.deadzone = v;
++        } else if (!strcmp(line,"walk_scale")) {
++            char *tail; double v = strtod(value,&tail);
++            if (*tail || !isfinite(v) || v <= 0 || v > 1) { valid = 0; break; }
++            next.walk = v;
++        } else {
++            int code = desktop_key(line); uint64_t mask;
++            if (code < 0 || !desktop_button(value,&mask)) { valid = 0; break; }
++            next.binding[code] = mask; bindings++;
++            if (code == DESKTOP_MOUSE_LEFT) next.touch = !strcmp(value, "TOUCH");
++        }
++    }
++    if (ferror(f)) valid = 0;
++    fclose(f);
++    if (!valid || !bindings) return -1;
++    next.enabled = 1; *s = next;
++    desktop_remap(s, NULL);
++    return 1;
++}
++// NX2Apple's DM_KEYMAP protocol moves a function, including all aliases, to one physical key.
++// Profiles remain the defaults; this override is kept in the game's launcher preferences.
++static int desktop_remap(desktop_input *s, const char *spec) {
++    key_map map;
++    memset(map.fn, -1, sizeof map.fn);
++    for (int c = 0; c < DESKTOP_KEYS; c++) {
++        uint64_t b = s->binding[c];
++        if (b == DESKTOP_RUN) map.fn[c] = IM_RUN;
++        else for (int f = 0; f < 16; f++) if (b == (1ull << f)) map.fn[c] = (int8_t)f;
++    }
++    if (s->movement != 3) {
++        map.fn[0] = s->movement == 2 ? 12 : IM_LLEFT;
++        map.fn[2] = s->movement == 2 ? 14 : IM_LRIGHT;
++        if (s->movement != 1) { map.fn[13] = s->movement == 2 ? 13 : IM_LUP; map.fn[1] = s->movement == 2 ? 15 : IM_LDOWN; }
++    }
++    int bad = key_map_parse(&map, spec);
++    for (int c = 0; c < DESKTOP_KEYS; c++) {
++        int f = map.fn[c];
++        s->binding[c] = f >= 0 && f < 16 ? 1ull << f : f == IM_RUN ? DESKTOP_RUN : f == IM_SHAKE ? DM_BTN_SHAKE : 0;
++        s->axis[c] = f >= IM_LUP && f <= IM_RRIGHT ? (int8_t)f : -1;
++    }
++    return bad;
++}
++static int desktop_mouse_bound(const desktop_input *s, int code) {
++    return s->binding[code] || (s->axis[code] >= IM_LUP && s->axis[code] <= IM_RRIGHT);
++}
++static void desktop_camera_tick(desktop_input *s, double dt) {
++    if (dt <= 0 || !isfinite(dt)) return;
++    double x = s->dx, y = -s->dy; s->dx = s->dy = 0;
++    s->quiet = x || y ? 0 : s->quiet + dt;
++    // NxNative Launcher's radial deadzone compensation and 18 ms stop, normalized
++    // to its 120 Hz ticker so event delivery frequency does not set the turn speed.
++    if (s->quiet >= 0.018) { s->rx = s->ry = 0; return; }
++    if (x || y) {
++        double speed = hypot(x,y);
++        double gain = s->gain > 0 ? s->gain : 1;
++        double deadzone = s->gain > 0 ? s->deadzone : 3600.0 / DM_STICK_MAX;
++        double deflection = fmin((deadzone * DM_STICK_MAX + speed * s->sensitivity * gain * 700 / (120 * dt)) / DM_STICK_MAX, 1);
++        s->rx = x / speed * deflection;
++        s->ry = y / speed * deflection;
++        if (s->invert_y) s->ry = -s->ry;
++    }
++}
++static uint64_t desktop_sample(desktop_input *s, int32_t axes[4]) {
++    uint64_t buttons = 0;
++    // Typing + on an ANSI keyboard uses Shift+=. Do not turn that modifier
++    // into Sprint/Cancel, including the gap between releasing = and Shift.
++    if (!s->down[56]) s->plus_shift = 0;
++    if (s->down[56] && s->down[24] && s->binding[24] == DM_BTN_PLUS) s->plus_shift = 1;
++    for (int i = 0; i < DESKTOP_KEYS; i++) if (s->down[i] && !(s->plus_shift && i == 56)) buttons |= s->binding[i];
++    double scale = buttons & DESKTOP_RUN ? 1 : s->walk;
++    axes[0] = axes[1] = 0;
++    {
++        int held[8] = {0};
++        for (int c = 0; c < DESKTOP_KEYS; c++) if (s->down[c] && s->axis[c] >= IM_LUP && s->axis[c] <= IM_RRIGHT) held[s->axis[c] - IM_LUP] = 1;
++        double x = held[3] - held[2], y = held[0] - held[1];
++        double length = hypot(x,y);
++        if (length > 1) { x /= length; y /= length; }
++        axes[0] = (int32_t)(x * scale * DM_STICK_MAX); axes[1] = (int32_t)(y * scale * DM_STICK_MAX);
++        axes[2] = held[7] != held[6] ? (held[7] - held[6]) * DM_STICK_MAX : (int32_t)(s->rx * DM_STICK_MAX);
++        axes[3] = held[4] != held[5] ? (held[4] - held[5]) * DM_STICK_MAX : (int32_t)(s->ry * DM_STICK_MAX);
++    }
++    // Some games use the right stick for target selection during focus and
++    // require a shoulder modifier for camera rotation. Apply it only to live
++    // mouse motion, leaving keyboard right-stick target selection unchanged.
++    if (s->look_focus && (buttons & s->look_focus) && (s->rx || s->ry)) buttons |= s->look_modifier;
++    return buttons & ~DESKTOP_RUN;
++}
+diff --git a/dm/host/input_map.h b/dm/host/input_map.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fc6abd3b3b048ece7333338a24c0c4b82b5a131
+--- /dev/null
++++ b/dm/host/input_map.h
+@@ -0,0 +1,114 @@
++// The Mac front end's button assignments (front_mac.m; pure, so tests/t_input_map.c checks it without a keyboard or controller), named as DM_KEYS names them (hle_hid.c).
++// DM_KEYMAP=<name>=<key code>,… puts a function on another key: <key code> is the macOS virtual key code (NSEvent.keyCode, decimal), or "none" to leave the function on no key.
++// The names are the 16 buttons, the four directions of each stick (LUp … RRight) and Shake; the left stick is on W A S D, the right stick on Shift+arrow keys (unless those arrows are remapped), with additional keys assignable through DM_KEYMAP.
++// One key holds one function: the last assignment of a key wins, and the function that held it before is left on no key, so "A=40,B=38" swaps A and B.
++// DM_PAD_MAP=<name>=<name>,… changes what a controller's buttons send: the button that sends <first> by default (by position, as the iPhone maps it) sends <second> instead,
++// "none" sends nothing; buttons not named stay as they are, so "A=B,B=A" swaps them. Sources are the 16 buttons (the sticks stay sticks); Shake is also a target.
++// A malformed entry is left out and named in the log; the rest of the list still applies.
++// input_map_valid() is the same parser without a map or a log line: the Mac launcher (dm/mac/launcher.c) checks a saved DM_KEYMAP / DM_PAD_MAP with it, so a saved value is used only when the host takes every entry of it.
++#pragma once
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++#include "dm_input.h"
++
++enum { IM_BUTTONS = 16, IM_LUP = 16, IM_LDOWN, IM_LLEFT, IM_LRIGHT, IM_RUP, IM_RDOWN, IM_RLEFT, IM_RRIGHT, IM_SHAKE, IM_RUN, IM_N };   // functions 0..15 are the DM_BTN_* bits
++#define IM_KEYS 131   // virtual key codes below 128, plus three mouse buttons
++typedef struct { int8_t fn[IM_KEYS]; } key_map;   // the function each key code holds, -1 none
++typedef struct { int8_t to[IM_BUTTONS]; } pad_map;   // the button each default button sends, -1 none
++
++static const char *const im_names[IM_N] = {"A", "B", "X", "Y", "LS", "RS", "L", "R", "ZL", "ZR", "Plus", "Minus", "Left", "Up", "Right", "Down",
++                                           "LUp", "LDown", "LLeft", "LRight", "RUp", "RDown", "RLeft", "RRight", "Shake", "Run"};
++static int im_name(const char *s, size_t n) {
++    for (int f = 0; f < IM_N; f++) if (strlen(im_names[f]) == n && !strncasecmp(s, im_names[f], n)) return f;
++    return -1;
++}
++static void key_map_default(key_map *m) {
++    memset(m->fn, -1, sizeof m->fn);
++    static const struct { uint8_t code; int8_t fn; } d[] = {
++        {38, 0}, {40, 1}, {32, 2}, {34, 3},                    // J K U I → A B X Y
++        {3, 4}, {5, 5},                                        // F G → press stick
++        {12, 6}, {14, 7}, {6, 8}, {8, 9},                      // Q E Z C → L R ZL ZR
++        {36, 10}, {48, 11},                                    // Return Tab → + −
++        {123, 12}, {126, 13}, {124, 14}, {125, 15},            // ← ↑ → ↓
++        {13, IM_LUP}, {1, IM_LDOWN}, {0, IM_LLEFT}, {2, IM_LRIGHT},   // W S A D → left stick
++        {49, IM_SHAKE},                                        // Space: shaken while held
++    };
++    for (size_t i = 0; i < sizeof d / sizeof *d; i++) m->fn[d[i].code] = d[i].fn;
++}
++static void pad_map_default(pad_map *m) { for (int b = 0; b < IM_BUTTONS; b++) m->to[b] = (int8_t)b; }
++
++// Walks "<name>=<value>,…", calling one(name's function, value text, its length) for each entry; returns the number of malformed entries, each logged here
++static int im_parse(const char *spec, int max_fn, int (*one)(void *, int, const char *, size_t), void *ctx, int log) {
++    int bad = 0;
++    for (const char *p = spec; p && *p; ) {
++        const char *end = strchr(p, ','); size_t n = end ? (size_t)(end - p) : strlen(p);
++        const char *eq = memchr(p, '=', n);
++        int f = eq ? im_name(p, (size_t)(eq - p)) : -1;
++        if (f < 0 || f >= max_fn || !one(ctx, f, eq + 1, n - (size_t)(eq + 1 - p))) {
++            if (log) fprintf(stderr, "[dm] [RED] input map: '%.*s' is not <name>=<value>, left out\n", (int)n, p);   // dm.h LOG's form (this header stays free of dm.h for the test)
++            bad++;
++        }
++        p = end ? end + 1 : NULL;
++    }
++    return bad;
++}
++static int im_key_one(void *ctx, int f, const char *v, size_t n) {
++    key_map *m = ctx; char buf[8];
++    if (n == 4 && !strncasecmp(v, "none", 4)) { for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1; return 1; }
++    if (!n || n >= sizeof buf || strspn(v, "0123456789") < n) return 0;
++    memcpy(buf, v, n); buf[n] = 0; int code = atoi(buf);
++    if (code >= IM_KEYS) return 0;
++    for (int c = 0; c < IM_KEYS; c++) if (m->fn[c] == f) m->fn[c] = -1;   // the function leaves its old key
++    m->fn[code] = (int8_t)f;   // the key's old function is left on no key
++    return 1;
++}
++static int im_pad_one(void *ctx, int f, const char *v, size_t n) {
++    pad_map *m = ctx;
++    if (n == 4 && !strncasecmp(v, "none", 4)) { m->to[f] = -1; return 1; }
++    int t = im_name(v, n); if (t == IM_SHAKE) t = 63;
++    if (t < 0 || (t >= IM_BUTTONS && t != 63)) return 0;
++    m->to[f] = (int8_t)t; return 1;
++}
++static int key_map_parse(key_map *m, const char *spec) { return im_parse(spec, IM_N, im_key_one, m, 1); }
++static int pad_map_parse(pad_map *m, const char *spec) { return im_parse(spec, IM_BUTTONS, im_pad_one, m, 1); }
++// 1 when spec is a DM_KEYMAP (pad = 0) or DM_PAD_MAP (pad = 1) value the host takes whole: not empty, every entry well-formed. Pure: nothing is logged, no map is kept
++static int input_map_valid(const char *spec, int pad) {
++    if (!spec || !*spec) return 0;
++    key_map k; pad_map m; key_map_default(&k); pad_map_default(&m);
++    return pad ? !im_parse(spec, IM_BUTTONS, im_pad_one, &m, 0) : !im_parse(spec, IM_N, im_key_one, &k, 0);
++}
++static int key_map_fn(const key_map *m, unsigned code) { return code < IM_KEYS ? m->fn[code] : -1; }
++// Functions held by physical keys. Zero is released; a held entry is function + 1.
++typedef struct { uint8_t pressed[IM_KEYS]; } key_state;
++static void key_state_clear(key_state *s) { memset(s, 0, sizeof *s); }
++static uint32_t key_state_event(key_state *s, const key_map *m, unsigned code, int down, int shift) {
++    if (code < IM_KEYS) {
++        if (!down) s->pressed[code] = 0;
++        else if (!s->pressed[code]) {
++            int f = key_map_fn(m, code);
++            // Shift changes only the default D-pad arrows. Explicitly moved/disabled arrows keep their mapping.
++            // Capture once on key-down: repeats and key-up must not reinterpret a later modifier state.
++            if (shift) {
++                if (code == 123 && f == 12) f = IM_RLEFT;
++                else if (code == 126 && f == 13) f = IM_RUP;
++                else if (code == 124 && f == 14) f = IM_RRIGHT;
++                else if (code == 125 && f == 15) f = IM_RDOWN;
++            }
++            if (f >= 0) s->pressed[code] = (uint8_t)(f + 1);
++        }
++    }
++    uint32_t held = 0;
++    for (unsigned i = 0; i < IM_KEYS; i++) if (s->pressed[i]) held |= 1u << (s->pressed[i] - 1);
++    return held;
++}
++
++// The buttons a controller sends for the buttons the default mapping read (DM_BTN_* bits); bits above the 16 buttons (DM_BTN_SHAKE) pass through
++static uint64_t pad_map_apply(const pad_map *m, uint64_t btn) {
++    uint64_t out = btn & ~0xffffull;
++    for (int b = 0; b < IM_BUTTONS; b++) if (btn >> b & 1 && m->to[b] >= 0) out |= 1ull << m->to[b];
++    return out;
++}
++static int pad_map_is_default(const pad_map *m) { for (int b = 0; b < IM_BUTTONS; b++) if (m->to[b] != b) return 0; return 1; }

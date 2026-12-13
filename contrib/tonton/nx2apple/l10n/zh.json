@@ -1505,9 +1505,9 @@
   "launch.set.DM_PAD_MAP": "自定义手柄按键",
   "launch.set.DM_PAD_PRESS_TO_JOIN": "按任意键加入",
   "launch.set.DM_PAD_SWAP_AB": "A / B 互换",
-  "launch.set.DM_PAD_SWAP_AB.note": "交换这款游戏的实体手柄 A、B 按键。",
+  "launch.set.DM_PAD_SWAP_AB.note": "交换实体手柄和触屏上的 A、B 键。游戏内置提示保持原样。",
   "launch.set.DM_PAD_SWAP_XY": "X / Y 互换",
-  "launch.set.DM_PAD_SWAP_XY.note": "交换这款游戏的实体手柄 X、Y 按键。",
+  "launch.set.DM_PAD_SWAP_XY.note": "交换实体手柄和触屏上的 X、Y 键。游戏内置提示保持原样。",
   "launch.set.DM_PICTURE_FIT": "画面",
   "launch.set.DM_PICTURE_FIT.note": "填充会裁切游戏的 16:9 画面以铺满屏幕。边缘附近的血条、字幕或地图可能被裁掉。不裁切的全屏画面需要为每个游戏单独打补丁。",
   "launch.set.DM_PRESENT_INTERVAL": "帧率",
@@ -2419,5 +2419,10 @@
   "tonton.iosTargetExport": "为所选 iOS 或 iPadOS 版本构建 IPA。",
   "launch.set.DM_HDR_PRESENT": "HDR 高动态范围",
   "launch.set.DM_HDR_PRESENT.note": "需要支持 HDR 的屏幕；仅原生支持 HDR 的游戏有效。实验功能，默认关闭。",
-  "launch.opt.DM_UPSCALER.metalfx-temporal": "MetalFX 时域超分"
+  "launch.opt.DM_UPSCALER.metalfx-temporal": "MetalFX 时域超分",
+  "tonton.defaults.title": "所有游戏的默认设置",
+  "tonton.defaults.note": "适用于已安装和新构建的游戏。单款设置优先。游戏模式由 macOS 在全屏时启用，若出现掉帧可关闭。",
+  "launch.set.TonTonSwipeCamera": "左侧浮动摇杆，右侧滑动转视角",
+  "tonton.defaults.follow": "让本游戏的触控、按键互换和游戏模式跟随全局设置。",
+  "tonton.defaults.reset": "跟随全局"
 }

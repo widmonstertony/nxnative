@@ -4,7 +4,10 @@ import NXCore
 extension LibraryGame {
     /// Whether macOS Game Mode should be active for this Mac game bundle (`launchOptions["MAC_GAME_MODE"]`, else `Info.plist`).
     var macGameModeDesired: Bool {
-        MacGameMode.shared.effectiveEnabled(forApp: appPath, storedOption: launchOptions[MacGameMode.optionEnv])
+        if TonTonDefaults.enabled && launchOptions[MacGameMode.optionEnv] == nil {
+            return TonTonDefaults.on(MacGameMode.optionEnv)
+        }
+        return MacGameMode.shared.effectiveEnabled(forApp: appPath, storedOption: launchOptions[MacGameMode.optionEnv])
     }
 
     /// Whether any launcher-owned option differs from its tested default (including an external `LSSupportsGameMode = true` in `Info.plist`).
@@ -23,6 +26,13 @@ extension GameLibrary {
                 guard let self,
                       var current = self.games.first(where: { $0.id == id }),
                       current.appPath == appPath else { return }
+                if TonTonDefaults.enabled {
+                    guard current.macGameModeDesired == enabled else { return }
+                    current.launchOptions[MacGameMode.optionEnv] = MacGameMode.isEnabled(inApp: appPath) ? "1" : "0"
+                    self.upsert(current)
+                    self.error = err.localizedDescription
+                    return
+                }
                 let expectedChoice = enabled ? "1" : nil
                 guard current.launchOptions[MacGameMode.optionEnv] == expectedChoice else { return }
                 let actual = MacGameMode.isEnabled(inApp: appPath)

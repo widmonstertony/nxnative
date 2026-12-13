@@ -46,7 +46,10 @@ struct SavedChoices {
     /// A choice equal to the tested default removes the key, so the setting follows a later build's defaults. The game language
     /// row of a game built in English keeps every choice (`packedDefault`): a missing key would get the Mac's language later.
     func set(_ s: LaunchSetting, _ v: String) {
-        if !s.accepts(v) || (s.isDefault(v) && s.packedDefault == nil) { CFPreferencesSetAppValue(Self.key(s.env) as CFString, nil, domain as CFString) }
+        if TonTonDefaults.enabled && TonTonDefaults.controls.contains(s.env) && s.accepts(v) {
+            CFPreferencesSetAppValue(TonTonDefaults.marker(s.env) as CFString, nil, domain as CFString)
+            CFPreferencesSetAppValue(Self.key(s.env) as CFString, v as CFString, domain as CFString)
+        } else if !s.accepts(v) || (s.isDefault(v) && s.packedDefault == nil) { CFPreferencesSetAppValue(Self.key(s.env) as CFString, nil, domain as CFString) }
         else { CFPreferencesSetAppValue(Self.key(s.env) as CFString, v as CFString, domain as CFString) }
         CFPreferencesAppSynchronize(domain as CFString)
     }

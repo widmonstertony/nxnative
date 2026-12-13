@@ -11,18 +11,22 @@ typedef struct {
     const char *label;
 } touchpad_control;
 
-static inline void touchpad_layout(double width, double height, touchpad_control controls[TP_COUNT]) {
+static inline void touchpad_layout(double width, double height, int swapAB, int swapXY, touchpad_control controls[TP_COUNT]) {
     double u = fmin(1.6, fmin(width / 800, height / 450));
     double center = width / 2, top = height - 38 * u;
     controls[TP_GEAR] = (touchpad_control){center, top, 21 * u, 0, ""};
     controls[TP_LEFT] = (touchpad_control){84 * u, 88 * u, 52 * u, 0, "L"};
     controls[TP_RIGHT] = (touchpad_control){width - 212 * u, 84 * u, 48 * u, 0, "R"};
     const double dpad = 211 * u, dy = 83 * u, face = width - 89 * u, fy = 92 * u;
+    // Touch bypasses the physical controller mapper. Move each label and its
+    // guest button together so drawing and hit testing use the same layout.
+    double a = swapAB ? 0 : 34*u, b = swapAB ? 34*u : 0;
+    double x = swapXY ? 34*u : 0, y = swapXY ? 0 : 34*u;
     touchpad_control buttons[] = {
         {dpad - 25*u, dy, 17*u, DM_BTN_LEFT, "\xe2\x86\x90"}, {dpad, dy + 25*u, 17*u, DM_BTN_UP, "\xe2\x86\x91"},
         {dpad + 25*u, dy, 17*u, DM_BTN_RIGHT, "\xe2\x86\x92"}, {dpad, dy - 25*u, 17*u, DM_BTN_DOWN, "\xe2\x86\x93"},
-        {face + 34*u, fy, 21*u, DM_BTN_A, "A"}, {face, fy - 34*u, 21*u, DM_BTN_B, "B"},
-        {face, fy + 34*u, 21*u, DM_BTN_X, "X"}, {face - 34*u, fy, 21*u, DM_BTN_Y, "Y"},
+        {face + a, fy - b, 21*u, DM_BTN_A, "A"}, {face + b, fy - a, 21*u, DM_BTN_B, "B"},
+        {face - x, fy + y, 21*u, DM_BTN_X, "X"}, {face - y, fy + x, 21*u, DM_BTN_Y, "Y"},
         {42*u, top, 19*u, DM_BTN_ZL, "ZL"}, {91*u, top, 19*u, DM_BTN_L, "L"},
         {width - 42*u, top, 19*u, DM_BTN_ZR, "ZR"}, {width - 91*u, top, 19*u, DM_BTN_R, "R"},
         {center - 52*u, top, 17*u, DM_BTN_MINUS, "\xe2\x88\x92"}, {center + 52*u, top, 17*u, DM_BTN_PLUS, "+"},

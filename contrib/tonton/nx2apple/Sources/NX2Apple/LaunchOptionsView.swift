@@ -180,6 +180,15 @@ struct LaunchOptionsView: View {
                 .padTarget("opt.controllerMapping", scope: "launch") { mappingPresentation.wrappedValue = true }
         }
         if let settings, !settings.isEmpty {
+            if category == .game && game.isReady {
+                card {
+                    actionRow(title: loc.t("tonton.defaults.title"), detail: loc.t("tonton.defaults.follow"),
+                              button: loc.t("tonton.defaults.reset"), id: "opt.tonTonDefaults") {
+                        library.updateTonTonDefaults(gameID, reset: true)
+                        choicesRevision += 1
+                    }
+                }
+            }
             if category == .performance, let store, let preset = store.graphics(game.titleID, settings) {
                 let applied = preset.matches(store)
                 card {

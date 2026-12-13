@@ -1,0 +1,905 @@
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+index 8ea60b82da9b8208aebe9d19151d37d8bc93cb92..e4ad2972ad17e18b703075e0b03a360e30ffd6dd 100644
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -49,3 +49,4 @@ DM_NVN_PREFETCH	toggle	-	DM_GAME_NVN_PREFETCH|1	gfxapi:nvn	Performance	Shader pr
+ DM_BC6H_RGB9E5	toggle	-	0	DM_GAME_TEX_BC_CPU==1&platform:ios&gfxapi:nvn	Performance	Downsample HDR textures	Saves memory on devices without hardware BC textures, with slightly less precise HDR textures.
+ DM_FPS_HOLD	toggle	on/off	DM_GAME_FPS_HOLD	DM_GAME_FPS_TARGET!=0	Performance	Hold frames when late
+ DM_METAL_HUD	toggle	-	0	always	Performance	Performance HUD
++DM_TOUCH_GAMEPAD	toggle	-	0	platform:mac	Controls	Touchscreen sticks and buttons	Show virtual controls for a direct touch screen.	level=basic
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7d7d474f8bc1219caa03f60cbc2e13c4c89a6da9..b0aff6fb6c7b80e88f67e8128f9ff5b53622edf0 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2805,7 +2805,7 @@ static void mtl_finish_gpu_at(int site) {
+
+ // ================= Render replay =================
+ #include "../../host/front.h"
+-static int g_red_once[171];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
++static int g_red_once[189];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+ #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+ // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
+ // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
+@@ -17298,7 +17298,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
+     }];
+     id<MTL4CommandBuffer> buffers[] = {cb};
+     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
+-    [g_q4 commit:buffers count:1 options:o];
++    pthread_mutex_lock(&g_res_commit_mu); [g_q4 commit:buffers count:1 options:o]; pthread_mutex_unlock(&g_res_commit_mu);
+     if (target_ts > 0) {
+         static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
+         static uint64_t lead_n;
+@@ -17617,15 +17617,49 @@ uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_v
+ // The ring's length is the number of frames the game may run ahead of the screen: DM_PRESENT_SNAP=<n> (2 to SNAP_MAX; 1 = 2). Off by default; the iOS launcher's Frame buffering toggle enables it.
+ #define SNAP_MAX 4
+ // old: the slot's texture before the presented size or format last changed, resident until the slot's next use (snap_take)
+-static struct { id<MTLTexture> tex, old; uint64_t serial; _Atomic uint64_t ticket, ev; } g_snap[SNAP_MAX];
++#define FGW_LEVELS 5
++static struct {
++    id<MTLTexture> tex, old, gen, gen_old;
++    id<MTLTexture> pyr[FGW_LEVELS], pyr_old[FGW_LEVELS];
++    uint64_t serial, gen_serial, seq;
++    int gen_ok;
++    _Atomic uint64_t ticket, ev;
++} g_snap[SNAP_MAX];
++static _Atomic uint64_t g_snap_bytes;
+ static id<MTL4CommandAllocator> g_snap_alloc[SNAP_MAX]; static id<MTL4CommandBuffer> g_snap_cb[SNAP_MAX];
+ static id<MTLResidencySet> g_snap_res; static id<MTLSharedEvent> g_snap_ev; static uint64_t g_snap_v;
+ static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
+ static int g_snap_n = 2;
++static void snap_res_add_many(__unsafe_unretained id<MTLAllocation> const *objs, int n) {
++    if (!g_snap_res || n <= 0) return;
++    pthread_mutex_lock(&g_res_commit_mu);
++    int added = 0;
++    for (int i = 0; i < n; i++) if (objs[i]) { [g_snap_res addAllocation:objs[i]]; added = 1; }
++    if (added) [g_snap_res commit];
++    pthread_mutex_unlock(&g_res_commit_mu);
++}
++static void snap_res_add(id<MTLAllocation> o) {
++    if (!o) return;
++    __unsafe_unretained id<MTLAllocation> one = o;
++    snap_res_add_many(&one, 1);
++}
++
++#include "nvn_fg.inc"
++static int fg_at_half_rate(double period) {
++    // This build reports interval one even at 30. Estimate only the display cadence,
++    // never change the guest clock or force a 30 Hz mode on faster scenes.
++    static double last;
++    static unsigned streak;
++    double now = CACurrentMediaTime(), dt = now - last; last = now;
++    if (dt >= 0.025 && dt < 0.047) { if (streak < 6) ++streak; }
++    else if (dt < 0.022 || dt > 0.060) streak = 0;
++    return period > 0.025 || streak >= 4;
++}
+ int mtl_snap_on(void) {
+     static int v = -1; if (v >= 0) return v;
+     const char *e = getenv("DM_PRESENT_SNAP");
+     int n = e ? atoi(e) : dm_prof()->present_snap ? 2 : 0;   // the profile's present_snap (a ring of 2)
++    if (fg_on()) n = SNAP_MAX;
+     v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
+     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
+     else MLOG("present snapshots off (%s): the screen shows the game's own texture", e ? "DM_PRESENT_SNAP" : "game profile present_snap");   // Frame buffering off: the log says so too
+@@ -17653,14 +17687,21 @@ uint64_t mtl_snap_acquire_wait(void) {
+     return ws_t0() - w0;
+ }
+ // Copy the presented texture into the next ring slot; returns the slot's serial (0 = no snapshot: the game's texture is presented as before)
+-static uint64_t snap_take(const tex_t *t) {
++static uint64_t snap_take(const tex_t *t, double period) {
+     int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
+     pthread_mutex_lock(&g_pq_mu); int busy = atomic_load(&g_snap[k].ticket) > g_pq_done; pthread_mutex_unlock(&g_pq_mu);
+     uint64_t ev = atomic_load(&g_snap[k].ev);
+     if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+     // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
+     // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
+-    if (g_snap[k].old) { [g_snap_res removeAllocation:g_snap[k].old]; [g_snap_res commit]; g_snap[k].old = nil; }
++    if (g_snap[k].old || g_snap[k].gen_old || g_snap[k].pyr_old[0]) {
++        snap_drain();
++        pthread_mutex_lock(&g_res_commit_mu);
++        if (g_snap[k].old) { [g_snap_res removeAllocation:g_snap[k].old]; g_snap[k].old = nil; }
++        if (g_snap[k].gen_old) { [g_snap_res removeAllocation:g_snap[k].gen_old]; g_snap[k].gen_old = nil; }
++        for (int l=0;l<FGW_LEVELS;l++) if (g_snap[k].pyr_old[l]) { [g_snap_res removeAllocation:g_snap[k].pyr_old[l]]; g_snap[k].pyr_old[l] = nil; }
++        [g_snap_res commit]; pthread_mutex_unlock(&g_res_commit_mu);
++    }
+     id<MTLTexture> src = tex_mtl(t); if (!src) return 0;
+     // The copy reads the source before present_now runs, so it needs the same commit as present_now: a window texture presented before any submission has used it was made just
+     // now and is outside the committed residency set. DRAGON QUEST XI S presents three times before its first submission; on an A17 Pro the copy faulted silently (its command buffer
+@@ -17676,6 +17717,7 @@ static uint64_t snap_take(const tex_t *t) {
+             if (!g_snap_alloc[i] || !g_snap_cb[i]) MDIE("present snapshots: no command allocator / buffer");
+         }
+     }
++    if (fg_on()) src = present_raw_src(src);
+     id<MTLTexture> dst = g_snap[k].tex;
+     if (!dst || dst.width != src.width || dst.height != src.height || dst.pixelFormat != src.pixelFormat) {
+         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
+@@ -17684,7 +17726,7 @@ static uint64_t snap_take(const tex_t *t) {
+         // and a texture removed here was sampled outside the residency set by a display command buffer still queued
+         g_snap[k].old = dst;
+         dst = [g_dev newTextureWithDescriptor:d]; if (!dst) { RED_ONCE(112, "present snapshots: no texture"); return 0; }
+-        [g_snap_res addAllocation:dst]; [g_snap_res commit];
++        snap_res_add(dst);
+         if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
+         serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
+         MLOG("present snapshots: ring slot %d %lux%lu format %lu", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat);
+@@ -17696,7 +17738,13 @@ static uint64_t snap_take(const tex_t *t) {
+     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];   // after the frame's work and the slot's last blit to the screen
+     [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+     [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy
+-    [ce endEncoding]; [cb endCommandBuffer];
++    [ce endEncoding];
++    if (fg_on()) {
++        int pk = (k + g_snap_n - 1) % g_snap_n;
++        g_snap[k].seq = ++g_fg_seq;
++        fg_snap_encode(cb, k, pk, fg_at_half_rate(period) ? 1.0 / 30.0 : 0);
++    }
++    [cb endCommandBuffer];
+     uint64_t v = ++g_snap_v;
+     if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's work (see above)
+         if (on_sub_thread()) rec_publish();   // what the submitting thread recorded outside a submission goes first
+@@ -17736,11 +17784,24 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+     tex_t snap; uint64_t ss = 0; int slot = 0;
+     if (!ev_val && mtl_snap_on()) {
+         slot = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
+-        if ((ss = snap_take(t))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; }
++        if ((ss = snap_take(t, period))) { memset(&snap, 0, sizeof snap); snap.magic = MAGIC('T', 'E', 'X', 0); snap.serial = ss; t = &snap; }
+     }
+     if (t->serial < EXT_SERIAL) mtl_tex_pin(t->serial);   // an external texture is the present path's until mtl_ext_tex_release, which waits for its presents (the unpins find no pin)
+     pthread_mutex_lock(&g_pq_mu);
+-    while (g_pq_in - g_pq_done >= PQ) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // Wait only when the queue is full; normally AcquireTexture blocks first
++    // Keep the real frame's ticket as the guest-visible fence. The midpoint
++    // has its own allocator and is discarded first if the link falls behind.
++    int pair = ss && g_snap[slot].gen_ok && g_dm_present_link && !g_rescue_mode;
++    while (g_pq_in - g_pq_done + pair >= PQ) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
++    if (pair) {
++        pq_item *mid = &g_pq[g_pq_in % PQ];
++        *mid = (pq_item){*t, 1.0/60, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, g_snap[slot].ev};
++        mid->t.serial = g_snap[slot].gen_serial;
++        if (crop) memcpy(mid->crop, crop, sizeof mid->crop);
++        ++g_pq_in;
++        period = 1.0/60;
++        static uint64_t pairs;
++        if (++pairs % 150 == 0) MLOG("frame generation: %llu midpoint frames queued", (unsigned long long)pairs);
++    }   // Wait only when the queue is full; normally AcquireTexture blocks first
+     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0};
+     if (crop) memcpy(it->crop, crop, sizeof it->crop);   // The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
+     uint64_t tk = ++g_pq_in;
+diff --git a/dm/host/front_mac.m b/dm/host/front_mac.m
+index 76a50b32d55bebffda8cc957ed3271de970a783b..cd37cc7e78cc32269db39040e1a585f4ad20d663 100644
+--- a/dm/host/front_mac.m
++++ b/dm/host/front_mac.m
+@@ -13,6 +13,7 @@
+ #import <Cocoa/Cocoa.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
+ #import <GameController/GameController.h>
+ #include "dm.h"
+ #include "dm_input.h"
+@@ -29,7 +30,12 @@
+ #include "desktop_input.h"
+ #include <sys/stat.h>
+
++#ifndef DM_GAME_PRESENT_UPSCALE
++#define DM_GAME_PRESENT_UPSCALE "off"
++#endif
++
+ static CAMetalLayer *g_layer;
++static int g_metalfx_4k;   // fixed for the lifetime of the window
+ static uint64_t g_btn;
+ static key_state g_key_state;
+ static int g_input_on = 1;   // main thread: the game window is key, so its keyboard, mouse and controllers reach the game (input_release / input_resume)
+@@ -84,11 +90,11 @@ static CGError screen_set_mode(CGDirectDisplayID id, CGDisplayModeRef m) {   //
+     CGDisplayModeRelease(g_match_orig); g_match_orig = NULL;
+ }
+ static void screen_match_apply(void) {   // main thread: on a new frame rate, on entering and leaving fullscreen and on a move to another screen
+-    static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = e && !strcmp(e, "0"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
++    static int off = -1; if (off < 0) { const char *e = getenv("DM_SCREEN_MATCH"); off = !e || strcmp(e, "1"); if (off) LOG("front end: the screen keeps its refresh rate in fullscreen too (DM_SCREEN_MATCH=0)"); }
+     NSScreen *scr = g_win.screen; int want = g_match_want, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
+     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id);
+-    if (off || !full || want <= 0 || !scr) return;
++    if (off || g_metalfx_4k || !full || want <= 0 || !scr) return;
+     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(id);
+     if (!cur) return;
+     double hz = mode_hz(cur);
+@@ -127,89 +133,63 @@ void front_screen_match(int fps) {
+     if (!g_layer || g_match_want == fps) return;   // no window (a windowless run's main thread runs the guest), or the rate as before
+     g_match_want = fps; dispatch_async(dispatch_get_main_queue(), ^{ screen_match_apply(); });
+ }
+-// Public relative mouse capture keeps physical motion from crossing display boundaries. Absolute touch mode
+-// integrates the same deltas into a pointer clamped to the content view; camera mode holds it at the centre.
++// Follow nxnative's mouse-stick proposal (issue #2346, SanteeMarcel's 0637a9c):
++// only camera mode captures, a click starts it, and focus loss releases it.
+ static desktop_input g_desktop;
+ static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
+ static home_quit g_hq;   // the Home button's hold and quit prompt (home_quit.h): while the prompt is open the controllers' input goes to it, not to the game
+-static int g_mouse_lock, g_mouse_hidden, g_capture_requested = 1, g_capture_enabled = 1;
+-static NSPoint g_capture_pointer;
++static int g_mouse_lock, g_capture_enabled = 1;
+ static NSTimer *g_mouse_camera_timer;
+ static double g_mouse_camera_time;
+ static NSString *g_desktop_path;
+ static void push(void);
+-static void mouse_warp(NSPoint point) {
+-    // AppKit global points have a bottom-left origin; Quartz global points have a
+-    // top-left origin on the main display. Never use physical pixel height here:
+-    // Retina scaling and screens above/left of the main display change it.
+-    NSScreen *primary = NSScreen.screens.firstObject;
+-    for (NSScreen *screen in NSScreen.screens)
+-        if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == CGMainDisplayID()) primary = screen;
+-    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+-    CGWarpMouseCursorPosition(CGPointMake(point.x - NSMinX(primary.frame) + bounds.origin.x,
+-                                         NSMaxY(primary.frame) - point.y + bounds.origin.y));
+-}
+-static NSRect mouse_content_rect(void) {
+-    return [g_win convertRectToScreen:[g_win.contentView convertRect:g_win.contentView.bounds toView:nil]];
+-}
+-static NSPoint mouse_inside(NSPoint p) {
+-    NSRect r = mouse_content_rect();
+-    return NSMakePoint(fmin(fmax(p.x, NSMinX(r) + 1), NSMaxX(r) - 1), fmin(fmax(p.y, NSMinY(r) + 1), NSMaxY(r) - 1));
++static void touchpad_release(void);
++static int g_mouse_down;
++static int mouse_camera_capture_enabled(void) {
++    return g_capture_enabled && g_desktop.enabled && g_desktop.look;
++}
++static int mouse_input_active(void) {
++    return g_input_on && g_win.isKeyWindow && NSApp.isActive && !g_win.miniaturized && !NSApp.modalWindow
++        && !cp_blocks_input(g_cp.phase) && !hq_blocks_input(g_hq.phase);
+ }
+ static void mouse_capture_end(void) {
+-    if (g_mouse_lock) CGAssociateMouseAndMouseCursorPosition(true);
+-    if (g_mouse_hidden) { [NSCursor unhide]; g_mouse_hidden = 0; }
+-    if (g_mouse_camera_timer) { [g_mouse_camera_timer invalidate]; g_mouse_camera_timer = nil; }
++    if (!g_mouse_lock) return;
++    CGAssociateMouseAndMouseCursorPosition(true);
++    [NSCursor unhide];
++    [g_mouse_camera_timer invalidate];
++    g_mouse_camera_timer = nil;
+     g_mouse_lock = 0;
+-    g_desktop.dx = g_desktop.dy = g_desktop.rx = g_desktop.ry = 0;
+-}
+-static void mouse_confinement_apply(void) {
+-    if (!g_win) return;
+-    int camera = g_desktop.enabled && g_desktop.look;
+-    int on = g_capture_enabled && g_capture_requested && g_input_on && g_win.isKeyWindow && NSApp.isActive
+-        && !g_win.miniaturized && !NSApp.modalWindow && !cp_blocks_input(g_cp.phase) && !hq_blocks_input(g_hq.phase);
+-    if (!on) { if (g_mouse_lock) { mouse_capture_end(); push(); LOG("front end: mouse capture released"); } return; }
+-    if (!g_mouse_lock) {
+-        CGError error = CGAssociateMouseAndMouseCursorPosition(false);
+-        if (error != kCGErrorSuccess) { LOG("[RED] front end: mouse capture failed (%d)", error); return; }
+-        g_mouse_lock = 1;
+-        g_capture_pointer = mouse_inside(NSEvent.mouseLocation);
+-        LOG("front end: mouse captured (%s); Escape or F8 releases it", camera ? "relative camera" : "confined touch pointer");
+-    }
+-    if (camera) {
+-        NSRect r = mouse_content_rect();
+-        g_capture_pointer = NSMakePoint(NSMidX(r), NSMidY(r));
+-        if (!g_mouse_hidden) { [NSCursor hide]; g_mouse_hidden = 1; }
+-        if (!g_mouse_camera_timer) {
+-            g_mouse_camera_time = NSProcessInfo.processInfo.systemUptime;
+-            g_mouse_camera_timer = [NSTimer timerWithTimeInterval:1.0 / 120 repeats:YES block:^(NSTimer *timer) {
+-                (void)timer;
+-                double time = NSProcessInfo.processInfo.systemUptime, dt = time - g_mouse_camera_time;
+-                g_mouse_camera_time = time;
+-                desktop_camera_tick(&g_desktop, dt);
+-                push();
+-            }];
+-            [NSRunLoop.mainRunLoop addTimer:g_mouse_camera_timer forMode:NSRunLoopCommonModes];
+-        }
+-    } else g_capture_pointer = mouse_inside(g_capture_pointer);
+-    mouse_warp(g_capture_pointer);
++    g_desktop.dx = g_desktop.dy = g_desktop.rx = g_desktop.ry = g_desktop.quiet = 0;
++    for (int code = DESKTOP_MOUSE_LEFT; code <= DESKTOP_MOUSE_MIDDLE; code++) g_desktop.down[code] = 0;
++    push();
++    LOG("front end: mouse capture released");
++}
++static void mouse_capture_begin(void) {
++    if (g_mouse_lock || !mouse_camera_capture_enabled() || !mouse_input_active()) return;
++    CGError error = CGAssociateMouseAndMouseCursorPosition(false);
++    if (error != kCGErrorSuccess) { LOG("[RED] front end: mouse capture failed (%d)", error); return; }
++    [NSCursor hide];
++    g_mouse_lock = 1;
++    g_mouse_camera_time = NSProcessInfo.processInfo.systemUptime;
++    g_mouse_camera_timer = [NSTimer timerWithTimeInterval:1.0 / 120 repeats:YES block:^(NSTimer *timer) {
++        (void)timer;
++        double time = NSProcessInfo.processInfo.systemUptime, dt = time - g_mouse_camera_time;
++        g_mouse_camera_time = time;
++        desktop_camera_tick(&g_desktop, dt);
++        push();
++    }];
++    [NSRunLoop.mainRunLoop addTimer:g_mouse_camera_timer forMode:NSRunLoopCommonModes];
++    LOG("front end: mouse captured by click (relative camera); Escape or F8 releases it");
+ }
+ static void mouse_capture_motion(NSEvent *event) {
+-    if (!g_mouse_lock || !g_input_on || (event.window && event.window != g_win)) return;
++    if (!g_mouse_lock || !mouse_input_active() || (event.window && event.window != g_win)) return;
+     if (!isfinite(event.deltaX) || !isfinite(event.deltaY)) return;
+-    if (g_desktop.enabled && g_desktop.look) {
+-        g_desktop.dx += event.deltaX; g_desktop.dy += event.deltaY;
+-    } else {
+-        g_capture_pointer = mouse_inside(NSMakePoint(g_capture_pointer.x + event.deltaX, g_capture_pointer.y - event.deltaY));
+-        mouse_warp(g_capture_pointer);
+-    }
++    g_desktop.dx += event.deltaX;
++    g_desktop.dy += event.deltaY;
+ }
+ static int desktop_mouse_button(int code, int down) {
+-    if (!g_input_on || !g_desktop.enabled) return 0;
+-    if (down && g_capture_enabled && !g_capture_requested) {
+-        g_capture_requested = 1; mouse_confinement_apply();
+-        if (g_mouse_lock && g_desktop.look) return 1;   // the click that recaptures does not attack
+-    }
++    if (!mouse_input_active() || !g_desktop.enabled) return 0;
++    if (mouse_camera_capture_enabled() && !g_mouse_lock) return 1;
+     if (!desktop_mouse_bound(&g_desktop, code)) return 0;
+     g_desktop.down[code] = down;
+     push();
+@@ -235,8 +215,7 @@ static void desktop_configure(void) {
+     return [NSBundle.mainBundle localizedStringForKey:text value:text table:@"Launcher"];
+ }
+ static void desktop_show_help(void) {
+-    int capture = g_capture_requested;
+-    g_capture_requested = 0; mouse_confinement_apply(); desktop_release(&g_desktop); push();
++    mouse_capture_end(); desktop_release(&g_desktop); push();
+     NSMutableArray *rows = [NSMutableArray array];
+     NSMutableDictionary *labels = [NSMutableDictionary dictionary];
+     NSString *text = g_desktop_path ? [NSString stringWithContentsOfFile:g_desktop_path encoding:NSUTF8StringEncoding error:nil] : nil;
+@@ -258,28 +237,35 @@ static void desktop_show_help(void) {
+         }
+     }
+     [rows addObject:@""];
+-    [rows addObject:desktop_text(@"Escape or F8 releases the mouse. Click the game to capture it again. F1 shows the controls while playing.")];
++    if (mouse_camera_capture_enabled())
++        [rows addObject:desktop_text(@"Click the game to capture the camera. Escape, F8 or switching windows releases it.")];
+     NSAlert *alert = [NSAlert new]; alert.messageText = desktop_text(@"Keyboard and mouse controls");
+     alert.informativeText = [rows componentsJoinedByString:@"\n"];
+     [alert addButtonWithTitle:desktop_text(@"Back to game")];
+     [alert runModal];
+-    g_capture_requested = capture; mouse_confinement_apply();
+ }
+ // The pointer hides on game input while it is over the picture of the active game window (issue #675): AppKit shows it again when the mouse moves, input_release when
+ // the window loses focus. The title bar, other windows and other apps keep theirs; the mouse is the touch screen (DmGameView), and moving it shows the pointer
+ void front_game_input(void) {
+-    if (!g_win.isKeyWindow || !NSApp.isActive) return;
++    if (!g_win.isKeyWindow || !NSApp.isActive || mouse_camera_capture_enabled()) return;
+     NSView *v = g_win.contentView;
+     if (NSPointInRect([v convertPoint:g_win.mouseLocationOutsideOfEventStream fromView:nil], v.bounds)) [NSCursor setHiddenUntilMouseMoves:YES];
+ }
+ // Keyboard: each key holds one function of the key map (input_map.h; DM_KEYMAP changes it), the held functions make the buttons and both sticks
+ static key_map g_keys;
+ static uint32_t g_held_fn;   // bit f: a key holding function f is down
++static uint64_t g_touchpad_buttons;
++static int32_t g_touchpad_axes[4];
++static void touchpad_push(uint64_t b, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
++    int32_t a[] = {lx,ly,rx,ry};
++    for(int i=0;i<4;i++) if(abs(g_touchpad_axes[i])>abs(a[i])) a[i]=g_touchpad_axes[i];
++    dm_input_set(b|g_touchpad_buttons,a[0],a[1],a[2],a[3]);
++}
+ static void push(void) {
+-    if (g_desktop.enabled) { int32_t axes[4]; uint64_t buttons = desktop_sample(&g_desktop, axes); dm_input_set(buttons, axes[0], axes[1], axes[2], axes[3]); return; }
++    if (g_desktop.enabled) { int32_t axes[4]; uint64_t buttons = desktop_sample(&g_desktop, axes); touchpad_push(buttons, axes[0], axes[1], axes[2], axes[3]); return; }
+     uint32_t h = g_held_fn;
+     #define D(f) ((int32_t)(h >> (f) & 1))
+-    dm_input_set(g_btn, (D(IM_LRIGHT) - D(IM_LLEFT)) * 32767, (D(IM_LUP) - D(IM_LDOWN)) * 32767, (D(IM_RRIGHT) - D(IM_RLEFT)) * 32767, (D(IM_RUP) - D(IM_RDOWN)) * 32767);
++    touchpad_push(g_btn, (D(IM_LRIGHT) - D(IM_LLEFT)) * 32767, (D(IM_LUP) - D(IM_LDOWN)) * 32767, (D(IM_RRIGHT) - D(IM_RLEFT)) * 32767, (D(IM_RUP) - D(IM_RDOWN)) * 32767);
+     #undef D
+ }
+ // fn held with a letter: the arrow and function keys carry the same modifier flag, so the key must be a letter for this to be a Globe shortcut
+@@ -297,8 +283,8 @@ static void on_key(NSEvent *e, int down) {
+     }
+     unsigned short c = e.keyCode;
+     if (c == 122) { if (down) desktop_show_help(); return; }
+-    if (c == 100) { if (down) { g_capture_requested = !g_capture_requested; mouse_confinement_apply(); } return; }
+-    if (down && c == 53) { g_capture_requested = 0; mouse_confinement_apply(); }
++    if (c == 100) { if (down) mouse_capture_end(); return; }
++    if (down && c == 53 && g_mouse_lock) { mouse_capture_end(); return; }
+     if (g_desktop.enabled) {
+         if (c < 128) g_desktop.down[c] = down;
+         if (down) front_game_input();
+@@ -327,6 +313,7 @@ static void input_release(void) {
+     [NSCursor setHiddenUntilMouseMoves:NO];
+     display_awake(0);
+     g_input_on = 0;
++    touchpad_release();
+     desktop_release(&g_desktop);
+     mouse_capture_end();
+     key_state_clear(&g_key_state); g_btn = 0; g_held_fn = 0; push();
+@@ -337,7 +324,6 @@ static void input_resume(void) {
+     display_awake(1);
+     g_input_on = 1;
+     front_controllers_window(1);
+-    mouse_confinement_apply();
+ }
+
+ // Quit with the Home button (home_quit.h, LNPANDY/NX2Apple#336): held for 2 s it opens the prompt (home_quit_mac.h) over the game's view, A quits through the same path as ⌘Q
+@@ -412,9 +398,7 @@ static void hq_show_menu(GCController *holder) {
+     g_hq_menu = v; g_hq_menu_sel = g_hq.sel;
+ }
+ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
+-    mouse_confinement_apply();
+-    if (hq_blocks_input(now)) { desktop_release(&g_desktop); push(); }
+-    mouse_confinement_apply();
++    if (hq_blocks_input(now)) { touchpad_release(); mouse_capture_end(); desktop_release(&g_desktop); push(); }
+     if (was == HQ_HOLDING) hq_hide_hold();
+     NSView *cv = g_win.contentView;
+     switch (now) {
+@@ -641,7 +625,6 @@ int front_cp_poll(void) {
+         g_cp_ok = g_cp.ok; dispatch_semaphore_signal(g_cp_done);
+         ph = cp_step(&g_cp, joined, 0, a, b, 0, 0);   // nothing held: the game has its input at once
+     }
+-    if (was != ph) mouse_confinement_apply();
+     if (ph == CP_IDLE) { front_controllers_applet(0); return 0; }   // each controller read as it is now
+     return 1;
+ }
+@@ -657,7 +640,7 @@ int front_ctrl_support(int min, int max) {
+         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
+         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, front_controllers_waiting());
+         cp_show(); front_cp_poll();
+-        mouse_confinement_apply();
++        if (cp_blocks_input(g_cp.phase)) { touchpad_release(); mouse_capture_end(); }
+     });
+     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+     return g_cp_ok;
+@@ -667,15 +650,36 @@ int front_ctrl_support(int min, int max) {
+ // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
+ static _Atomic double g_picture_aspect = 16.0 / 9.0;
+ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
++#include "front_mac_touchpad.h"
++static BOOL g_gear_click;
+ @interface DmGameView : NSView @end
+ @implementation DmGameView
+ - (void)showDesktopHelp:(id)sender { (void)sender; desktop_show_help(); }
+-- (void)toggleMouseCapture:(id)sender { (void)sender; g_capture_requested = !g_capture_requested; mouse_confinement_apply(); }
+-- (void)mouseDown:(NSEvent *)e { if (!desktop_mouse_button(DESKTOP_MOUSE_LEFT, 1)) [self mouseDragged:e]; }
++- (void)releaseMouseCapture:(id)sender { (void)sender; mouse_capture_end(); }
++- (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return mouse_camera_capture_enabled(); }
++- (void)mouseDown:(NSEvent *)e {
++    NSPoint where = [self convertPoint:e.locationInWindow fromView:nil];
++    if (g_touchpad_view && ([g_touchpad_view hitControl:where] == TP_GEAR || g_touchpad_view.settingsOpen)) {
++        g_gear_click = YES;
++        mouse_capture_end();
++        if ([g_touchpad_view hitControl:where]==TP_GEAR) g_touchpad_view.settingsOpen = !g_touchpad_view.settingsOpen;
++        else if (![g_touchpad_view performSettingAt:where]) g_touchpad_view.settingsOpen = NO;
++        touchpad_release();
++        [g_touchpad_view setNeedsDisplay:YES];
++        return;
++    }
++    g_gear_click = NO;
++    if (mouse_camera_capture_enabled() && !g_mouse_lock) {
++        mouse_capture_begin();   // the click that takes capture does not throw or attack
++        return;
++    }
++    if (!desktop_mouse_button(DESKTOP_MOUSE_LEFT, 1)) [self mouseDragged:e];
++}
+ - (void)mouseDragged:(NSEvent *)e {
+-    if (!g_input_on) return;
++    if (g_gear_click) return;
++    if (!mouse_input_active() || mouse_camera_capture_enabled()) return;
+     if (g_desktop.enabled && (!g_desktop.touch || desktop_mouse_bound(&g_desktop, DESKTOP_MOUSE_LEFT))) return;
+-    NSPoint p = g_mouse_lock ? [self convertPoint:[g_win convertPointFromScreen:g_capture_pointer] fromView:nil] : [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
++    NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
+     double w = b.width, h = b.height;
+     if (w <= 0 || h <= 0) return;
+     double a = g_picture_aspect; if (w / h > a) w = h * a; else h = w / a;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
+@@ -683,7 +687,7 @@ - (void)mouseDragged:(NSEvent *)e {
+     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
+     front_controllers_mouse(&t);
+ }
+-- (void)mouseUp:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_LEFT, 0); front_controllers_mouse(NULL); }
++- (void)mouseUp:(NSEvent *)e { if (g_gear_click) {g_gear_click=NO; return;} (void)e; desktop_mouse_button(DESKTOP_MOUSE_LEFT, 0); front_controllers_mouse(NULL); }
+ - (void)rightMouseDown:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 1); }
+ - (void)rightMouseUp:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 0); }
+ - (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_button(DESKTOP_MOUSE_MIDDLE, 1); }
+@@ -693,10 +697,19 @@ - (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_butto
+ - (void)fitDrawable {
+     CAMetalLayer *l = (CAMetalLayer *)self.layer; if (![l isKindOfClass:CAMetalLayer.class] || !self.window) return;
+     l.contentsScale = self.window.backingScaleFactor;
+-    NSSize px = [self convertSizeToBacking:self.bounds.size]; if (px.width < 1 || px.height < 1 || CGSizeEqualToSize(l.drawableSize, px)) return;
++    NSSize px = [self convertSizeToBacking:self.bounds.size];
++    if (px.width < 1 || px.height < 1) return;
++    if (g_metalfx_4k) {
++        // Give a 16:9 game a UHD rectangle even in a wider or taller window.
++        // The renderer fits the game into the drawable with the usual letterboxing.
++        double scale = fmax(3840.0 / px.width, 2160.0 / px.height);
++        scale = fmin(scale, 8192.0 / fmax(px.width, px.height));
++        px = NSMakeSize(fmax(1, round(px.width * scale)), fmax(1, round(px.height * scale)));
++    }
++    if (CGSizeEqualToSize(l.drawableSize, px)) return;
+     l.drawableSize = px; LOG("front end: drawable %.0fx%.0f", px.width, px.height);
+ }
+-- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self fitDrawable]; mouse_confinement_apply(); }
++- (void)setFrameSize:(NSSize)s { [super setFrameSize:s]; [self fitDrawable]; }
+ - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self fitDrawable]; }
+ @end
+
+@@ -1587,12 +1600,20 @@ void front_run(void (*guest)(void)) {
+         v.wantsLayer = YES;
+         g_layer = [CAMetalLayer layer];
+         g_layer.device = MTLCreateSystemDefaultDevice();
++        const char *upscale = getenv("DM_PRESENT_UPSCALE") ?: DM_GAME_PRESENT_UPSCALE;
++        if (upscale && !strcmp(upscale, "metalfx4k")) {
++            g_metalfx_4k = [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_layer.device];
++            // The existing NVN present path encodes the scaler into the UHD drawable.
++            setenv("DM_PRESENT_UPSCALE", g_metalfx_4k ? "metalfx" : "off", 1);
++            LOG("front end: 4K MetalFX %s", g_metalfx_4k ? "enabled" : "unavailable on this GPU");
++        }
+         g_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+         g_layer.contentsScale = win.backingScaleFactor;
+         // Apple's HUD over the game (frame rate, frame and GPU time, memory): front_hud_env turns it on before the first device. The layer's developerHUDProperties
+         // stay unset: mode=default forces this layer's HUD on, so the Metal HUD menu's Hide HUD left it on screen
+         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
+         v.layer = g_layer; [(DmGameView *)v fitDrawable];
++        touchpad_attach(v);
+         [win center];
+         // DM_SCREEN=<NSScreenNumber>: the launcher's display. Moved before the window is shown and before any fullscreen request, so DM_FULLSCREEN enters fullscreen there
+         const char *want_scr = getenv("DM_SCREEN");
+@@ -1625,7 +1646,7 @@ void front_run(void (*guest)(void)) {
+         [[bar addItemWithTitle:@"" action:nil keyEquivalent:@""] setSubmenu:app];
+         [app addItemWithTitle:[@"Quit " stringByAppendingString:@(dm_profile()->name)] action:@selector(terminate:) keyEquivalent:@"q"];
+         [app addItemWithTitle:desktop_text(@"Keyboard and mouse controls") action:@selector(showDesktopHelp:) keyEquivalent:@"?"].target = v;
+-        [app addItemWithTitle:desktop_text(@"Capture / release mouse") action:@selector(toggleMouseCapture:) keyEquivalent:@""].target = v;
++        [app addItemWithTitle:desktop_text(@"Release mouse") action:@selector(releaseMouseCapture:) keyEquivalent:@""].target = v;
+         // Cheats (hle_cheats.c): the rows rebuild on every open through the delegate, the same rows the file reload changes
+         g_cheats_menu = [DmCheatsMenuDelegate new];
+         NSMenu *cm = [[NSMenu alloc] initWithTitle:@"Cheats"];
+@@ -1722,12 +1743,10 @@ void front_run(void (*guest)(void)) {
+         [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); }];
+         // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
+         // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
+-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_fullscreen = 1; g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); mouse_confinement_apply(); }];
+-        [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_confinement_apply(); }];
+-        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_confinement_apply(); }];
+-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_confinement_apply(); }];
++        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_fullscreen = 1; g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
++        [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_capture_end(); }];
+         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged handler:^NSEvent *(NSEvent *e) { mouse_capture_motion(e); return e; }];
+-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); mouse_confinement_apply(); }];
++        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; screen_match_apply(); }];
+         // DM_FOCUS_KEEP=1 (scripts/regress.py): the game stays in focus while its window is up, whichever app is active. Tears of the Kingdom stops presenting out of focus, so
+         // another app taking the key window during an unattended run read as a hang (no frame after the last focus change)
+         static int keep = -1; if (keep < 0) keep = !getenv("DM_FOCUS_KEEP") || atoi(getenv("DM_FOCUS_KEEP"));
+@@ -1736,7 +1755,6 @@ void front_run(void (*guest)(void)) {
+         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
+         [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_gfx_suspend(0); dm_audio_suspend(0); dm_focus_set(2); }];
+         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
+-        mouse_confinement_apply();
+         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)
+         static guest_arg ga; ga.fn = guest;
+         pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64u << 20);
+@@ -1814,7 +1832,6 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
+             info = [info stringByAppendingFormat:@"\nAt least %d characters are needed here.", min_chars];
+         }
+         front_controllers_modal(0);
+-        mouse_confinement_apply();
+     });
+     if (!r) return 0;
+     (void)max_chars;                              // Truncation is done uniformly in hle_swkbd.c in UTF-16 units
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 96e2f8b6dda9924de2a86cb639985b36a90f02ae..a17951e8d37e25b1f38df4d9844f79a147b3661b 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -1,3 +1,8 @@
++#include <stdint.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++extern void dm_mac_swipe_sample(uint64_t, int32_t *, int32_t *, uint64_t *);
++#endif
+ // nn::hid (controller): on the real device shared memory is read through the hid service; the host takes the current state written by the front end (Mac keyboard / controller, iOS virtual gamepad / controller).
+ // Generic, game-independent version: player 1 is always connected, as the handheld controller (Npad id 0x20) with DM_OPMODE=0 (handheld), otherwise as the 1P full-key controller (id 0);
+ // players 2..8 are full-key controllers on No2..No8 (ids 1..7), in either mode. A controller on No1..No8 is shown as a dual Joy-Con pair instead when the game supports JoyDual but not
+@@ -100,6 +105,12 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t
+     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
+     shake_note(p);
+ }
++#if defined(__APPLE__) && TARGET_OS_OSX
++int dm_mac_focus_held(void);
++int dm_mac_focus_held(void) {
++    return !!((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_ZL);
++}
++#endif
+ static int32_t pick(int32_t a, int32_t b);
+ static int32_t ax(uint64_t v, int i);
+ void dm_input_hold(int on) {
+@@ -625,6 +636,14 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
+         keys_sync();   // DM_KEYS frame steps due in this frame, before the read
+         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
+         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
++#if defined(__APPLE__) && TARGET_OS_OSX
++        {
++            int32_t x, y;
++            dm_mac_swipe_sample(dm_guest_frame(), &x, &y, &b);
++            a[2] = pick(a[2], x);
++            a[3] = pick(a[3], y);
++        }
++#endif
+     }
+     for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
+         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
+diff --git a/dm/mac/pack_app.py b/dm/mac/pack_app.py
+index 2e3c0461be38ec5380081e71044c9eba757c6e24..6fe0584634e484fa27745e8d2808b69f63bb4a6c 100755
+--- a/dm/mac/pack_app.py
++++ b/dm/mac/pack_app.py
+@@ -167,6 +167,21 @@ def info_plist(a, minos, icon):
+     return p
+
+
++def host_revision_sources():
++    base = HERE.parent
++    return [base / name for name in ('host/front_mac.m', 'host/front_mac_touchpad.h',
++                                    'host/front_mac_touchpad_layout.h', 'games/settings.tsv')]
++
++
++def host_revision():
++    # This local front end is rebuilt separately from the upstream shader chain.
++    value = hashlib.sha256()
++    for source in host_revision_sources():
++        value.update(source.relative_to(HERE.parent).as_posix().encode() + b'\0')
++        value.update(source.read_bytes())
++    return value.hexdigest()[:12]
++
++
+ def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; None outside a checkout
+     repo = HERE.parent.parent
+     try:
+@@ -433,6 +448,7 @@ def pack(a):
+     info['DMModuleFiles'] = [p.name for p in mods]
+     commit = source_commit()
+     if commit: info['DMCommit'] = commit
++    info['DMHostRevision'] = host_revision()
+     if msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries (a Vulkan or GL game's vk / gl has none)
+     if cloudkit:
+         info['DMCloudSaveContainer'] = cloudkit[0]['DMCloudSaveContainer']
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..79abd016d9788ac424125f48e3f555d435f37f3c
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -0,0 +1,248 @@
++// ---------- Frame generation (DM_FRAMEGEN) ----------
++// A game held at 30 fps on a 60 Hz display link shows each frame for two ticks. With DM_FRAMEGEN=1 (the launcher's Frame generation, offered with the 30 fps frame rate) the
++// second tick shows a frame of its own: between each present snapshot and the previous one, the host synthesizes the halfway picture into the snapshot slot's gen texture on
++// g_q4 (in the same command buffer as the snapshot copy) via fgwarp.metal (5-level quarter-res luma pyramid, coarse-to-fine block matching with still-HUD pinning, 2x2 motion
++// selection, 3-frame pixel-still HUD preservation, and Catmull-Rom bidirectional warp with newer-frame fine-detail transfer). The display link shows the generated frame on the
++// present's first tick and the present's own picture half the hold later (g_fg_owe). Present snapshots are turned on automatically with a ring of at least 3, and each slot is
++// freed once the present after its own has been taken (snap_slot_free).
++//
++// Included by nvn_mtl.m right after g_snap[] declarations and before snap_take.
++
++static int g_fg_mode = -1;
++static int fg_on(void) {
++    if (g_fg_mode >= 0) return g_fg_mode;
++    const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
++    int sup = g_q4 != nil;
++    [[NSUserDefaults standardUserDefaults] setBool:!sup forKey:@"dm.framegen.unsupported"];
++    if (v && !sup) {
++        MLOG("[RED] frame generation (DM_FRAMEGEN): this GPU lacks Metal 4; frames are shown as the game draws them");
++        v = 0;
++    } else if (v) {
++        MLOG("frame generation (DM_FRAMEGEN=1): synthesizes a halfway frame between each two 30 fps presents on the display link");
++    }
++    return g_fg_mode = v;
++}
++
++// Formats compute shaders can write directly (shader write; sRGB swapchains are normalized to their non-sRGB storage format in snap_take via present_raw_src).
++static int fg_write_fmt(MTLPixelFormat f) {
++    return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA16Float ||
++           f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm || f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA32Float;
++}
++
++// Optional fixed scale factor (0.5..1.0) applied to snapshot and generated picture size (0 = use shown size).
++static double fg_fixed_scale(void) {
++    static double v = -1; if (v >= 0) return v;
++    const char *e = getenv("DM_FRAMEGEN_SCALE"); double x = e && *e ? atof(e) : 0;
++    v = !(e && *e) ? 0 : (x >= 0.5 && x <= 1.0 ? x : 1.0);
++    if (e && *e && v != x) MLOG("[RED] DM_FRAMEGEN_SCALE=%s: 0.5 to 1; using %.2f", e, v);
++    if (v) MLOG("frame generation: snapshot and generated frames scaled to %.2f of shown size (DM_FRAMEGEN_SCALE)", v);
++    return v;
++}
++
++// Timing and statistics state
++static id<MTL4CounterHeap> g_fg_heap;
++static id<MTLBuffer> g_fg_tsbuf;   // 8 bytes: 4-byte copy around timestamp writes (a timestamp in an empty encoder reads 0)
++static double g_fg_gpu_last;
++static uint64_t g_fg_seq;
++static int g_fg_warm;
++static uint64_t g_fg_made, g_fg_resets;
++
++static void fg_ensure_heap(void) {
++    if (g_fg_heap) return;
++    NSError *err = nil;
++    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
++    hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2 * SNAP_MAX;
++    g_fg_heap = [g_dev newCounterHeapWithDescriptor:hd error:&err];
++    g_fg_tsbuf = [g_dev newBufferWithLength:8 options:MTLResourceStorageModePrivate];
++    if (g_fg_tsbuf) snap_res_add(g_fg_tsbuf);
++    if (!g_fg_heap || !g_fg_tsbuf) {
++        MLOG("frame generation: no timestamp heap (%s): GPU time not logged", err.description.UTF8String);
++        g_fg_heap = nil;
++    }
++}
++
++static void fg_gpu_note(double s, NSUInteger w, NSUInteger h) {
++    g_fg_gpu_last = s;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static double v[600]; static int n;
++    if (!(s > 0 && s < 1)) return;
++    pthread_mutex_lock(&mu);
++    v[n++] = s * 1e3;
++    if (n == 600) {
++        for (int i = 1; i < 600; i++) { double x = v[i]; int j = i - 1; while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; } v[j + 1] = x; }
++        MLOG("frame generation: GPU time over 600 generated frames: p50 %.3f ms, p95 %.3f ms, max %.3f ms (%lux%lu)", v[299], v[569], v[599], (unsigned long)w, (unsigned long)h);
++        n = 0;
++    }
++    pthread_mutex_unlock(&mu);
++}
++
++// ---------- Shown-size snapshot downscaler ----------
++// ---------- Host-side Catmull-Rom + detail-transfer frame synthesizer (fgwarp.metal) ----------
++typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx, gy; } fgw_params;
++enum { FGW_LUMA0, FGW_DOWN2, FGW_SEARCH, FGW_MEDIAN, FGW_CONF, FGW_PIN, FGW_PICK, FGW_INTERP };
++static id<MTLComputePipelineState> g_fgw_ps[8]; static id<MTL4ArgumentTable> g_fgw_args; static int g_fgw_ok = -1;
++static NSUInteger g_fgw_key[3], g_fgw_lw[FGW_LEVELS], g_fgw_lh[FGW_LEVELS];
++static id<MTLTexture> g_fgw_mv[FGW_LEVELS], g_fgw_mvt, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, g_fgw_msel;
++static id<MTLBuffer> g_fgw_params[SNAP_MAX];   // per ring slot: 8 fgw_params structs (zero CPU/GPU race)
++
++static int fgw_init(void) {
++    if (g_fgw_ok >= 0) return g_fgw_ok;
++    NSError *err = nil; id<MTLLibrary> lib = host_lib("fgwarp", &err);
++    static const char *const fn[8] = {"fgw_luma0", "fgw_down2", "fgw_search", "fgw_median", "fgw_conf", "fgw_pin", "fgw_pick", "fgw_interp"};
++    for (int i = 0; i < 8; i++) {
++        id<MTLFunction> f = lib ? [lib newFunctionWithName:@(fn[i])] : nil;
++        g_fgw_ps[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&err] : nil;
++        if (!g_fgw_ps[i]) { MLOG("[RED] frame generation: no %s pipeline (%s)", fn[i], err.description.UTF8String); return g_fgw_ok = 0; }
++    }
++    MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 5; ad.maxBufferBindCount = 1;
++    g_fgw_args = [g_dev newArgumentTableWithDescriptor:ad error:&err];
++    if (!g_fgw_args) { MLOG("[RED] frame generation: no argument table (%s)", err.description.UTF8String); return g_fgw_ok = 0; }
++    __unsafe_unretained id<MTLAllocation> added[SNAP_MAX];
++    for (int i = 0; i < SNAP_MAX; i++) {
++        g_fgw_params[i] = [g_dev newBufferWithLength:sizeof(fgw_params) * 8 options:MTLResourceStorageModeShared];
++        if (!g_fgw_params[i]) { RED_ONCE(185, "frame generation: no parameter buffer"); return g_fgw_ok = 0; }
++        added[i] = g_fgw_params[i];
++    }
++    snap_res_add_many(added, SNAP_MAX);
++    fg_ensure_heap();
++    return g_fgw_ok = 1;
++}
++
++static id<MTLTexture> fgw_tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    return [g_dev newTextureWithDescriptor:d];
++}
++
++static int fgw_for(id<MTLTexture> col) {
++    if (!fgw_init()) return 0;
++    if (!fg_write_fmt(col.pixelFormat)) {
++        RED_ONCE(188, "frame generation: snapshot format %lu is not supported for synthesis; frames are shown as the game draws them", (unsigned long)col.pixelFormat);
++        return 0;
++    }
++    NSUInteger key[3] = {col.pixelFormat, col.width, col.height};
++    if (!memcmp(key, g_fgw_key, sizeof key)) return g_fgw_msel != nil;
++    memcpy(g_fgw_key, key, sizeof key); g_fgw_msel = nil; g_fg_warm = 0;
++    uint64_t t0 = now_ns();
++    NSUInteger lw = MAX((col.width + 3) / 4, 1), lh = MAX((col.height + 3) / 4, 1);
++    for (int l = 0; l < FGW_LEVELS; l++) {
++        g_fgw_lw[l] = lw; g_fgw_lh[l] = lh;
++        g_fgw_mv[l] = fgw_tex(MTLPixelFormatRG16Float, lw, lh);
++        if (!g_fgw_mv[l]) { RED_ONCE(185, "frame generation: no motion textures"); return 0; }
++        lw = MAX((lw + 1) / 2, 1); lh = MAX((lh + 1) / 2, 1);
++    }
++    int top = 0;
++    while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
++    g_fgw_mvt = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[top], g_fgw_lh[top]);
++    g_fgw_mvf = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
++    g_fgw_mvp = fgw_tex(MTLPixelFormatRG16Float, g_fgw_lw[0], g_fgw_lh[0]);
++    g_fgw_conf = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[0], g_fgw_lh[0]);
++    g_fgw_msel = fgw_tex(MTLPixelFormatRGBA32Float, MAX((col.width + 1) / 2, 1), MAX((col.height + 1) / 2, 1));
++    __unsafe_unretained id<MTLAllocation> added[FGW_LEVELS + 5];
++    int n_added = 0;
++    for (int l = 0; l < FGW_LEVELS; l++) added[n_added++] = g_fgw_mv[l];
++    added[n_added++] = g_fgw_mvt; added[n_added++] = g_fgw_mvf; added[n_added++] = g_fgw_mvp; added[n_added++] = g_fgw_conf; added[n_added++] = g_fgw_msel;
++    snap_res_add_many(added, n_added);
++    if (!g_fgw_mvt || !g_fgw_mvf || !g_fgw_mvp || !g_fgw_conf || !g_fgw_msel) { g_fgw_msel = nil; RED_ONCE(185, "frame generation: no scratch textures"); return 0; }
++    MLOG("frame generation: synthesizer %lux%lu format %lu (motion %lux%lu, pick %lux%lu), ready in %.1f ms",
++         (unsigned long)col.width, (unsigned long)col.height, (unsigned long)col.pixelFormat,
++         (unsigned long)g_fgw_lw[0], (unsigned long)g_fgw_lh[0], (unsigned long)g_fgw_msel.width, (unsigned long)g_fgw_msel.height, (now_ns() - t0) / 1e6);
++    return 1;
++}
++
++static void fgw_disp(id<MTL4ComputeCommandEncoder> ce, int ps, id<MTLTexture> t0, id<MTLTexture> t1, id<MTLTexture> t2, id<MTLTexture> t3, int slot, int pi, NSUInteger w, NSUInteger h) {
++    [ce setComputePipelineState:g_fgw_ps[ps]];
++    id<MTLTexture> t[4] = {t0, t1, t2, t3};
++    for (int i = 0; i < 4; i++) if (t[i]) [g_fgw_args setTexture:t[i].gpuResourceID atIndex:(NSUInteger)i];
++    if (pi >= 0) [g_fgw_args setAddress:g_fgw_params[slot].gpuAddress + sizeof(fgw_params) * (NSUInteger)pi atIndex:0];
++    [ce setArgumentTable:g_fgw_args];
++    [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++}
++
++static int fgw_pyramid(id<MTL4CommandBuffer> cb, int k, int write_start_ts) {
++    id<MTLTexture> col = g_snap[k].tex;
++    if (!fgw_for(col)) return 0;
++    __unsafe_unretained id<MTLAllocation> added[FGW_LEVELS];
++    int n_added = 0;
++    for (int l = 0; l < FGW_LEVELS; l++) {
++        id<MTLTexture> p = g_snap[k].pyr[l];
++        if (!p || p.width != g_fgw_lw[l] || p.height != g_fgw_lh[l]) {
++            g_snap[k].pyr_old[l] = p;
++            p = fgw_tex(MTLPixelFormatR16Float, g_fgw_lw[l], g_fgw_lh[l]);
++            if (!p) { g_snap[k].pyr[l] = nil; RED_ONCE(185, "frame generation: no pyramid texture"); return 0; }
++            atomic_fetch_add_explicit(&g_snap_bytes, p.allocatedSize, memory_order_relaxed);
++            g_snap[k].pyr[l] = p;
++            added[n_added++] = p;
++        }
++    }
++    if (n_added) snap_res_add_many(added, n_added);
++    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
++    if (write_start_ts && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
++    fgw_disp(ce, FGW_LUMA0, col, g_snap[k].pyr[0], nil, nil, k, -1, g_fgw_lw[0], g_fgw_lh[0]);
++    for (int l = 1; l < FGW_LEVELS; l++) fgw_disp(ce, FGW_DOWN2, g_snap[k].pyr[l - 1], g_snap[k].pyr[l], nil, nil, k, -1, g_fgw_lw[l], g_fgw_lh[l]);
++    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++    [ce endEncoding];
++    return 1;
++}
++
++static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
++    id<MTLTexture> col = g_snap[k].tex, prev = pk >= 0 ? g_snap[pk].tex : nil;
++    if (!fgw_for(col)) return;
++    int follows = prev && g_snap[pk].seq + 1 == g_snap[k].seq && prev.width == col.width && prev.height == col.height && prev.pixelFormat == col.pixelFormat &&
++                  g_snap[k].pyr[0] && g_snap[pk].pyr[0] && g_snap[k].pyr[0].width == g_snap[pk].pyr[0].width && g_snap[k].pyr[0].height == g_snap[pk].pyr[0].height;
++    if (!follows) { if (g_fg_warm) g_fg_resets++; g_fg_warm = 0; return; }
++    id<MTLTexture> gen = g_snap[k].gen;
++    MTLTextureUsage want_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    if (!gen || gen.width != col.width || gen.height != col.height || gen.pixelFormat != col.pixelFormat || (gen.usage & want_u) != want_u) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:col.pixelFormat width:col.width height:col.height mipmapped:NO];
++        d.storageMode = MTLStorageModePrivate; d.usage = want_u;
++        g_snap[k].gen_old = gen;
++        gen = [g_dev newTextureWithDescriptor:d]; if (!gen) { RED_ONCE(183, "frame generation: no output texture"); return; }
++        snap_res_add(gen); atomic_fetch_add_explicit(&g_snap_bytes, gen.allocatedSize, memory_order_relaxed);
++        if (!g_snap[k].gen_serial) { static _Atomic uint64_t n; g_snap[k].gen_serial = (1ull << 61) + (1ull << 40) + atomic_fetch_add(&n, 1) + 1; }
++        serial_put(g_snap[k].gen_serial, gen); g_snap[k].gen = gen;
++    }
++    int top = 0;
++    while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
++    int r_top = (int)MIN(4, MAX((int)g_fgw_lw[top] / 4, 2));
++    fgw_params *pp = g_fgw_params[k].contents;
++    for (int l = top; l >= 0; l--) {
++        pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = l == top ? 0.025f : 0.005f, .gx = 0, .gy = 0};
++    }
++    pp[6] = (fgw_params){.R = 0, .coarse = 0, .patch = 0, .sub = 30, .lambda = 0.6f, .zbias = 1.2f, .gx = 0, .gy = 0};
++    id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
++    if (!timed && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
++    for (int l = top; l >= 0; l--) {
++        id<MTLTexture> ctex = (l == top || l == top - 1) ? g_fgw_mvt : g_fgw_mv[l + 1];
++        fgw_disp(ce, FGW_SEARCH, g_snap[k].pyr[l], g_snap[pk].pyr[l], ctex, g_fgw_mv[l], k, l, g_fgw_lw[l], g_fgw_lh[l]);
++        if (l == top && top > 0) fgw_disp(ce, FGW_MEDIAN, g_fgw_mv[l], g_fgw_mvt, nil, nil, k, -1, g_fgw_lw[l], g_fgw_lh[l]);
++    }
++    fgw_disp(ce, FGW_MEDIAN, g_fgw_mv[0], g_fgw_mvf, nil, nil, k, -1, g_fgw_lw[0], g_fgw_lh[0]);
++    fgw_disp(ce, FGW_CONF, g_snap[k].pyr[0], g_snap[pk].pyr[0], g_fgw_mvf, g_fgw_conf, k, 6, g_fgw_lw[0], g_fgw_lh[0]);
++    fgw_disp(ce, FGW_PIN, g_fgw_mvf, g_fgw_conf, g_fgw_mvp, nil, k, -1, g_fgw_lw[0], g_fgw_lh[0]);
++    id<MTLTexture> prev2 = prev;
++    for (int i = 0; i < g_snap_n; i++) if (i != k && i != pk && g_snap[i].seq + 2 == g_snap[k].seq && g_snap[i].tex.width == col.width && g_snap[i].tex.height == col.height && g_snap[i].tex.pixelFormat == col.pixelFormat) prev2 = g_snap[i].tex;
++    fgw_disp(ce, FGW_PICK, prev, col, g_fgw_mvp, g_fgw_msel, k, 6, g_fgw_msel.width, g_fgw_msel.height);
++    [g_fgw_args setTexture:prev2.gpuResourceID atIndex:4];
++    fgw_disp(ce, FGW_INTERP, prev, col, g_fgw_msel, gen, k, -1, col.width, col.height);
++    if (g_fg_heap) {
++        [ce copyFromBuffer:g_fg_tsbuf sourceOffset:4 toBuffer:g_fg_tsbuf destinationOffset:0 size:4];
++        [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k + 1];
++    }
++    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
++    [ce endEncoding];
++    g_snap[k].gen_ok = ++g_fg_warm >= 1;
++    if (g_snap[k].gen_ok && !(++g_fg_made % 1800))
++        MLOG("frame generation: %llu frames generated, history reset %llu times", (unsigned long long)g_fg_made, (unsigned long long)g_fg_resets);
++}
++
++// Synthesis entry point called by snap_take right after copying slot k.
++static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
++    g_snap[k].gen_ok = 0;
++    int gen_period = period > 0.025;
++    int timed = gen_period && g_fg_heap != nil;
++    if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
++    if (gen_period) fgw_encode(cb, k, pk, timed); else g_fg_warm = 0;
++}

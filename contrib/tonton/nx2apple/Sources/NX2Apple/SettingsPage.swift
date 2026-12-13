@@ -75,6 +75,7 @@ struct SettingsPage: View {
     @ViewBuilder private var general: some View {
         MissingToolRow(dependencies: dependencies, showTools: showTools)
         appCard(.general)
+        TonTonDefaultsCard(library: library)
         PersonalDefaultsCard()
         appCard(.updates)
     }

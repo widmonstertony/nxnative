@@ -83,8 +83,8 @@
 "iPhone Duo screen (1.43:1)" = "iPhone Duo 屏幕（1.43:1）";
 "Swap A / B" = "A / B 互換";
 "Swap X / Y" = "X / Y 互換";
-"Exchanges the physical controller's A and B buttons for this game." = "交換這款遊戲的實體控制器 A、B 按鍵。";
-"Exchanges the physical controller's X and Y buttons for this game." = "交換這款遊戲的實體控制器 X、Y 按鍵。";
+"Swap A and B on the controller and touch controls. In-game prompts stay the same." = "互換控制器和觸控螢幕上的 A、B 鍵。遊戲內的按鍵提示維持原樣。";
+"Swap X and Y on the controller and touch controls. In-game prompts stay the same." = "互換控制器和觸控螢幕上的 X、Y 鍵。遊戲內的按鍵提示維持原樣。";
 "A button" = "A 鍵";
 "Ability" = "能力";
 "Accelerate" = "加速";

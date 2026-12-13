@@ -1504,9 +1504,9 @@
   "launch.set.DM_PAD_MAP": "Customize controller buttons",
   "launch.set.DM_PAD_PRESS_TO_JOIN": "Press a button to join",
   "launch.set.DM_PAD_SWAP_AB": "Swap A / B",
-  "launch.set.DM_PAD_SWAP_AB.note": "Exchanges the physical controller's A and B buttons for this game.",
+  "launch.set.DM_PAD_SWAP_AB.note": "Swap A and B on the controller and touch controls. In-game prompts stay the same.",
   "launch.set.DM_PAD_SWAP_XY": "Swap X / Y",
-  "launch.set.DM_PAD_SWAP_XY.note": "Exchanges the physical controller's X and Y buttons for this game.",
+  "launch.set.DM_PAD_SWAP_XY.note": "Swap X and Y on the controller and touch controls. In-game prompts stay the same.",
   "launch.set.DM_PICTURE_FIT": "Picture",
   "launch.set.DM_PICTURE_FIT.note": "Fill crops the game's 16:9 picture to cover the screen. Health bars, subtitles or maps near the edges can be cut off. A full-screen picture without cropping needs a patch for each game.",
   "launch.set.DM_PRESENT_INTERVAL": "Frame rate",
@@ -2418,5 +2418,10 @@
   "tonton.iosTargetExport": "Build an IPA for the selected iOS or iPadOS version.",
   "launch.set.DM_HDR_PRESENT": "HDR",
   "launch.set.DM_HDR_PRESENT.note": "Requires an HDR display and HDR game content. Experimental; off by default.",
-  "launch.opt.DM_UPSCALER.metalfx-temporal": "MetalFX temporal"
+  "launch.opt.DM_UPSCALER.metalfx-temporal": "MetalFX temporal",
+  "tonton.defaults.title": "Defaults for all games",
+  "tonton.defaults.note": "Applies to installed and new games. Per-game choices take priority. macOS activates Game Mode in fullscreen. Turn it off if performance drops.",
+  "launch.set.TonTonSwipeCamera": "Floating left stick and right-side swipe",
+  "tonton.defaults.follow": "Use the global touch controls, button swaps and Game Mode for this title.",
+  "tonton.defaults.reset": "Use global settings"
 }

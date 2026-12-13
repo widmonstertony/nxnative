@@ -43,8 +43,8 @@ DM_SHOW_FPS	toggle	-	build:DM_SHOW_FPS	platform:ios	Game	Frame-rate counter
 DM_TOUCH_HAPTICS	toggle	-	1	platform:ios	Controls	Touch feedback
 DM_MENU_BUTTON	choice	dim=Dimmed,fade=Auto-hide,off=Off	dim	platform:ios	Controls	Menu button
 DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic
-DM_PAD_SWAP_AB	toggle	-	0	platform:mac	Controls	Swap A / B	Exchanges the physical controller's A and B buttons for this game.	level=basic
-DM_PAD_SWAP_XY	toggle	-	0	platform:mac	Controls	Swap X / Y	Exchanges the physical controller's X and Y buttons for this game.	level=basic
+DM_PAD_SWAP_AB	toggle	-	0	platform:mac	Controls	Swap A / B	Swap A and B on the controller and touch controls. In-game prompts stay the same.	level=basic
+DM_PAD_SWAP_XY	toggle	-	0	platform:mac	Controls	Swap X / Y	Swap X and Y on the controller and touch controls. In-game prompts stay the same.	level=basic
 DM_DESKTOP_CONTROLS	toggle	-	1	platform:mac&table:desktop.tsv	Controls	PC keyboard controls	Uses this game's keyboard profile. Escape or F8 releases the mouse; clicking the game captures it again.	level=basic
 DM_MOUSE_CAPTURE	toggle	-	1	platform:mac	Controls	Keep mouse in game	In camera mode, click the game to capture the mouse. Escape, F8 or switching windows releases it. Touch mode uses a free pointer.	level=basic
 DM_MOUSE_LOOK	choice	auto=Game default,on=On,off=Off	auto	platform:mac&table:desktop.tsv	Controls	Mouse / trackpad camera	Mouse motion drives the game's right stick. The game's own camera limits still apply.	level=basic;needs=DM_DESKTOP_CONTROLS=1
