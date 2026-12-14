@@ -134,6 +134,9 @@ void dm_hid_opmode_changed(void);   // hle_hid.c: the npads follow the console m
 int dm_vi_docked_res(int *w, int *h);   // hle_vi.c: docked Switch 2 TV resolution tier (DM_DISPLAY_RES or display size); 0 when not docked
 // Focus (1 foreground / 2 focus lost / 3 background): called by the front end on lifecycle changes; a change pushes notification 15
 void dm_focus_set(int st);
+// Exit request handling section (Horizon's LockExit / UnlockExit, nn::oe::Enter/LeaveExitRequestHandlingSection, hle_oe.c):
+// returns 0 when the game holds no exit lock (quit at once); 1 when message 4 (Exit) was queued (once) and done() will run when the game leaves the section
+int dm_oe_request_exit(void (*done)(void));
 // Library applet stand-ins (controller, keyboard, error, Mii, account, shop): on Horizon the applet takes the application's focus until it closes, and the Show call returns after
 // that. DM_APPLET("name"); first in the stand-in's body holds the game out of focus until the body returns, notifying 15 on the way in and out (hle_oe.c). Not for stand-ins that
 // report the applet could not start (RES_FAIL cuts): those never had an applet open
@@ -147,7 +150,8 @@ extern uint8_t *dm_fps_state;   // frame step state page (loader.c install_fps_s
 extern int dm_fps_realtime;     // the selected Mac mode uses state +0xa0 for step microseconds and +0xa8 for total consumed microseconds
 extern int dm_fps_step_max;   // loader.c: the largest step the frame step stubs give the game (patch_nso.py ctx.step_max; 0 = FSTEP_MAX)
 int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing (the fastest video decoder that handed out a picture in the last half second), 0 when none: the frame step follows it
-void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none
+void dm_movie_present(uint64_t presents, int target);   // hle_movie.c: one frame presented at the configured target (30 / 40 / 60 / 120, 0 = none): a 50+ fps video lifts a lower target only once starved by it
+void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz, uint64_t dec_ns);   // hle_movie.c: video decoder dec (nn::movie's or nn::codec's) handed out a picture of this time; unknown_hz: its rate while the times give none; dec_ns: decode time spent waiting for this picture (0 when already decoded ahead)
 void dm_movie_stopped(const void *dec);   // hle_movie.c: dec was stopped or destroyed: its movie ends now
 void dm_audio_suspend(int on);
 void dm_audio_pause(int on);

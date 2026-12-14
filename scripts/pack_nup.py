@@ -12,7 +12,7 @@
 # Writes, under the build folder (<folder of the .nup>/<title ID>_build unless --work-dir names another):
 #   extract/v<version>/ExeFS/   the version's code modules
 #   extract/v<version>/RomFS.img   its RomFS as one image (dm/tools/romfs_image.py), written straight from the container: the RomFS is never unpacked into loose files
-#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG icon by its content); an update without an icon has its base game's
+#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG or WebP icon by its content); an update without an icon has its base game's
 #   extract/v<version>/romfs_programs/<index>.img   for an application of several programs (a Switch 2 Edition of a Switch 1 game), the RomFS of each program not packed, which the
 #                                       packed one mounts by program index (nn::fs::MountRom(name, index, ...), hle_fs.c); --program picks the program, default the highest index
 #   aoc/<index>.img   each DLC's RomFS (index = DLC title ID − the NACP's AddOnContentBaseId, else − base title ID − 0x1000), the host's DM_AOC_DIR
@@ -91,7 +91,7 @@ class Package:
         return recs
 
 
-def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG')   # a JPEG's start of image, or PNG's signature
+def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG' or (v[:4] == b'RIFF' and v[8:12] == b'WEBP'))   # a JPEG's start of image, PNG's signature, or WebP's RIFF/WEBP header
 
 
 def nacp_like(v):
@@ -136,6 +136,7 @@ class Nup:
     def __init__(self, path):
         self.path = Path(path)
         self.application, self.aoc_base, self.siblings, self.multi_program = None, None, {}, False   # scan's: the application, its add-on content base ID, the other programs, whether same-family multi-program
+        self.apart = set()   # the caller's: indexes of siblings packed into the same app as programs of their own, whose RomFS sibling_romfs leaves out
         with open(self.path, 'rb') as f:   # the map keeps its own descriptor
             try: self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError: raise Error(f'{self.path}: empty file') from None
@@ -444,10 +445,16 @@ def sibling_romfs(n, k):
     if getattr(n, 'multi_program', False): return {}
     out = {}
     for idx, (_, sbase, svers) in sorted(n.siblings.items()):
+        if idx in getattr(n, 'apart', ()): continue   # packed into the same app as a program of its own, with its own RomFS (Super Mario Party Jamboree's two programs)
         u = max((v for v in svers if v <= k.version), default=None)
         d = svers[u].romfs if u is not None and svers[u].romfs != NO_DIR else sbase.romfs if sbase is not None else NO_DIR
         if d != NO_DIR: out[idx] = d
     return out
+
+
+def sibling_package(n, idx):   # (newest package, base package or None) of sibling program idx
+    _, sbase, svers = n.siblings[idx]
+    return (svers[max(svers)] if svers else sbase), sbase
 
 
 def romfs_bytes(n, k, base):   # the bytes of the images packing version k writes: its own RomFS and the other programs'

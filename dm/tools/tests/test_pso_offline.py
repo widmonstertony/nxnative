@@ -950,9 +950,65 @@ class Build(BuildCase):
         with self.assertRaisesRegex(po.IsolateFailed, 'does not repeat on one pipeline alone'):
             po.isolate(['a', 'b'], pair_only_fail)
         self.assertEqual(calls, [['a', 'b'], ['a'], ['b']])
-        # Respects max_failed budget (e.g. remaining budget after cross-batch pre-testing).
-        with self.assertRaisesRegex(po.IsolateFailed, f'more than {po.MAX_FAILED} pipelines'):
+        # Respects max_failed budget and reports the actual limit exceeded.
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 1 pipelines'):
             po.isolate(['bad1', 'bad2', 'ok'], lambda sub: 'err' if any(x.startswith('bad') for x in sub) else None, max_failed=1)
+
+    def test_isolate_intrabatch_known_bad_and_scaled_limits(self):
+        # Limits stay at MAX_FAILED for small groups and scale gently for 1,000-base batches.
+        self.assertEqual(po._fail_limits(16), (8, 8))
+        self.assertEqual(po._fail_limits(40), (8, 10))
+        self.assertEqual(po._fail_limits(200), (10, 50))
+        self.assertEqual(po._fail_limits(1000), (50, 250))
+
+        # Intra-batch known_bad: one crashing pixel shader appearing 12 times (> MAX_FAILED) in a 64-base batch is bisected once;
+        # all 11 later pairs in the same batch are pre-tested alone with zero additional multi-item crashes.
+        bad_idx = {5, 11, 17, 23, 29, 35, 41, 47, 53, 57, 60, 62}
+        items = [(f'v{i}', 'fbad' if i in bad_idx else f'fgood{i}') for i in range(64)]
+        calls, saved, merged = [], [], []
+        def run(sub):
+            calls.append(list(sub))
+            return 'applegpu-nt crash' if any(f == 'fbad' for _, f in sub) else None
+        bad = po.isolate(
+            items, run,
+            save_piece=lambda: (saved.append(len(saved)), len(saved) - 1)[1],
+            merge_pieces=lambda ps: merged.append(list(ps)),
+            item_fns=lambda it: it,
+        )
+        self.assertEqual([it for it, _ in bad], [items[i] for i in sorted(bad_idx)])
+        self.assertEqual(len(merged), 1)
+        # Only the single bisection path down to index 5 (depth <= 7) has multi-item failing runs; every other failure is a singleton pre-test.
+        multi_fails = [c for c in calls if len(c) > 1 and any(f == 'fbad' for _, f in c)]
+        self.assertLessEqual(len(multi_fails), 7)
+        self.assertTrue(all(items[5] in c for c in multi_fails), f'unexpected multi-item failures after first fbad: {multi_fails}')
+
+        # Cross-batch known_bad: 15 pairs (> MAX_FAILED) of an already-known-bad shader in a 100-base batch pre-test alone and compile the clean 85 in one pass.
+        items100 = [(f'v{i}', 'fbad' if i < 15 else f'fgood{i}') for i in range(100)]
+        calls.clear()
+        kb, ec = {'fbad'}, set()
+        bad = po.isolate(items100, run, item_fns=lambda it: it, known_bad=kb, ever_clean=ec)
+        self.assertEqual(len(bad), 15)
+        self.assertEqual(len(calls), 16)   # 15 singleton pre-tests + 1 clean compile of the remaining 85
+        self.assertEqual(len(calls[-1]), 85)
+
+        # Scaled bisection cap: 200 items allow 10 distinct bisected failures (5%) and stop at 11.
+        distinct_ok = [(f'v{i}', f'f{i}') for i in range(200)]
+        fail10 = {f'f{i * 19}' for i in range(10)}
+        bad10 = po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail10 for _, f in sub) else None, item_fns=lambda it: it)
+        self.assertEqual(len(bad10), 10)
+        fail11 = fail10 | {'f199'}
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 10 pipelines'):
+            po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail11 for _, f in sub) else None, item_fns=lambda it: it)
+
+        # Total-group cap: >25% failing still aborts even when all failures come from one known-bad shader.
+        items_sys = [(f'v{i}', 'fbad' if i < 26 else f'fgood{i}') for i in range(100)]
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 25 pipelines'):
+            po.isolate(items_sys, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
+
+        # All items failing in pre-testing raises IsolateFailed (nothing compiled).
+        all_bad = [(f'v{i}', 'fbad') for i in range(4)]
+        with self.assertRaises(po.IsolateFailed):
+            po.isolate(all_bad, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
 
     def test_a_failing_base_in_one_group_keeps_the_other_groups(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
@@ -1316,6 +1372,145 @@ class Prewarm(BuildCase):
         self.main('--gpu', 'g18p')
         self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))   # without a host: none, not stale ones
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
+
+    def test_prewarm_key_matches_streaming_encoder(self):
+        cfg = {'libraries': [], 'pipeline_descriptors': {'render_pipeline_descriptors': [{'label': 'test'}]}}
+        args = (cfg, self.MAC, 'macos', '27.0', self.compiler)
+        key = po.prewarm_batch_key(*args)
+        with mock.patch.object(po, 'BATCH', 0):
+            self.assertEqual(po.prewarm_batch_key(*args), key)
+
+    def test_prewarm_insert_preserves_full_batches(self):
+        args = ('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual(self.main(*args), 0)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes.insert(1, {'kind': pipes[0]['kind'], 'key': '99', 'desc': dict(pipes[0]['desc'], label='new')})
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.assertEqual(self.main(*args), 0)
+            self.assertEqual(self.tt, [('applegpu_g18p', ['new'])])
+            self.tt.clear()
+            pipes[0]['desc']['label'] = 'changed'
+            self.host.write_bytes(b'host 3')
+            self.assertEqual(self.main(*args), 0)
+            self.assertEqual(self.tt, [('applegpu_g18p', ['changed', 'p01'])])
+
+    def test_prewarm_recovers_inserted_batches_after_losing_publication(self):
+        args = ('--gpu', 'g18p,g17p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.main(*args)
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes.insert(1, {'kind': pipes[0]['kind'], 'key': '99', 'desc': dict(pipes[0]['desc'], label='new')})
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.main(*args)
+            indexes = {p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}
+            self.assertEqual(len(indexes), 6)
+            self.tt.clear()
+            self.host.write_bytes(b'host 3')
+            self.host_exit = 1
+            self.main(*args)
+            self.assertFalse(list(self.out.glob('*-prewarm-*')))
+            self.host_exit = 0
+            self.main(*args)
+            self.assertEqual(self.tt, [])
+            self.assertEqual({p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}, indexes)
+            self.main('--gpu', 'g18p,g17p')
+            self.assertFalse(list(self.out.glob('*-prewarm-*')))
+            self.main(*args)
+            self.assertEqual(self.tt, [])
+            self.assertEqual({p.name: p.read_bytes() for p in self.out.glob('*-prewarm-*.keys')}, indexes)
+
+    def test_prewarm_cached_binary_uses_current_host_keys(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.main(*args)
+        index = self.out / 'applegpu_g18p-prewarm-00.keys'
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        doc['pipelines'][2]['key'] = 'ff'
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'changed key')
+            self.main(*args)
+        expected = b'DMPSOIX2' + struct.pack('<II4Q', 1, 4, 0x11, 0x12, 0xff, 0x14)
+        self.assertEqual(index.read_bytes(), expected)
+        index.write_bytes(expected[:-8] + struct.pack('<Q', 0x77))
+        self.main(*args)
+        self.assertEqual(index.read_bytes(), expected)
+        self.assertEqual(self.tt, [])
+
+    def test_prewarm_cached_omission_follows_its_kind_when_keys_change(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.tt_fail = ('p01',)
+        self.main(*args)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes[1]['key'] = 'ee'
+        pipes[2]['key'] = 'ff'
+        # F0 is already in use, so moving the mesh row in front of p01 keeps the Metal script identical.
+        pipes.insert(1, pipes.pop())
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'new keys')
+            self.main(*args)
+        self.assertEqual(self.tt, [])
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(),
+                         b'DMPSOIX2' + struct.pack('<II3Q', 1, 3, 0x11, 0x14, 0xff))
+        self.assertIn('1 pipelines left out', (self.out / 'archive.tsv').read_text())
+
+    def test_legacy_omissions_recompile_only_the_incomplete_batch_once(self):
+        args = ('--batch-size', '2', '--prewarm-host', str(self.host))
+        self.tt_fail = ('p01',)
+        self.main(*args)
+        failed, = [p for p in (self.work / 'prewarm/applegpu_g18p').glob('*.failed') if p.stat().st_size]
+        failed.write_text('render_pipeline_descriptors\terror\n')
+        self.tt.clear()
+        self.main(*args)
+        self.assertEqual([labels for _, labels in self.tt], [['p00', 'p01'], ['p00'], ['p01']])
+        self.assertEqual((self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes(),
+                         b'DMPSOIX2' + struct.pack('<IIQ', 1, 1, 0x11))
+        self.tt.clear()
+        self.main(*args)
+        self.assertEqual(self.tt, [])
+
+    def test_cached_prewarm_index_loses_some_then_all_keys(self):
+        args = ('--batch-size', '4', '--prewarm-host', str(self.host))
+        self.main(*args)
+        index = self.out / 'applegpu_g18p-prewarm-00.keys'
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            doc['pipelines'][2]['key'] = ''
+            self.host.write_bytes(b'one missing')
+            self.main(*args)
+            self.assertEqual(index.read_bytes(), b'DMPSOIX2' + struct.pack('<II3Q', 0, 3, 0x11, 0x12, 0x14))
+            for e in doc['pipelines']: e['key'] = ''
+            self.host.write_bytes(b'all missing')
+            self.main(*args)
+            self.assertFalse(index.exists())
+            self.assertEqual(self.tt, [])
+
+    def test_identical_metal_batches_publish_distinct_host_indexes(self):
+        doc = self._export_doc(self.vbp)
+        pipes = doc['pipelines']
+        pipes[1]['desc'] = pipes[0]['desc']
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.main('--batch-size', '1', '--prewarm-host', str(self.host))
+        for i in range(4):
+            self.assertEqual((self.out / f'applegpu_g18p-prewarm-{i:02d}.keys').read_bytes(),
+                             b'DMPSOIX2' + struct.pack('<IIQ', 1, 1, 0x11 + i))
+
+    def test_prewarm_removal_keeps_last_full_batch(self):
+        args = ('--gpu', 'g18p', '--batch-size', '2', '--prewarm-host', str(self.host))
+        self.assertEqual(self.main(*args), 0)
+        self.tt.clear()
+        doc = self._export_doc(self.vbp)
+        doc['pipelines'].pop(0)   # [p01, p02, m0] still contains the old second batch [p02, m0]
+        with mock.patch.object(self, '_export_doc', return_value=doc):
+            self.host.write_bytes(b'host 2')
+            self.assertEqual(self.main(*args), 0)
+        self.assertEqual(self.tt, [('applegpu_g18p', ['p01'])])
 
     def test_shader_change_recompiles_only_affected_batch(self):
         self.include_fb = True

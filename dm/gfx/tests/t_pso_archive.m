@@ -2032,6 +2032,132 @@ int main(int argc, char **argv) { @autoreleasepool {
     repeated_archive_miss();
     spec_desc_ownership();
     capture_preserves_foreign_folder();
+    // Indexed archive lookups on OS/GPU-verified files use g_comp4 with lookupArchives (bypassing MTL4Archive's Metal4To3 XPC specialization);
+    // unverified files probe once via direct MTL4Archive without compiling, promoting to verified on hit or -1 on miss (#4007).
+    {
+        char cdir[] = "/tmp/t_pso_comp_lookup.XXXXXX";
+        if (!mkdtemp(cdir)) abort();
+        NSString *saved_dir = g_arch_dir;
+        NSArray<id<MTL4Archive>> *saved_4 = g_arch4, *saved_4p = g_arch4p, *saved_ixf = g_arch_ixf;
+        NSMutableSet<NSString *> *saved_opened = g_arch_opened;
+        id<MTL4Compiler> saved_comp4 = g_comp4;
+        nvn_hmap saved_ix = g_arch_ix;
+        memset(&g_arch_ix, 0, sizeof g_arch_ix); g_arch_ix.klen = sizeof(uint64_t);
+        g_arch_dir = @(cdir); g_arch4 = @[]; g_arch4p = @[]; g_arch_ixf = @[]; g_arch_opened = [NSMutableSet set];
+        arch_flush_wait();
+        arch_compat_load();
+
+        id<MTLLibrary> sl = lib_tag([g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            @"constant bool dm_border_off [[function_constant(216)]];\n"
+            @"struct V { float4 p [[position]]; };\n"
+            @"vertex V vs0(uint i [[vertex_id]]) { V o; float2 u = float2((i << 1) & 2, i & 2); o.p = float4(u * 2 - 1, is_function_constant_defined(dm_border_off) && dm_border_off ? 0 : 0.5, 1); return o; }\n"
+            @"fragment float4 fs0() { return float4(0.5, 0.25, is_function_constant_defined(dm_border_off) && dm_border_off ? 1.0 : 0.0, 1.0); }\n"
+            @"fragment float4 fs1() { return float4(0.25, 0.75, is_function_constant_defined(dm_border_off) && dm_border_off ? 1.0 : 0.0, 1.0); }\n"
+            options:nil error:&err], @"comp_lookup_test_lib");
+        MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+        BOOL yes = YES; [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BORDER_FC];
+        id<MTLFunction> vf = fn_spec(sl, @"vs0", cv, &err), f0 = fn_spec(sl, @"fs0", cv, &err), f1 = fn_spec(sl, @"fs1", cv, &err);
+        MTLRenderPipelineDescriptor *r0 = [MTLRenderPipelineDescriptor new]; r0.vertexFunction = vf; r0.fragmentFunction = f0; r0.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTLRenderPipelineDescriptor *r1 = [MTLRenderPipelineDescriptor new]; r1.vertexFunction = vf; r1.fragmentFunction = f1; r1.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTL4RenderPipelineDescriptor *b0 = pso_desc4(r0, 1, 0), *b1 = pso_desc4(r1, 1, 0);
+        int cap0 = 0; id ps_cap = arch_capture(b0, &err, 0, &cap0);
+        EXPECT("comp-lookup: b0 captured", 1, ps_cap != nil && cap0 == 1);
+        arch_flush_wait();
+        arch_adopt_files(0);
+        EXPECT("comp-lookup: arch_compat.tsv written on flush/adopt", 1, [NSFileManager.defaultManager fileExistsAtPath:arch_compat_path()]);
+
+        ArchiveGateCompiler *gate = [ArchiveGateCompiler new]; gate->compiler = saved_comp4; gate->calls = 1;
+        g_comp4 = (id<MTL4Compiler>)gate;
+        uint64_t k0 = arch_key(b0), k1 = arch_key(b1);
+        id<MTL4Archive> a0 = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k0);
+        EXPECT("comp-lookup: b0 indexed", 1, a0 != nil);
+        // 1. Adopted file starts verified (state == 1): lookup goes through g_comp4 with lookupArchives.
+        uint64_t asks0 = atomic_load(&g_arch_asks);
+        id hit0 = arch_lookup(b0, 0, NULL);
+        EXPECT("comp-lookup: verified file hits via g_comp4+lookupArchives", 1, hit0 != nil && atomic_load(&gate->lookup_calls) == 1 && atomic_load(&g_arch_asks) == asks0 + 1);
+
+        // 2. Simulate OS update / unverified file (state == 0): first hit probes direct MTL4Archive (no g_comp4 call), promotes to state == 1, second hit uses g_comp4.
+        ArchCompat *ac = objc_getAssociatedObject(a0, &g_arch_compat_tag);
+        EXPECT("comp-lookup: ArchCompat attached", 1, ac != nil);
+        if (ac) {
+            atomic_store(&ac->state, 0);
+            int lc0 = atomic_load(&gate->lookup_calls);
+            id p_probe = arch_lookup(b0, 0, NULL);
+            EXPECT("comp-lookup: unverified file probes direct MTL4Archive once", 1, p_probe != nil && atomic_load(&gate->lookup_calls) == lc0 && atomic_load(&ac->state) == 1);
+            id p_fast = arch_lookup(b0, 0, NULL);
+            EXPECT("comp-lookup: promoted file uses g_comp4+lookupArchives next", 1, p_fast != nil && atomic_load(&gate->lookup_calls) == lc0 + 1);
+
+            // 3. Simulate incompatible OS archive: index names a0 for k1 (not inside a0), state == 0 -> probes direct MTL4Archive, returns nil without compiling, marks state == -1.
+            nvn_hm_put(&g_arch_ix, &k1, (__bridge void *)a0);
+            atomic_store(&ac->state, 0);
+            int lc1 = atomic_load(&gate->lookup_calls);
+            uint64_t asks1 = atomic_load(&g_arch_asks);
+            id p_miss = arch_lookup(b1, 0, NULL);
+            EXPECT("comp-lookup: incompatible probe returns nil without g_comp4 compile", 1, p_miss == nil && atomic_load(&gate->lookup_calls) == lc1 && atomic_load(&ac->state) == -1 && atomic_load(&g_arch_asks) == asks1 + 1);
+            id p_skip = arch_lookup(b1, 0, NULL);
+            EXPECT("comp-lookup: incompatible file skipped without further probes", 1, p_skip == nil && atomic_load(&g_arch_asks) == asks1 + 1 && atomic_load(&gate->lookup_calls) == lc1);
+        }
+        // 4. A file the run removes while the index still names it: the driver opens the path at the archive's first lookupArchives use and throws when it is gone, so such an archive is
+        // asked directly; one the driver has already opened keeps the fast way. By the compaction and by the sweep, both with the real file and driver.
+        ArchUse *us[4] = {0}; id<MTL4Archive> as[4] = {0}; MTL4RenderPipelineDescriptor *ds[4] = {0}; NSString *ps4[4] = {0};
+        for (int i = 0; i < 4; i++) {
+            MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = vf; rd.fragmentFunction = f0; rd.rasterSampleCount = i & 1 ? 4 : 1;
+            rd.alphaToCoverageEnabled = i >> 1; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; ds[i] = pso_desc4(rd, 1, 0);
+            NSSet<NSString *> *before = [NSSet setWithArray:archive_files(g_arch_dir)]; int cap = 0;
+            if (!i) { ps4[0] = [g_arch_dir stringByAppendingPathComponent:before.anyObject ?: @""]; }
+            else {
+                id made = arch_capture(ds[i], &err, 0, &cap); arch_flush_wait();
+                NSMutableSet<NSString *> *now = [NSMutableSet setWithArray:archive_files(g_arch_dir)]; [now minusSet:before];
+                EXPECT("gone file: a file of its own", 1, made != nil && cap == 1 && now.count == 1);
+                ps4[i] = [g_arch_dir stringByAppendingPathComponent:now.anyObject ?: @""];
+            }
+            as[i] = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[i]] error:&err];   // a fresh archive object, which the driver has not opened for lookupArchives
+            uint64_t k = arch_key(ds[i]); nvn_hm_put(&g_arch_ix, &k, (__bridge void *)as[i]);
+            if (as[i]) arch_compat_attach(as[i], ps4[i].lastPathComponent, 1, 1);
+            us[i] = [ArchUse new]; us[i]->path = ps4[i]; us[i]->a = as[i]; us[i]->keys = 1;
+        }
+        EXPECT("gone file: four archives", 1, as[0] && as[1] && as[2] && as[3]);
+        if (as[0] && as[1] && as[2] && as[3]) {
+            NSArray<id<MTL4Archive>> *saved_run = g_arch_run; NSArray<ArchUse *> *saved_use = g_arch_use;
+            EXPECT("gone file: the driver opens file 0 first", 1, arch_lookup(ds[0], 0, NULL) != nil);
+            g_arch_run = @[as[0], as[1]]; g_compact_files = @[ps4[0], ps4[1]]; g_compact_state = NULL; g_compacted = 2; g_compact_bad = 0;
+            arch_compact_finish();
+            EXPECT("gone file: the compaction removed both", 0, (access(ps4[0].fileSystemRepresentation, F_OK) == 0) + (access(ps4[1].fileSystemRepresentation, F_OK) == 0));
+            int lc = atomic_load(&gate->lookup_calls);
+            EXPECT("gone file: opened before, still by lookupArchives", 1, arch_lookup(ds[0], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            id p1 = nil; @try { p1 = arch_lookup(ds[1], 0, NULL); } @catch (NSException *x) { printf("  compacted file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: compacted before its first lookup, found directly", 1, p1 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            g_compacted = 0; g_arch_run = @[];
+            int warm = atomic_load(&g_sweep_warm), pairs = atomic_load(&g_sweep_pairs), stop = atomic_load(&g_warm_stop);
+            g_arch_use = @[us[2], us[3]]; us[3]->hits = 1; atomic_store(&g_sweep_warm, 1); atomic_store(&g_sweep_pairs, 1); atomic_store(&g_warm_stop, 0);
+            arch_sweep();
+            EXPECT("gone file: the sweep took the unused file alone", 1, access(ps4[2].fileSystemRepresentation, F_OK) != 0 && access(ps4[3].fileSystemRepresentation, F_OK) == 0);
+            id p2 = nil; @try { p2 = arch_lookup(ds[2], 0, NULL); } @catch (NSException *x) { printf("  swept file: %s\n", x.reason.UTF8String); }
+            EXPECT("gone file: swept before its first lookup, found directly", 1, p2 != nil && atomic_load(&gate->lookup_calls) == lc + 1);
+            EXPECT("gone file: the file kept, by lookupArchives", 1, arch_lookup(ds[3], 0, NULL) != nil && atomic_load(&gate->lookup_calls) == lc + 2);
+            // A failed lookupArchives call (before the driver opens the file) must not mark the archive opened.
+            id<MTL4Archive> af = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:ps4[3]] error:&err];
+            if (af) {
+                uint64_t kf = arch_key(ds[3]); nvn_hm_put(&g_arch_ix, &kf, (__bridge void *)af);
+                arch_compat_attach(af, ps4[3].lastPathComponent, 1, 1);
+                gate->fail = 1;
+                EXPECT("gone file: failed lookupArchives falls back without marking opened", 1, arch_lookup(ds[3], 0, NULL) != nil);
+                gate->fail = 0;
+                int lcf = atomic_load(&gate->lookup_calls);
+                arch_path_gone(af); unlink(ps4[3].fileSystemRepresentation);
+                id pf = nil; @try { pf = arch_lookup(ds[3], 0, NULL); } @catch (NSException *x) { printf("  failed-open file: %s\n", x.reason.UTF8String); }
+                EXPECT("gone file: removed after failed lookupArchives, found directly", 1, pf != nil && atomic_load(&gate->lookup_calls) == lcf);
+            }
+            atomic_store(&g_sweep_warm, warm); atomic_store(&g_sweep_pairs, pairs); atomic_store(&g_warm_stop, stop); g_arch_run = saved_run; g_arch_use = saved_use;
+        }
+
+        g_comp4 = saved_comp4;
+        nvn_hm_clear(&g_arch_ix, NULL);
+        g_arch_ix = saved_ix;
+        g_arch_dir = saved_dir; g_arch4 = saved_4; g_arch4p = saved_4p; g_arch_ixf = saved_ixf; g_arch_opened = saved_opened;
+        [NSFileManager.defaultManager removeItemAtPath:@(cdir) error:nil];
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
     printf("t_pso_archive: %d checks, %d failed\n", checks, failed);
     return failed != 0;

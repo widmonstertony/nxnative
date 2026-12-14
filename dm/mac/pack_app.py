@@ -29,7 +29,8 @@ import romfs as rfs
 import romfs_image
 import shader_lib
 import vol_space   # the space a build may write, with what APFS frees on demand
-MODULE_FILES = ('*.patched.bin', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder (build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code)
+MODULE_FILES = ('*.bin', '*.tr.idx', '*.fixups.tsv', '*.gates.tsv', '*.cuts.tsv', '*.obs.tsv', '*.changed.tsv', '*.exefs.tsv', 'nro.tsv')   # what the host reads from the module folder: ARM64 (*.patched.bin + tables; build_ipa.sh copies the same tables but changed.tsv: the iPhone's cheats never write code) or ARM32 (*.bin, *.tr.bin, *.tr.idx, *.fixups.tsv)
+ARM32_MODULE_EXTS = ('bin', 'tr.bin', 'tr.idx', 'fixups.tsv')   # arm32_xlate outputs required by loader.c map_image32
 MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ (not the Mac build's .metal sources or _b_build.json); an NVN game's b-<chain> goes in as one file of them (shader_lib.py)
 # read beside DM_NVN_SHMAP; any of them may be absent (a Vulkan or GL game has no c1_full.tsv). The shader pairs are the pipeline prebuild's (nvn_mtl.m pso_prebuild): without them the
 # app makes no pulling bases, a hybrid draw has no stand-in and a new pipeline compiles on the submit thread (build_ipa.sh copies them into the IPA the same way)
@@ -185,7 +186,7 @@ def info_plist(a, minos, icon):
          'DMLauncherCommands': ['update-prewarm']}
     p.update(DMForkPatches=fork_patches(), DMControllerMappings=1, NSIsTouchNative=True)
     if a.version: p['DMDisplayVersion'] = a.version
-    if a.package_version: p['DMPackageVersion'] = a.package_version
+    if getattr(a, 'package_version', None): p['DMPackageVersion'] = a.package_version
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
         p['DMPrewarmUploadURL'] = a.prewarm_upload_url
@@ -413,11 +414,27 @@ def selected_inputs(a, extras=()):
         p = getattr(a, name)
         if p and not (rfs.Path(p).is_dir() if name == 'romfs' else shader_lib.exists(p) if name == 'msl' else Path(p).is_dir()): raise SystemExit(f'no {name} directory at {p}')
     if a.marker and not (rfs.Path(a.romfs) / a.marker).exists(): raise SystemExit(f'no RomFS at {a.romfs} (missing {a.marker})')
-    mods = sorted({p for pat in MODULE_FILES for p in Path(a.patched).glob(pat) if not detritus(p.name)})
-    if not any(p.name.endswith('.patched.bin') for p in mods): raise SystemExit(f'no rewritten module in {a.patched}')
-    for p in mods:
-        if p.name.endswith('.patched.bin') and not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
+    patched = Path(a.patched)
+    mods = sorted({p for pat in MODULE_FILES for p in patched.glob(pat) if not detritus(p.name)})
+    arm64 = [p for p in mods if p.name.endswith('.patched.bin')]
+    arm32 = sorted({
+        p.name.removesuffix('.tr.bin') if p.name.endswith('.tr.bin') else
+        p.name.removesuffix('.tr.idx') if p.name.endswith('.tr.idx') else
+        p.name.removesuffix('.bin')
+        for p in mods if p.name.endswith(('.tr.bin', '.tr.idx')) or (p.name.endswith('.bin') and not p.name.endswith('.patched.bin'))
+    } | {
+        p.name.removesuffix('.fixups.tsv')
+        for p in mods if p.name.endswith('.fixups.tsv') and p.is_file() and re.search(rb'^# ARCH\s+(?:0x)?32\b', p.read_bytes(), re.M)
+    })
+    if not arm64 and not arm32: raise SystemExit(f'no rewritten module in {a.patched}')
+    if arm64 and arm32: raise SystemExit(f'mixed ARM64 and ARM32 modules in {a.patched}')
+    for p in arm64:
+        if not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
             raise SystemExit(f'no rewriter fixups for {p}')
+    for stem in arm32:
+        missing = [f'{stem}.{ext}' for ext in ARM32_MODULE_EXTS if not (patched / f'{stem}.{ext}').is_file()]
+        if missing:
+            raise SystemExit(f'incomplete translated module {stem} in {a.patched} (missing {", ".join(missing)})')
     msls = msl_inputs(a.msl) if a.msl else []
     if a.msl and not msls: raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []
@@ -526,6 +543,9 @@ def copy_runtime(python, sources, destination):
 
 
 def pack(a):
+    # In-process callers may predate the optional external-resource flags.
+    if not hasattr(a, 'external_romfs'): a.external_romfs = False
+    if not hasattr(a, 'external_shaders'): a.external_shaders = False
     out = Path(a.out).resolve()
     if out.suffix != '.app': raise SystemExit(f'the output must end in .app: {out}')
     key_file = Path(a.key).resolve() if getattr(a, 'key', None) else out.with_name(out.name + '.key')
@@ -643,7 +663,7 @@ def pack(a):
     sib = romfs.parent / PROGRAM_ROMFS   # the RomFS of the application's other programs, beside this one's where the host mounts them by program index (hle_fs.c; scripts/pack_nup.py)
     trees, lists = {'romfs': None if a.external_romfs else romfs, 'aoc': aoc, 'programs': sib if sib.is_dir() else None}, {'mods': mods, 'msl': [] if a.external_shaders else msls, 'gl': gls, 'pso': pso}
     clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
-    share_msl = a.share_shader_image and not extras and is_chain_library(msl) and len(msls) == 1 and msls[0].suffix == '.img' and clone['msl']
+    share_msl = getattr(a, 'share_shader_image', False) and not extras and is_chain_library(msl) and len(msls) == 1 and msls[0].suffix == '.img' and clone['msl']
     if is_chain_library(msl) and not share_msl: clone['msl'] = False   # copy_msl writes a filtered image
     need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
     if need:
@@ -829,7 +849,7 @@ def parse(argv):
     cloudkit = (a.cloudkit_profile, a.cloudkit_app_identifier, a.cloudkit_container, a.cloudkit_environment)
     if any(cloudkit) and not all(cloudkit):
         ap.error('all four --cloudkit-* options are required together')
-    if a.cloudkit_profile:
+    if getattr(a, 'cloudkit_profile', None):
         a.cloudkit_profile = str(a.cloudkit_profile.resolve())
     return a
 

@@ -210,6 +210,8 @@ The full [tested games table](dm/games/README.md#games) includes original Switch
 
 These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
+- [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](dm/games/04006F8002326000/README.md) — opening and island arrival tested with the Mac development build
+- [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md) — opening and Caldisla inn tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [DELTARUNE](dm/games/0400303021AAC000/README.md) — Chapter 1 opening tested
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested
@@ -217,6 +219,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md) — opening and training pitch tested with the Mac development build
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
+- [FINAL FANTASY VII REMAKE INTERGRADE](dm/games/040093D0233B0000/README.md) — opening and Mako Reactor 1 tested with the Mac development build
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md) — opening tested
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md) — opening tested
@@ -227,10 +230,12 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md) — menus and Mario Kart Stadium tested with the Mac development build
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
+- [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md) — opening and Tanamaar tested with the Mac development build
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md) — opening and Iwatodai Station tested with the Mac development build
+- [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md) — opening tested with the Mac development build
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md) — opening and Lumiose Station tested
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md) — opening and bedroom tested with the Mac development build
@@ -372,7 +377,8 @@ You can also pass a complete update folder directly, for example `~/Games/Donkey
 
 Use [Discussions](https://github.com/seedds/nxnative/discussions) for questions, ideas and reports on how games run on your Mac or iPhone. File bug reports in [Issues](https://github.com/seedds/nxnative/issues) and include the log. Follow frame rate, resolution and which Macs hold 60 fps in [Ocarina of Time: state on main](https://github.com/seedds/nxnative/discussions/1789).
 
-Share your game's `pso_user.tsv` in the pinned [prewarm lists discussion](https://github.com/seedds/nxnative/discussions/3291).
+Packaged Mac and iOS apps for NVN games share new pipelines automatically and can download updated community lists from settings ([Prewarm contributions](docs/settings.md#prewarm-contributions)).
+
 Upstream games tested on Mac or iPhone; these results do not certify the legacy target. See the [fork device status](docs/fork-status.md) and the [per-game notes](dm/games/README.md#games) for tested platforms, progress and known issues:
 
 The upstream modern path targets iOS / iPadOS 26 or later and compatible hardware. This fork additionally builds for iOS / iPadOS 16.1 and 17 with a separate legacy backend, BC texture handling and verified shader companions. Layered rendering, sampler limits and image atomics still restrict individual games on older GPUs. A provisional IPA for an unregistered game may not start.

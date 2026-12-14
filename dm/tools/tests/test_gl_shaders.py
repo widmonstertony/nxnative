@@ -53,6 +53,12 @@ class GameMakerShaders(unittest.TestCase):
 
 
 class Fixups(unittest.TestCase):
+    def test_rect_precision_only_removed_when_unused_in_es(self):
+        default = 'precision highp sampler2DRect;\n'
+        es = '#version 320 es\n' + default
+        for src in (es + 'uniform sampler2DRect image;\n', '#version 450\n' + default):
+            self.assertEqual(gl_shaders.fixups(src, 'frag'), src)
+
     def test_builtins_declared_as_varyings(self):
         v = gl_shaders.fixups(VERT, 'vert')
         self.assertNotIn('out vec4 gl_Position;', v)
@@ -99,6 +105,51 @@ class Fixups(unittest.TestCase):
                              'uniform float kept;\n#line 42\n'
                              'void main()\n{\n\tfor (;;) break;\n\tif (gl_FragCoord.x < 0.0) discard;;\n}\n'))
         self.assertEqual(gl_shaders.empty_declarations(g), g)
+
+    def test_legacy_version_preprocess_and_shadow_lowering(self):
+        # Preprocessing under the original #version keeps __VERSION__ == 110 so #if (__VERSION__ >= 130)
+        # stays on the plain-uniform branch; macro-redefined gl_FragColor does not inject a dead gm_FragColor;
+        # legacy shadow2D/shadow2DProj calls lower to vec4(vec3(texture*(...)), 1.0).
+        vert = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  layout(std140) uniform b_Transform { mat4 u_m4Proj; };\n'
+                b'#else\n'
+                b'  uniform mat4 u_m4Proj;\n'
+                b'#endif\n'
+                b'attribute vec4 a_pos;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { v_uv = a_pos; gl_Position = u_m4Proj * a_pos; }\n')
+        frag = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  out vec4 o_out[1];\n'
+                b'  #define gl_FragColor (o_out[0])\n'
+                b'#endif\n'
+                b'uniform sampler2DShadow u_shadow;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { gl_FragColor = shadow2DProj(u_shadow, v_uv) * shadow2D(u_shadow, v_uv.xyz); }\n')
+        frag_macro = (b'#version 150\n'
+                      b'out vec4 o_out[1];\n'
+                      b'#define gl_FragColor (o_out[0])\n'
+                      b'void main() { gl_FragColor = vec4(1.0); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            vr = gl_shaders.translate(vert, 'vert', 'aaaa1111bbbb2222', td)
+            self.assertIsNotNone(vr)
+            msl_v, fields_v = vr
+            self.assertTrue(any(f.startswith('u:u_m4Proj=') for f in fields_v), fields_v)
+            self.assertFalse(any('b_Transform' in f for f in fields_v), fields_v)
+            self.assertTrue(Path(msl_v).exists())
+
+            fr = gl_shaders.translate(frag, 'frag', 'cccc3333dddd4444', td)
+            self.assertIsNotNone(fr)
+            msl_f, fields_f = fr
+            self.assertTrue(any(f.startswith('t:u_shadow=') for f in fields_f), fields_f)
+            self.assertIn('[[color(0)]]', Path(msl_f).read_text())
+
+            fm = gl_shaders.translate(frag_macro, 'frag', 'eeee5555ffff6666', td)
+            self.assertIsNotNone(fm)
+            msl_text = Path(fm[0]).read_text()
+            self.assertIn('o_out_0', msl_text)
+            self.assertNotIn('gm_FragColor', msl_text)
 
     def test_named_block_members(self):   # Mark of the Ninja: Remastered finds cbuffer_wvp by its member mtxPVW (glGetActiveUniform, glGetActiveUniformsiv)
         refl = {'types': {'_S': {'name': 'S', 'members': [{'name': 'a', 'type': 'float', 'offset': 0}, {'name': 'm', 'type': 'mat2', 'offset': 16, 'matrix_stride': 8, 'row_major': True}]}}}
@@ -236,6 +287,29 @@ class Sources(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
+    def test_es_unused_rectangle_sampler_precision(self):
+        src = (b'#version 320 es\nprecision highp float;\n#define RECT sampler2DRect\n'
+               b'precision highp RECT; precision mediump sampler2D;\n'
+               b'uniform sampler2D tex;\nout vec4 c;\nvoid main() { c = texture(tex, vec2(0.5)); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', 'a' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('t:tex=0:1:sampler2D', result[1])
+
+    def test_struct_array_locations_and_scalar_bool_mix(self):
+        src = (b'#version 320 es\nprecision highp float;\n'
+               b'struct Light { vec4 color; bool enabled; float unused; }; uniform Light lights[2];\n'
+               b'out vec4 color; void main() { color = mix(mix(lights[0].color, lights[1].color, 0.5),'
+               b' vec4(1.0), lights[1].enabled); }')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '7' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = result[1]
+            self.assertIn('u:lights[0].color=0:vec4:0:0', rows)
+            self.assertIn('u:lights[1].color=32:vec4:0:0', rows)
+            self.assertIn('u:lights[1].enabled=48:bool:0:0', rows)
+            self.assertFalse(any('unused' in row for row in rows))
+
     def test_es300_preprocesses_before_promoting_for_spirv(self):
         src = (b'#version 300 es\n#if __VERSION__ != 300\n#error expected ES 3.00\n#endif\n'
                b'precision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n')

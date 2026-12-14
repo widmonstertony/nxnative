@@ -200,16 +200,18 @@ class HostMSL(unittest.TestCase):
         makes = []
 
         def run(cmd, log, env=None, cwd=None):
+            if cmd[0] == 'make': makes.append(cmd)
             if f'gen/{GAME}/dmhost' in cmd:   # the host itself (make gen/<id>/dmhost), which the script copies to out
                 self.assertTrue(self.header.is_file(), 'the host build needs the header the key fingerprints')
                 builds.append(cmd)
                 built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(b'host executable')
             else:
-                self.assertIn('host_msl', cmd)
+                self.assertIn('host_headers', cmd)
                 p = real_run(['make', '-s', f'GAME={GAME}', 'host_msl', *[a for a in cmd if a.startswith('PYTHON=')]], cwd=cwd, env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
         def command(cmd, **kw):
+            if cmd[0] == 'make': makes.append(cmd)
             return NS(returncode=0, stdout=DRY if cmd[0] == 'make' else 'test toolchain', stderr='')
 
         with patch.object(nsp, 'apple_silicon', return_value=True), patch.object(nsp, 'run', side_effect=run), patch.object(nsp.subprocess, 'run', side_effect=command):
@@ -225,7 +227,7 @@ class HostMSL(unittest.TestCase):
             self.assertEqual(len(builds), 3)
 
         self.assertTrue(any('-n' in cmd for cmd in makes), 'the dry run must use the same interpreter')
-        self.assertTrue(any('host_msl' in cmd for cmd in makes), 'the generation run must use the same interpreter')
+        self.assertTrue(any('host_headers' in cmd for cmd in makes), 'the generation run must use the same interpreter')
         for cmd in makes:
             self.assertIn('PYTHON=' + sys.executable, cmd)
 

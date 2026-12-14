@@ -32,8 +32,7 @@ HLE_FORCE("_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_", "system / application vol
 HLE_FORCE("_ZN2nn2oe24SetExpectedVolumeBalanceEff", "volume balance; the host ignores it", void, h_oe_SetVolBal, float sys, float app) { (void)sys; (void)app; }
 // Program total active time (nn::TimeSpan, nanoseconds): the host's monotonic time since startup
 HLE_FORCE("_ZN2nn2oe25GetProgramTotalActiveTimeEv", "total active time → time since the host started", int64_t, h_oe_ActiveTime, void) { return (int64_t)(now_ns() - g_t0_ns); }
-HLE_FORCE("_ZN2nn2oe31EnterExitRequestHandlingSectionEv", "exit request critical section; the host exits through SIGTERM / the lifecycle", void, h_oe_EnterExit, void) {}
-HLE_FORCE("_ZN2nn2oe31LeaveExitRequestHandlingSectionEv", "exit request critical section; the host ignores it", void, h_oe_LeaveExit, void) {}
+// Enter/LeaveExitRequestHandlingSection live in hle_oe.c beside the notification queue
 
 // ---------- time ----------
 // CalendarTime = { int16 year; int8 month, day, hour, minute, second }, returned by value (within 8 bytes, in x0)
@@ -629,7 +628,8 @@ static void *vsync_thread(void *arg) {
     uint64_t period = (uint64_t)(1e9 / hz), next = now_ns() + period, seen = 0;
     for (;;) {
         if (!e) period = nvn_vsync_hz() == 120 ? 1000000000ull / 120 : 1000000000ull / 60;   // follows 120 fps (a game that waits for each vblank is held to its rate)
-        if (!e && mtl_link_wait_vsync(&seen, 2 * period)) { if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
+        uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);   // never less than two 60 Hz periods: a moved 120 Hz ProMotion callback (17-29 ms) is not a silent link
+        if (!e && mtl_link_wait_vsync(&seen, lt)) { if (!vsync_tick(v)) break; next = now_ns() + period; continue; }
         vsync_sleep_until(next);
         if (!vsync_tick(v)) break;
         next += period; uint64_t after = now_ns(); if (after >= next) next = after + period;   // do not fire back-to-back catch-up ticks after a stall
