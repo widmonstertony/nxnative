@@ -208,10 +208,13 @@ import NXLauncher
     /// Switch 2 titles absent from blawar/titledb (such as Ocarina of Time, 0400486024DEC000) use the verified fallback map,
     /// while a title present in the list (Donkey Kong Bananza) keeps the list's own banner.
     func testFallbackBannersCoverMissingSwitch2TitlesWithoutOverridingTheList() async throws {
-        XCTAssertEqual(ArtworkStore.fallbackBanners.count, 8)
+        // TonTon also has two explicit Switch fallbacks. Native Mac covers stay local.
+        let switchIDs = Set(ArtworkStore.fallbackBanners.keys.filter { !$0.hasPrefix("0400") })
+        XCTAssertEqual(switchIDs, ["010051400B17A000", "01005E6010114000"])
+        XCTAssertEqual(ArtworkStore.fallbackBanners.keys.filter { $0.hasPrefix("0400") }.count, 8)
         XCTAssertNotNil(ArtworkStore.fallbackBanners["0400486024DEC000"])
         for (id, link) in ArtworkStore.fallbackBanners {
-            XCTAssertNotNil(id.range(of: "^0400[0-9A-F]{12}$", options: .regularExpression), id)
+            XCTAssertNotNil(id.range(of: "^(0100|0400)[0-9A-F]{12}$", options: .regularExpression), id)
             let url = try XCTUnwrap(URL(string: link), id)
             XCTAssertEqual(url.scheme, "https")
             XCTAssertTrue(ArtworkStore.imageHosts.contains(url.host ?? ""), link)

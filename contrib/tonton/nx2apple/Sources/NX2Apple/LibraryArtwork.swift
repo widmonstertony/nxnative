@@ -3,14 +3,17 @@ import NXCore
 
 /// Which file a game's hero or thumbnail shows, the same for the library, the panel's live preview and console mode.
 extension GameLibrary {
-    /// The artwork files there are for a slot, best first. The hero: the player's own choice, then the game's eShop key art
+    /// The artwork files there are for a slot, best first. The hero: the player's own choice, then bundled artwork and the game's eShop key art
     /// (ArtworkStore, or its first screenshot when it has no banner, as the panel's default), then an existing repository gameplay
-    /// screenshot, then the app icon. A thumbnail: its own choice, else exactly the hero's.
+    /// screenshot, then the app icon. A thumbnail can have its own bundled banner.
     static func artworkURLs(for game: LibraryGame, slot: ArtworkSlot = .hero, repo: String, banners: URL = ArtworkStore.shared.directory) -> [URL] {
         var urls: [URL] = []
         if slot == .thumbnail, let url = file(for: game.artwork.thumbnail, of: game, banners: banners) { urls.append(url) }
         if let url = file(for: game.artwork.hero, of: game, banners: banners) { urls.append(url) }
         if !game.artworkPath.isEmpty, FileManager.default.fileExists(atPath: game.artworkPath) { urls.append(URL(fileURLWithPath: game.artworkPath)) }   // not copied yet
+        // Native TonTon games can ship both slots. The hero leaves the title area clear.
+        if let url = bundledArtwork(slot, of: game) { urls.append(url) }
+        if let url = bundledArtwork(slot == .thumbnail ? .hero : .thumbnail, of: game) { urls.append(url) }
         if let url = ArtworkStore.cachedBanner(game.titleID, in: banners) { urls.append(url) }
         else if let url = ArtworkStore.cachedCandidate(.screenshot(0), titleID: game.titleID, in: banners) { urls.append(url) }   // no banner: the first screenshot, the panel's default
         func normalized(_ s: String) -> String {
@@ -30,11 +33,18 @@ extension GameLibrary {
         return urls
     }
 
+    private static func bundledArtwork(_ slot: ArtworkSlot, of game: LibraryGame) -> URL? {
+        guard !game.appPath.isEmpty else { return nil }
+        let file = slot == .hero ? "TonTonHero.jpg" : "TonTonBanner.jpg"
+        let url = URL(fileURLWithPath: game.appPath).appendingPathComponent("Contents/Resources/" + file)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     /// The file a choice shows, if it has one. A screenshot has none until it is downloaded (ArtworkStore.candidate).
     private static func file(for choice: ArtworkChoice?, of game: LibraryGame, banners: URL) -> URL? {
         let url: URL?
         switch choice?.source {
-        case .banner: url = ArtworkStore.cachedBanner(game.titleID, in: banners)
+        case .banner: url = ArtworkStore.cachedBanner(game.titleID, in: banners) ?? bundledArtwork(.thumbnail, of: game)
         case .imported(let name) where name == URL(fileURLWithPath: name).lastPathComponent && name != "..":   // a name in the game's folder, never a path
             url = ArtworkStore.customDirectory(for: game.id, in: banners).appendingPathComponent(name)
         case .screenshot?: url = choice.flatMap { ArtworkStore.cachedCandidate($0.source, titleID: game.titleID, in: banners) }
