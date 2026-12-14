@@ -123,7 +123,7 @@ static int g_oot_visibility_credit = -1;
 static uint64_t g_oot_visibility_fences[ALLOC_VIS_TRANSIENT];
 static int g_vbuf_cache = 1, g_buffer_offset_cache = 1;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_buffer_offset_calls;
-static id<MTLBuffer> g_present_uv[3];
+static id<MTLBuffer> g_present_uv[6];
 static NSString *g_shmap_path;
 static void pso_pend_harvest(void);
 int g_bloom_q = -1;   // Bloom 1/4 starting point (non-static: real-device same-process alternation sets it to 0 / 1 directly)
@@ -594,10 +594,12 @@ void mtl_init(void) {
     if (!g_q) MDIE("【红】Cannot create the iOS 17 command queue");
     g_alloc_n = 3;
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
         g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("建立出图 UV 缓冲[%d] 失败", i);
         res_add(g_present_uv[i]);
+    }
+    for (int i = 0; i < 3; i++) {
         g_bloomq_const[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_bloomq_const[i]) MDIE("建立泛光 1/4 常量缓冲[%d] 失败", i);
         res_add(g_bloomq_const[i]);
@@ -17716,7 +17718,23 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
 // Game picture needed by the whole-window screenshot (front end window_shot; no longer does drawViewHierarchy on a Metal layer with the display link attached): at the next present, the present thread draws the same frame
 // with the same encoding as the present (present_encode) into an offscreen texture of the same size as the swapchain, and after the GPU finishes hands out a CGImage in the completion callback (the callback does not block the present). Guarded by g_shotq_mu
 static void (^g_grab_cb)(CGImageRef img);
-void mtl_grab_next_present(void (^cb)(CGImageRef img)) { pthread_mutex_lock(&g_shotq_mu); g_grab_cb = [cb copy]; pthread_mutex_unlock(&g_shotq_mu); }
+static uint64_t g_grab_token;
+void mtl_grab_next_present(void (^cb)(CGImageRef img)) { pthread_mutex_lock(&g_shotq_mu); g_grab_cb = [cb copy]; g_grab_token++; pthread_mutex_unlock(&g_shotq_mu); }
+uint64_t dm_gfx_capture_next(void (*cb)(void *cgimage, void *ctx), void *ctx) {
+    if (!cb) return 0;
+    pthread_mutex_lock(&g_shotq_mu);
+    uint64_t tok = ++g_grab_token;
+    g_grab_cb = [^(CGImageRef img) { cb((void *)img, ctx); } copy];
+    pthread_mutex_unlock(&g_shotq_mu);
+    return tok;
+}
+void dm_gfx_capture_cancel(uint64_t token) {
+    if (!token) return;
+    pthread_mutex_lock(&g_shotq_mu);
+    if (g_grab_token == token) g_grab_cb = nil;
+    pthread_mutex_unlock(&g_shotq_mu);
+}
+void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
 static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz) {
     pthread_mutex_lock(&g_shotq_mu); void (^cb)(CGImageRef) = g_grab_cb; g_grab_cb = nil; pthread_mutex_unlock(&g_shotq_mu);
     if (!cb) return;
@@ -18047,16 +18065,31 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 }
 // Live presents encode on one thread and one classic Metal queue. The scaler's
 // tracked private textures can be reused in queue order without a CPU wait.
+static _Atomic int g_legacy_upscale_mode = -1;
+static int legacy_present_upscale_on(void) {
+    int v = atomic_load_explicit(&g_legacy_upscale_mode, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_PRESENT_UPSCALE");
+    const char *u = getenv("DM_UPSCALER");
+    int requested = (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) ||
+                    ((!e || !*e) && u && (!strcmp(u, "metalfx") || !strcmp(u, "1")));
+    v = requested && g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev] ? 1 : 0;
+    if (requested && !v) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
+    atomic_store_explicit(&g_legacy_upscale_mode, v, memory_order_relaxed);
+    return v;
+}
+void mtl_set_present_upscale(int on) {
+    int sup = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+    int v = (on && sup) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g_legacy_upscale_mode, v, memory_order_relaxed);
+    if (prev != v) MLOG("present upscaling (MetalFX spatial, classic Metal): %s (live toggle)", v ? "on" : "off");
+}
+int mtl_get_present_upscale(void) { return legacy_present_upscale_on(); }
+
 static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> raw,
                                             MTLOrigin origin, MTLSize size, MTLViewport vp,
                                             MTLPixelFormat output_format) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *e = getenv("DM_PRESENT_UPSCALE");
-        int requested = e && (!strcmp(e, "metalfx") || !strcmp(e, "1"));
-        enabled = requested && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
-        if (requested && !enabled) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
-    }
+    int enabled = legacy_present_upscale_on();
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
     if (!enabled || !size.width || !size.height || w < size.width || h < size.height ||
         (w == size.width && h == size.height)) return nil;
@@ -18183,6 +18216,8 @@ static void classic_present_done(void) {
     pthread_cond_broadcast(&g_pq_cv);
     pthread_mutex_unlock(&g_pq_mu);
 }
+#include "nvn_fg_legacy.inc"
+
 static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], id<CAMetalDrawable> supplied, double target_ts, double queued_at) {
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
@@ -18238,6 +18273,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+    double fg_half_period = 0;
+    if (!supplied && !g_link_owns_layer && oot_fg_present_halfway(layer, src, crop, period, &fg_half_period)) {
+        period = fg_half_period;
+    }
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;

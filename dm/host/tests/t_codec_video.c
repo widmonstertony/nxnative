@@ -51,7 +51,8 @@ static OSStatus vt_test_create(CFAllocatorRef allocator, CMVideoFormatDescriptio
     return vt_create_status;
 }
 
-uint64_t now_ns(void) { return 1; }
+static _Atomic uint64_t test_now = 1;
+uint64_t now_ns(void) { return atomic_load(&test_now); }
 static unsigned guest_threads;
 unsigned dm_guest_pthreads_alive(void) { return guest_threads; }
 __thread _Atomic int dm_host_work;   // hle_thread.c
@@ -389,6 +390,32 @@ int main(void) {
     assert(dm_movie_hz() == 60);
     assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
     assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+    // Under a 30 fps target (issue #4073): a time-paced 60 fps stream (2 pictures per present) keeps dm_movie_hz() == 0; a starved 1-picture-per-present stream lifts to 60,
+    // keeps its lift across a Flush (loop), and ends on Stop
+    {   uint64_t pres = 1, t = 10000000000ull;
+        atomic_store(&test_now, t); dm_movie_present(pres, 30);
+        for (int f = 0; f < 10; f++) {
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            for (int j = 0; j < 2; j++) {
+                h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1);
+                assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, (int64_t)(f * 2 + j) * 16666667, false));
+                settle(dec); assert(h_gs_trywait(&sync));
+            }
+            assert(dm_movie_hz() == 0);
+        }
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        // Starved 1-picture-per-present 60 fps stream: pictures pre-decoded in held[] (decoded == 0 on release) lift after MD_RATE_PICS
+        for (int k = 0; k < MD_RATE_PICS; k++) {
+            assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 2000000000 + (int64_t)k * 16666667, false));
+            settle(dec);
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && h_gs_trywait(&sync));
+        }
+        assert(dm_movie_hz() == 60);
+        assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        dm_movie_present(0, 0);
+    }
     assert(!h_cv_vp9fin(dec) && !cv_of(dec) && !g_ev[ev_slot(ev)].bound);
     // A decoder initialised again in the same memory, cleared in between (Donkey Kong Bananza's second movie): its event is bound anew.
     // Finalized with packets it has not decoded: its thread ends first, and they go with it

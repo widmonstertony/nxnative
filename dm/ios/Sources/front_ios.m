@@ -1,5 +1,5 @@
 #include <TargetConditionals.h>
-#if !defined(DM_NVN_MODERN_RENDERER)
+#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
 #include "front_ios_legacy.inc"
 #else
 // iOS front end (the iOS implementation of front.h): a Metal view of the picture's shape (16:9, or what the game presents: front_picture_shape) + a full-screen virtual gamepad layer (DmGamepad.m). Where they go is DmLayout.h's: in landscape the picture
@@ -38,6 +38,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "ios_audio_channels.h"
 
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -54,6 +55,7 @@ static void front_ios_notify_ask(void);
 static void front_ios_power_watch(void);
 static void screen_refresh(void);
 static void front_ios_audio_watch(void);
+static void front_ios_audio_mute_changed(void);
 static UILabel *front_ios_fps_label(void);
 
 @interface DmGameView : UIView
@@ -63,9 +65,11 @@ static UILabel *front_ios_fps_label(void);
 + (Class)layerClass { return CAMetalLayer.class; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
-        [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
-            [(UIView *)environment setNeedsLayout];
-        }];
+        if (@available(iOS 17.0, *)) {
+            [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+                [(UIView *)environment setNeedsLayout];
+            }];
+        }
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
         front_hdr_layer_apply(l, 0);   // the game's sRGB bytes, labelled as such (HDR output, below)
@@ -73,6 +77,11 @@ static UILabel *front_ios_fps_label(void);
         self.backgroundColor = UIColor.blackColor;
     }
     return self;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (@available(iOS 17.0, *)) return;
+    if (previous && previous.displayScale != self.traitCollection.displayScale) [self setNeedsLayout];
 }
 - (void)didMoveToWindow { [super didMoveToWindow]; [self setNeedsLayout]; screen_refresh(); }   // the phone's screen or a TV's (DmTVSceneDelegate)
 - (void)layoutSubviews {   // render at the pixels of the screen the view is on (an iPad window can move to another), at most maxPixelWidth across
@@ -223,7 +232,9 @@ static void launcher_done(void) { [g_root startGame]; }
     self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
     self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
     self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
-    self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    if (@available(iOS 17.0, *)) {
+        self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    }
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];
@@ -239,6 +250,8 @@ static void launcher_done(void) { [g_root startGame]; }
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
+    const char *mute = getenv("DM_AUDIO_MUTE");
+    if (mute) dm_audio_mute_set(atoi(mute) != 0);
     front_ios_boot();
 }
 - (void)viewDidLayoutSubviews {
@@ -341,6 +354,8 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // The settings the in-game menu offers (GameMenu.swift, from the gamepad's menu button), each taking effect while the game runs; the launcher's other settings need the next start.
 // value NULL: only whether env is one of them; otherwise apply it (GameMenu.swift has saved it and put it in the environment). Console mode changes as on a Switch put in or taken out of its
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
+__attribute__((weak)) void mtl_set_present_upscale(int on) { (void)on; }
+__attribute__((weak)) void mtl_set_framegen(int on) { (void)on; }
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
@@ -368,8 +383,36 @@ bool dm_setting_live(const char *env, const char *value) {
     }
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
+    if (!strcmp(env, "DM_METAL_HUD")) {
+        if (value && g_layer) {
+            int on = atoi(value) != 0;
+            g_layer.developerHUDProperties = @{@"mode": on ? @"default" : @"disabled"};
+            LOG("front end: Metal performance HUD %s (in-game menu)", on ? "on" : "off");
+        }
+        return true;
+    }
+    if (!strcmp(env, "DM_PRESENT_UPSCALE") || !strcmp(env, "DM_UPSCALER")) {
+        if (value) {
+            int on = !strcmp(value, "metalfx") || atoi(value) > 0;
+            mtl_set_present_upscale(on);
+        }
+        return true;
+    }
+    if (!strcmp(env, "DM_FRAMEGEN")) {
+        if (value) mtl_set_framegen(atoi(value) > 0);
+        return true;
+    }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+    if (!strcmp(env, "DM_AUDIO_MUTE")) {
+        if (value) {
+            int m = atoi(value) != 0;
+            dm_audio_mute_set(m);
+            LOG("front end: sound %s (in-game menu)", m ? "muted" : "unmuted");
+            front_ios_audio_mute_changed();
+        }
+        return true;
+    }
     return false;
 }
 @interface DmTVSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -799,16 +842,28 @@ void front_save_failed(int err) {
 // the category is Playback, as a game's or media app's: the ring / silent switch does not mute it (the default SoloAmbient follows the switch, which silenced the game whenever the phone was on silent) and it still interrupts other apps' audio.
 // Set once at boot and again on return to the foreground (the system may reset it after an interruption)
 static int g_session_off;   // the last activation failed (another app or a call still held the session): tried again when the app becomes active
-// Six channels when the route takes them (HDMI, a multichannel interface or dock): the session's maximum is the route's, and it stays 2 on headphones, AirPods included.
-// Asked at activation and again on each route change (front_ios_audio_watch), since a preference does not carry from one route to the next
+// Default to stereo (2 channels, clamped to the route's maximum on mono routes): unlike macOS, iOS has no HDMI speaker-layout setting or API
+// (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
+// Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
+// including an explicit 2-channel request when an HDMI route opens at 6 channels on its own (GitHub issue #3826)
 static void front_ios_audio_channels(AVAudioSession *s) {
-    NSError *e = nil; NSInteger most = s.maximumOutputNumberOfChannels, want = most >= 6 ? 6 : 2;
-    if (want > 2 && ![s setPreferredOutputNumberOfChannels:want error:&e]) LOG("[RED] audio session: %ld output channels could not be set: %s", (long)want, e.localizedDescription.UTF8String);
+    NSError *e = nil;
+    NSInteger most = s.maximumOutputNumberOfChannels;
+    const char *env = getenv("DM_AUDIO_CHANNELS");
+    dm_ios_audio_channel_plan plan = dm_ios_audio_channel_plan_for(most, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, env);
+    if (plan.invalid_env)
+        LOG("audio session: ignoring invalid DM_AUDIO_CHANNELS=\"%s\"; using stereo (expected 2, 6, 0, or auto)", env);
+    if (plan.capped)
+        LOG("audio session: output channels capped to 2 (%s)", plan.from_env ? "DM_AUDIO_CHANNELS" : "iOS default; set DM_AUDIO_CHANNELS=6 for 5.1");
+    if (plan.set_preferred && ![s setPreferredOutputNumberOfChannels:plan.want error:&e])
+        LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
 void front_ios_audio_session(void) {
     AVAudioSession *s = AVAudioSession.sharedInstance; NSError *e = nil;
-    if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
+    // Mix with other apps while muted so music or podcasts keep playing; otherwise keep exclusive Playback so the ring/silent switch does not mute the game.
+    AVAudioSessionCategoryOptions opts = dm_audio_muted() ? AVAudioSessionCategoryOptionMixWithOthers : 0;
+    if (![s setCategory:AVAudioSessionCategoryPlayback withOptions:opts error:&e]) LOG("[RED] audio session category could not be set: %s", e.localizedDescription.UTF8String);
     [s setPreferredSampleRate:48000 error:nil];
     if (![s setPreferredIOBufferDuration:0.005 error:&e]) LOG("[RED] audio session I/O buffer duration could not be set: %s", e.localizedDescription.UTF8String);
     g_session_off = ![s setActive:YES error:&e];
@@ -824,6 +879,7 @@ int dm_ios_output_channels(void) { return (int)AVAudioSession.sharedInstance.out
 // All of this runs on the main queue, like the scene callbacks
 static int g_audio_bg, g_audio_intr;
 static void front_ios_audio_apply(void) { dm_audio_suspend(g_audio_bg || g_audio_intr); }
+static void front_ios_audio_mute_changed(void) { if (!g_audio_bg && !g_audio_intr) front_ios_audio_session(); }
 static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *previous, NSArray<AVAudioSessionPortDescription *> *current) {
     if (previous.count != current.count) return NO;
     for (NSUInteger i = 0; i < current.count; i++) {

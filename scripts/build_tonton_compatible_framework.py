@@ -234,7 +234,7 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     srcs.append((glue, glue.name))
     cc = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', f'arm64-apple-ios{minimum}']
     cpu_flags = [] if renderer == 'metal4' else ['-mcpu=apple-a10']
-    common = [*cpu_flags, '-O2', '-fvisibility=hidden', '-std=gnu11',
+    common = [*cpu_flags, '-O2', '-fvisibility=hidden',
               *('-I' + d for d in flags('HEADER_SEARCH_PATHS')),
               *('-I' + str(d) for d in (srcdir, abi, host)), *flags('OTHER_CFLAGS'),
               *(f'-D{c}=TT_{title}_{c}' for c in sorted(classes)),
@@ -261,7 +261,16 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     def compile_unit(item):
         source, base = item
         obj = build_dir / (base + '.o')
-        opts = ['-fobjc-arc', '-fblocks'] if source.suffix == '.m' else []
+        if source.suffix in ('.cpp', '.cc', '.cxx'):
+            opts = ['-std=c++17', '-stdlib=libc++']
+        elif source.suffix == '.mm':
+            opts = ['-std=c++17', '-stdlib=libc++', '-fobjc-arc', '-fblocks']
+        elif source.suffix == '.m':
+            opts = ['-std=gnu11', '-fobjc-arc', '-fblocks']
+        elif source.suffix == '.c':
+            opts = ['-std=gnu11']
+        else:
+            opts = []
         if base == 'dm_main.c':
             opts += ['-Dmain=dm_main']
         call_logged(cc + common + opts + ['-c', str(source), '-o', str(obj)], build_dir / (base + '.log'))
@@ -294,7 +303,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
                  *linkflags, *flags('DM_FRAMEWORKS'),
                  *[arg for f in ('UIKit', 'Foundation', 'AVFoundation', 'CoreMotion', 'CoreGraphics', 'CoreText',
                                  'QuartzCore', 'GameController', 'AudioToolbox', 'VideoToolbox', 'CoreMedia',
-                                 'CoreVideo', 'Metal', 'MetalKit', 'MetalFX') for arg in ('-framework', f)],
+                                 'CoreVideo', 'Metal', 'MetalKit', 'MetalFX',
+                                 'UserNotifications', 'Photos', 'ImageIO', 'UniformTypeIdentifiers') for arg in ('-framework', f)],
                  '-lz', '-lc++', '-o', str(executable)]
     call_logged(link, build_dir / 'link.log')
     subprocess.run([sys.executable, str(ios / 'tools/set_text_maxprot.py'), str(executable)],

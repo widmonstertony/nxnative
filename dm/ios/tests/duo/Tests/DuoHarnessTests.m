@@ -14,8 +14,15 @@
 #import "DuoHarnessRuntime.h"
 #import "DmRotation.h"
 #include "dm_input.h"
+#include "hle.h"
 #include <math.h>
 #include <stdio.h>
+
+// UIKit stores a frame as center + bounds, so reading back a fractional-width frame can differ from the set rect in the last bits
+static BOOL DuoRectsMatch(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.001 && fabs(a.origin.y - b.origin.y) < 0.001 &&
+           fabs(a.size.width - b.size.width) < 0.001 && fabs(a.size.height - b.size.height) < 0.001;
+}
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
 void dm_gamepad_inactive(void);           // DmGamepad.m
 
@@ -103,11 +110,14 @@ static NSUInteger gDuoHarnessProbeViewClassSerial;
 @interface DuoFakeTouch : NSObject
 @property (nonatomic) CGPoint point;
 @property (nonatomic) NSTimeInterval timestamp;
+@property (nonatomic) UITouchType touchType;
 - (CGPoint)locationInView:(UIView *)view;
+- (UITouchType)type;
 @end
 
 @implementation DuoFakeTouch
 - (CGPoint)locationInView:(UIView *)view { (void)view; return self.point; }
+- (UITouchType)type { return self.touchType; }
 @end
 
 @interface UIView (DuoMenuDragTest)
@@ -291,6 +301,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
 @interface DuoHarnessTests : XCTestCase
 @property (nonatomic, strong) id savedLayout;
 @property (nonatomic, strong) id savedMenuPosition;
+@property (nonatomic, strong) NSDictionary<NSString *, id> *savedPadCustom;
 @property (nonatomic) BOOL controllerListOverridden;
 @property (nonatomic) BOOL keyboardOverridden;
 - (void)setHarnessControllers:(NSArray<GCController *> * _Nullable)controllers notification:(NSNotificationName _Nullable)notification;
@@ -307,6 +318,13 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     self.savedLayout = [defaults objectForKey:@"DmPadLayout"];
     self.savedMenuPosition = [defaults objectForKey:@"DmMenuPosition"];
     [defaults removeObjectForKey:@"DmMenuPosition"];
+    NSMutableDictionary *savedCustom = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"DmPadSwapFace", @"DmPadShow", @"DmPadScale", @"DmPadOpacity"]) {
+        id val = [defaults objectForKey:key];
+        if (val) savedCustom[key] = val;
+        [defaults removeObjectForKey:key];
+    }
+    self.savedPadCustom = savedCustom;
     [defaults setObject:@1 forKey:@"DmPadLayout"];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
     [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:nil];
@@ -319,6 +337,11 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     else [defaults removeObjectForKey:@"DmPadLayout"];
     if (self.savedMenuPosition) [defaults setObject:self.savedMenuPosition forKey:@"DmMenuPosition"];
     else [defaults removeObjectForKey:@"DmMenuPosition"];
+    for (NSString *key in @[@"DmPadSwapFace", @"DmPadShow", @"DmPadScale", @"DmPadOpacity"]) {
+        id val = self.savedPadCustom[key];
+        if (val) [defaults setObject:val forKey:key];
+        else [defaults removeObjectForKey:key];
+    }
     if (self.keyboardOverridden) {
         @synchronized (GCKeyboard.class) {
             Method original = class_getClassMethod(GCKeyboard.class, @selector(coalescedKeyboard));
@@ -513,12 +536,13 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     }
 }
 
-- (void)testPortraitTwoDimensionalStickAndFaceAnchorsAndKeepsDpadInactive {
+- (void)testPortraitStickWithoutDpadCentersOnLeftAnchorAndKeepsDpadInactive {
     CGRect bounds = CGRectMake(0, 0, 390, 844);
     UIEdgeInsets insets = UIEdgeInsetsMake(59, 0, 34, 0);
     DmLayout layout = [self portraitControlLayoutForBounds:bounds insets:insets division:CGRectNull];
-    [NSUserDefaults.standardUserDefaults setObject:@0 forKey:@"DmPadLayout"];
     UIView *pad = [self padForLayout:layout bounds:bounds];
+    dm_pad_control_set(1, false);
+    [pad layoutIfNeeded];
 
     CGRect lower = layout.controls;
     CGFloat u = MIN(MIN(lower.size.height / 430.0, lower.size.width / 700.0), 1.3);
@@ -527,7 +551,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     CGPoint rightAnchor = CGPointMake(CGRectGetMinX(lower) + 0.72 * lower.size.width, leftAnchor.y);
     CGRect stickRing = [self largestShapePathBoundsInLayer:pad.layer];
     XCTAssertEqualWithAccuracy(CGRectGetMidX(stickRing), leftAnchor.x, 0.5,
-                               @"In 2D, the left stick itself occupies the left portrait anchor");
+                               @"With D-pad hidden, the left stick itself occupies the left portrait anchor");
     XCTAssertEqualWithAccuracy(CGRectGetMidY(stickRing), leftAnchor.y, 0.5);
     CGPoint faces = [self faceDiamondCenterInPad:pad];
     XCTAssertEqualWithAccuracy(faces.x, rightAnchor.x, 0.5);
@@ -537,14 +561,14 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     [self beginTouches:@[stick] onPad:pad];
     [self moveTouch:stick to:CGPointMake(leftAnchor.x + 30 * u, leftAnchor.y) onPad:pad];
     XCTAssertGreaterThan(duo_harness_input().lx, 0,
-                         @"A touch at the visible 2D stick must drive the left-stick mapping");
+                         @"A touch at the visible left stick must drive the left-stick mapping");
     [self endTouches:@[stick] onPad:pad cancelled:NO];
 
     CGPoint hiddenDpad = CGPointMake(leftAnchor.x + (77 + 6 + 0.6 * 48) * u, leftAnchor.y);
     DuoFakeTouch *dpad = [self touchAt:hiddenDpad time:2];
     [self beginTouches:@[dpad] onPad:pad];
     XCTAssertEqual(duo_harness_input().buttons & DM_BTN_RIGHT, 0,
-                   @"The 2D layout must not expose the 3D D-pad at its portrait 3D position");
+                   @"A hidden D-pad must not respond at its paired portrait position");
     [self endTouches:@[dpad] onPad:pad cancelled:NO];
 }
 
@@ -1074,24 +1098,26 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     XCTAssertEqualWithAccuracy(menu.center.y, a.y, 0.01);
 }
 
-- (void)testMenuLayoutPickReleasesHeldKeysAndIsSaved {
+- (void)testMenuTapToggleReleasesHeldKeysAndIsSaved {
     dm_set_opmode(0);
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
     UIView *pad = [self padForLayout:layout bounds:bounds];
-    dm_pad_layout_set(0);
+    XCTAssertFalse(dm_pad_tap());
+    XCTAssertFalse([self textLayerNamed:@"L3" inLayer:pad.layer].superlayer.hidden, @"Unified layout shows L3 by default");
     DuoFakeTouch *a = [self touchAt:[self faceAIn:layout bounds:bounds] time:1];
     [self beginTouches:@[a] onPad:pad];
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
-    dm_pad_layout_set(1);
-    XCTAssertEqual(duo_harness_input().buttons, 0, @"Picking a layout releases every held key");
-    XCTAssertEqual(dm_pad_layout(), 1);
-    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadLayout"], @1, @"and is kept for the next start");
-    XCTAssertFalse([self textLayerNamed:@"L3" inLayer:pad.layer].superlayer.hidden, @"the 3D layout's keys show");
-    dm_pad_layout_set(2);
+    dm_pad_tap_set(true);
+    XCTAssertEqual(duo_harness_input().buttons, 0, @"Switching to Tap releases every held key");
+    XCTAssertTrue(dm_pad_tap());
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadLayout"], @2, @"and is kept for the next start");
     UIButton *menu = [self menuButtonInPad:pad];
     XCTAssertFalse(menu.hidden);
     XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu, @"Tap keeps the menu button, so the menu is still reachable");
+    dm_pad_tap_set(false);
+    XCTAssertFalse(dm_pad_tap());
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadLayout"], @1);
     [self endTouches:@[a] onPad:pad cancelled:YES];
 }
 
@@ -1099,14 +1125,14 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     dm_set_opmode(0);
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
-    dm_pad_layout_set(2);
-    XCTAssertEqual(dm_pad_layout(), 2);
+    dm_pad_tap_set(true);
+    XCTAssertTrue(dm_pad_tap());
     dm_set_opmode(1); dm_gamepad_opmode_changed();
-    XCTAssertEqual(dm_pad_layout(), 0, @"Docked, the game reads no touch screen: Tap goes");
-    XCTAssertFalse(dm_pad_layout_offered(2));
-    dm_pad_layout_set(2);
-    XCTAssertEqual(dm_pad_layout(), 0, @"Tap cannot be picked while docked");
-    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadLayout"], @0);
+    XCTAssertFalse(dm_pad_tap(), @"Docked, the game reads no touch screen: Tap goes");
+    XCTAssertFalse(dm_pad_tap_offered());
+    dm_pad_tap_set(true);
+    XCTAssertFalse(dm_pad_tap(), @"Tap cannot be picked while docked");
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadLayout"], @1);
     dm_set_opmode(0);
 }
 
@@ -1115,6 +1141,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     XCTAssertNotNil(root);
     [root.view layoutIfNeeded];
     XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
+                  && dm_setting_live("DM_AUDIO_MUTE", NULL)
                   && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
                   && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
@@ -1135,7 +1162,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
         root.view.frame = landscape;
         [root.view setNeedsLayout]; [root.view layoutIfNeeded];
         DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, fit.game));
 
         dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
         dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
@@ -1143,7 +1170,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
         dm_setting_live("DM_VIEWPORT_Y", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, custom.game));
 
         // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
         [pad setValue:@YES forKey:@"tap"];
@@ -1159,7 +1186,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
         dm_setting_live("DM_VIEWPORT_X", "-1.00");
         [root.view layoutIfNeeded];
         DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
-        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertTrue(DuoRectsMatch(game.frame, moved.game));
         XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
         DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
         [self beginTouches:@[after] onPad:pad];
@@ -1182,6 +1209,8 @@ static BOOL gDuoHarnessReduceMotionEnabled;
 
     dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
     dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);
+    dm_setting_live("DM_AUDIO_MUTE", "1"); XCTAssertEqual(dm_audio_muted(), 1);
+    dm_setting_live("DM_AUDIO_MUTE", "0"); XCTAssertEqual(dm_audio_muted(), 0);
     dm_setting_live("DM_OPMODE", "1"); XCTAssertEqual(dm_opmode(), 1);
     dm_setting_live("DM_OPMODE", "0"); XCTAssertEqual(dm_opmode(), 0);
     dm_setting_live("DM_SHOW_FPS", "1");
@@ -1260,7 +1289,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     BOOL duo = [[root valueForKey:@"hingeStatus"] integerValue] != 0 || !CGRectIsNull(division);
     UIEdgeInsets insets = dm_game_safe_insets(root.view.bounds, root.view.safeAreaInsets, duo);
     DmLayout layout = dm_layout(root.view.bounds, insets, partiallyOpen, division, DM_PICTURE_16_9);
-    XCTAssertTrue(CGRectEqualToRect(game.frame, layout.game),
+    XCTAssertTrue(DuoRectsMatch(game.frame, layout.game),
                   @"The production game view must use the current scene bounds and native division region: actual %@, expected %@",
                   NSStringFromCGRect(game.frame), NSStringFromCGRect(layout.game));
     XCTAssertTrue(CGRectEqualToRect(pad.frame, root.view.bounds));
@@ -1440,7 +1469,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
                           @"The root must query UIKit's IncludeInactive option for the division boundary");
             XCTAssertFalse(region.isActive, @"This boundary case must use an inactive native division");
             XCTAssertTrue(expected.separated);
-            XCTAssertTrue(CGRectEqualToRect(game.frame, expected.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, expected.game),
                           @"An inactive but valid horizontal division should still separate the panels");
 
             hinge.status = UIHingeStatusFullyOpen;
@@ -1449,7 +1478,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
             DmLayout fullyOpen = dm_layout(view.bounds, dm_game_safe_insets(view.bounds, view.safeAreaInsets, YES), NO, region.frame, DM_PICTURE_16_9);
             XCTAssertEqual(fullyOpen.separated, view.bounds.size.height > view.bounds.size.width,
                            @"A fully-open landscape display overlays while portrait remains separated");
-            XCTAssertTrue(CGRectEqualToRect(game.frame, fullyOpen.game),
+            XCTAssertTrue(DuoRectsMatch(game.frame, fullyOpen.game),
                           @"Fully-open layout follows the stable portrait-split, landscape-overlay policy");
         } @finally {
             object_setClass(view, originalClass);
@@ -1503,6 +1532,19 @@ static BOOL gDuoHarnessReduceMotionEnabled;
         if (path) [result addObject:[NSValue valueWithCGRect:CGPathGetBoundingBox(path)]];
     }
     for (CALayer *child in layer.sublayers) [self collectShapePathBoundsInLayer:child result:result];
+}
+
+- (CGRect)dpadBoundsInPad:(UIView *)pad {
+    CALayer *controls = pad.layer.sublayers.firstObject;
+    NSArray<CALayer *> *subs = controls.sublayers;
+    CGRect box = CGRectNull;
+    for (NSUInteger i = subs.count >= 4 ? subs.count - 4 : 0; i < subs.count; i++) {
+        CAShapeLayer *arm = (CAShapeLayer *)subs[i];
+        if (![arm isKindOfClass:CAShapeLayer.class] || !arm.path) continue;
+        CGRect armBox = CGPathGetPathBoundingBox(arm.path);
+        box = CGRectIsNull(box) ? armBox : CGRectUnion(box, armBox);
+    }
+    return box;
 }
 
 - (CGRect)largestShapePathBoundsInLayer:(CALayer *)layer {
@@ -2095,9 +2137,21 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
     UIView *pad = [self attachedPadForBounds:bounds layout:layout];
+    CALayer *controls = [self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer;
     XCTAssertNotNil(keyboard.keyboardInput.keyChangedHandler, @"Startup discovers an already-connected physical keyboard");
     XCTAssertEqual(keyboard.handlerQueue, dispatch_get_main_queue());
-    XCTAssertTrue([self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer.hidden, @"Connected keyboard hides virtual controls");
+    XCTAssertFalse(controls.hidden, @"An attached keyboard alone keeps virtual controls visible (iPad keyboard case)");
+
+    // Unmapped keys, modifier-only keys, Command shortcuts, and key releases do not hide virtual controls.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyP pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyP pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftShift pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftShift pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftGUI pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftGUI pressed:NO];
+    XCTAssertFalse(controls.hidden, @"Unmapped keys, modifiers, Command combos, and releases leave virtual controls visible");
 
     const struct { GCKeyCode code; uint64_t bit; } buttons[] = {
         {GCKeyCodeKeyJ, DM_BTN_A}, {GCKeyCodeKeyK, DM_BTN_B}, {GCKeyCodeKeyU, DM_BTN_X}, {GCKeyCodeKeyI, DM_BTN_Y},
@@ -2111,6 +2165,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     };
     for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
         [keyboard.keyboardInput setKey:buttons[i].code pressed:YES];
+        XCTAssertTrue(controls.hidden, @"Mapped key press hides virtual controls");
         XCTAssertEqual(duo_harness_input().buttons, buttons[i].bit);
         [keyboard.keyboardInput setKey:buttons[i].code pressed:NO];
         XCTAssertEqual(duo_harness_input().buttons, 0u);
@@ -2181,32 +2236,73 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     [self flushMainQueue];
     CALayer *controls = [self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer;
     UIButton *menu = [self menuButtonInPad:pad];
-    CGPoint start = menu.center, faceA = [self faceAIn:layout bounds:bounds];
+    CGPoint start = menu.center, faceY = [self controlCenterNamed:@"Y" inPad:pad];
     XCTAssertFalse(controls.hidden);
 
-    // Hold virtual touch A, then connect a physical keyboard: controls hide, touch A releases, game touches stay active.
-    DuoFakeTouch *touchA = [self touchAt:faceA time:1];
-    [self beginTouches:@[touchA] onPad:pad];
-    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    // Hold virtual touch Y, then connect a physical keyboard: controls stay visible and touch Y stays held until a mapped key is pressed.
+    DuoFakeTouch *touchY = [self touchAt:faceY time:1];
+    [self beginTouches:@[touchY] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y);
 
     DuoFakeKeyboard *keyboard1 = [DuoFakeKeyboard new];
     [self setHarnessKeyboard:keyboard1 notification:GCKeyboardDidConnectNotification object:keyboard1];
     [pad layoutIfNeeded];
-    XCTAssertTrue(controls.hidden);
-    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Connecting a keyboard clears held virtual controls");
+    XCTAssertFalse(controls.hidden, @"Connecting a keyboard alone does not hide virtual controls");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"Connecting a keyboard alone does not drop held virtual controls");
 
-    DuoFakeTouch *gameTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:2];
-    [self beginTouches:@[gameTouch] onPad:pad];
+    // First mapped key press hides controls, clears held virtual controls, and keeps the new keyboard input active.
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
+    [pad layoutIfNeeded];
+    XCTAssertTrue(controls.hidden, @"First mapped key press hides virtual controls");
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Hiding on key press clears held virtual controls");
+    XCTAssertEqual(duo_harness_input().ly, DM_STICK_MAX, @"The key press that hides controls still reaches the game");
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyW pressed:NO];
+
+    // Hit-testing the menu button or face area and indirect pointer clicks (Magic Keyboard trackpad) keep controls hidden and route game touches.
+    XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu);
+    XCTAssertEqual([pad hitTest:faceY withEvent:nil], pad);
+    XCTAssertTrue(controls.hidden, @"hitTest alone must not reveal keyboard-hidden controls");
+    DuoFakeTouch *pointerTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:2];
+    pointerTouch.touchType = UITouchTypeIndirectPointer;
+    [self beginTouches:@[pointerTouch] onPad:pad];
+    XCTAssertTrue(controls.hidden, @"Indirect pointer clicks must not restore virtual controls");
     XCTAssertEqual(duo_harness_input().touch_count, 1, @"Game touches continue to route while keyboard hides virtual controls");
-    [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
+    [self endTouches:@[pointerTouch] onPad:pad cancelled:NO];
 
-    // Drag menu gear onto the hidden face-A area (allowed while virtual controls are hidden).
+    // Drag menu gear onto the hidden face-Y area (allowed while keyboard-hidden; Y stays inside menuTravelArea under any window safe insets).
     DuoMenuPan *pan = [DuoMenuPan new];
     pan.phase = UIGestureRecognizerStateEnded;
-    pan.delta = CGPointMake(faceA.x - start.x, faceA.y - start.y);
+    pan.delta = CGPointMake(faceY.x - start.x, faceY.y - start.y);
     [pad dragMenu:pan];
-    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
-    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
+
+    // Direct touch on face Y brings controls back immediately, counts as pressing Y, and moves the overlapping gear back to default.
+    DuoFakeTouch *wakeY = [self touchAt:faceY time:3];
+    [self beginTouches:@[wakeY] onPad:pad];
+    [pad layoutIfNeeded];
+    XCTAssertFalse(controls.hidden, @"Direct screen touch restores keyboard-hidden controls");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_Y, @"The waking touch also counts as a normal control press");
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, start), @"Menu gear returns to default when direct touch restores controls");
+    [self endTouches:@[wakeY] onPad:pad cancelled:NO];
+
+    // Hide again on a mapped key press; a direct touch off controls restores controls and routes to the game touch screen.
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:NO];
+    XCTAssertTrue(controls.hidden);
+    DuoFakeTouch *gameTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:4];
+    [self beginTouches:@[gameTouch] onPad:pad];
+    XCTAssertFalse(controls.hidden);
+    XCTAssertEqual(duo_harness_input().touch_count, 1);
+    [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
+
+    // Hiding controls again automatically restores the saved gear spot on face Y before testing controller and hotplug interactions.
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyK pressed:NO];
+    [pad layoutIfNeeded];
+    XCTAssertTrue(controls.hidden);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // Connect two controllers alongside the keyboard: both stay independent and keyboard still feeds dm_input_set.
     GCController *first = [GCController controllerWithExtendedGamepad];
@@ -2236,14 +2332,20 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     if (staleHandler) staleHandler((GCKeyboardInput *)keyboard1.keyboardInput, (GCDeviceButtonInput *)[keyboard1.keyboardInput buttonForKeyCode:GCKeyCodeKeyJ], GCKeyCodeKeyJ, YES);
     XCTAssertEqual(duo_harness_input().buttons, 0u, @"Stale callback from a disconnected keyboard is ignored");
 
-    // Reconnect a new keyboard, disconnect both controllers: controls stay hidden and keyboard works.
+    // Reconnect a new keyboard, disconnect both controllers: controls return until a mapped key is pressed on keyboard2.
     DuoFakeKeyboard *keyboard2 = [DuoFakeKeyboard new];
     [self setHarnessKeyboard:keyboard2 notification:GCKeyboardDidConnectNotification object:keyboard2];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
     [self flushMainQueue];
-    XCTAssertTrue(controls.hidden, @"Virtual controls stay hidden after controllers disconnect while keyboard remains");
+    [pad layoutIfNeeded];
+    XCTAssertFalse(controls.hidden, @"Disconnecting controllers restores controls even while a keyboard remains attached");
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, start));
     [keyboard2.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    [pad layoutIfNeeded];
+    XCTAssertTrue(controls.hidden, @"Pressing a mapped key on the new keyboard hides virtual controls");
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    XCTAssertEqualWithAccuracy(menu.center.x, faceY.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceY.y, 0.01);
 
     // A stale background disconnect notification for keyboard1 must not drop keyboard2.
     XCTestExpectation *staleDisconnect = [self expectationWithDescription:@"background disconnect posted"];
@@ -2258,7 +2360,7 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     [keyboard2.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A | DM_BTN_B);
 
-    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face A.
+    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face Y.
     [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:keyboard2];
     [pad layoutIfNeeded];
     XCTAssertFalse(controls.hidden);
@@ -2385,6 +2487,246 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     [promptPad removeFromSuperview];
     [keyboard.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
     XCTAssertEqual(duo_harness_input().buttons, 0u, @"Detached pad releases and blocks keyboard input");
+}
+
+- (void)testSwapFaceButtonsSwapsPositionsHitsAndPersists {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGPoint a0 = [self controlCenterNamed:@"A" inPad:pad], b0 = [self controlCenterNamed:@"B" inPad:pad];
+    CGPoint x0 = [self controlCenterNamed:@"X" inPad:pad], y0 = [self controlCenterNamed:@"Y" inPad:pad];
+
+    XCTAssertFalse(dm_pad_swap_face());
+    XCTAssertFalse(dm_pad_custom_changed());
+    dm_pad_swap_face_set(true);
+    [pad layoutIfNeeded];
+    XCTAssertTrue(dm_pad_swap_face());
+    XCTAssertTrue(dm_pad_custom_changed());
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"A" inPad:pad].x, b0.x, 0.5);
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"A" inPad:pad].y, b0.y, 0.5);
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"B" inPad:pad].x, a0.x, 0.5);
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"B" inPad:pad].y, a0.y, 0.5);
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"X" inPad:pad].x, y0.x, 0.5);
+    XCTAssertEqualWithAccuracy([self controlCenterNamed:@"Y" inPad:pad].y, x0.y, 0.5);
+
+    // Touching the swapped A (bottom) sends A, and sliding to swapped B (right) switches cleanly to B.
+    DuoFakeTouch *t = [self touchAt:b0 time:1];
+    [self beginTouches:@[t] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    [self moveTouch:t to:a0 onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_B);
+    [self endTouches:@[t] onPad:pad cancelled:NO];
+
+    // Reloading a new pad preserves the swapped state (and separated multi-button slide still works swapped); toggling off removes the saved key.
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    UIView *reloaded = [self padForLayout:[self separatedLayout:portrait] bounds:portrait];
+    XCTAssertTrue(dm_pad_swap_face());
+    CGPoint sa = [self controlCenterNamed:@"A" inPad:reloaded], sb = [self controlCenterNamed:@"B" inPad:reloaded];
+    XCTAssertGreaterThan(sa.y, sb.y, @"Swapped A stays below B after reload");
+    DuoFakeTouch *st = [self touchAt:sa time:2];
+    [self beginTouches:@[st] onPad:reloaded];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    [self moveTouch:st to:CGPointMake((sa.x + sb.x) / 2, (sa.y + sb.y) / 2) onPad:reloaded];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A | DM_BTN_B);
+    [self endTouches:@[st] onPad:reloaded cancelled:NO];
+    dm_pad_swap_face_set(false);
+    XCTAssertNil([NSUserDefaults.standardUserDefaults objectForKey:@"DmPadSwapFace"]);
+    XCTAssertFalse(dm_pad_custom_changed());
+}
+
+- (void)testToggleLeftStickDpadRightStickAndL3R3AndSoloDpadSize {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    CGRect stickRing = [self largestShapePathBoundsInLayer:pad.layer];
+    CGPoint stickCenter = CGPointMake(CGRectGetMidX(stickRing), CGRectGetMidY(stickRing));
+    CGRect pairedDpad = [self dpadBoundsInPad:pad];
+
+    // Unified layout starts with left stick, D-pad, right stick, and L3/R3 all on.
+    XCTAssertTrue(dm_pad_control_shown(0) && dm_pad_control_shown(1) && dm_pad_control_shown(2) && dm_pad_control_shown(3));
+    XCTAssertLessThan(pairedDpad.size.width, stickRing.size.width * 0.7, @"Paired D-pad starts smaller beside the left stick");
+
+    // Hiding the left stick moves the D-pad into the bottom-left thumb corner, expands it to the left stick's size, and stops stick hits.
+    dm_pad_control_set(0, false);
+    [pad layoutIfNeeded];
+    XCTAssertFalse(dm_pad_control_shown(0));
+    CGRect soloDpad = [self dpadBoundsInPad:pad];
+    XCTAssertEqualWithAccuracy(CGRectGetMidX(soloDpad), stickCenter.x, 1.0, @"Solo D-pad centers on the left stick position");
+    XCTAssertEqualWithAccuracy(CGRectGetMidY(soloDpad), stickCenter.y, 1.0);
+    XCTAssertEqualWithAccuracy(soloDpad.size.width, stickRing.size.width, 1.5, @"Solo D-pad matches the left stick's width");
+    XCTAssertEqualWithAccuracy(soloDpad.size.height, stickRing.size.height, 1.5, @"Solo D-pad matches the left stick's height");
+    DuoFakeTouch *dpadRight = [self touchAt:CGPointMake(stickCenter.x + soloDpad.size.width * 0.35, stickCenter.y) time:1];
+    [self beginTouches:@[dpadRight] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_RIGHT, @"D-pad takes the bottom-left corner when left stick is hidden");
+    XCTAssertEqual(duo_harness_input().lx, 0, @"Hidden left stick must not produce stick deflection");
+    [self endTouches:@[dpadRight] onPad:pad cancelled:NO];
+
+    // Hiding the D-pad too leaves the corner free so touches pass to the game touch screen.
+    dm_pad_control_set(1, false);
+    [pad layoutIfNeeded];
+    DuoFakeTouch *cornerTouch = [self touchAt:stickCenter time:2];
+    [self beginTouches:@[cornerTouch] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    XCTAssertEqual(duo_harness_input().touch_count, 1, @"Hidden left controls pass touches through to the game");
+    [self endTouches:@[cornerTouch] onPad:pad cancelled:NO];
+
+    // Movable gear can now be dropped over the hidden left stick's area, then snaps back when left stick returns.
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint defaultMenu = menu.center;
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateBegan; pan.delta = CGPointZero;
+    [pad dragMenu:pan];
+    pan.phase = UIGestureRecognizerStateChanged; pan.delta = CGPointMake(stickCenter.x - defaultMenu.x, stickCenter.y - defaultMenu.y);
+    [pad dragMenu:pan];
+    pan.phase = UIGestureRecognizerStateEnded; pan.delta = CGPointZero;
+    [pad dragMenu:pan];
+    XCTAssertEqualWithAccuracy(menu.center.x, stickCenter.x, 1.0, @"Gear can sit where the hidden left stick used to be");
+    dm_pad_control_set(0, true);
+    dm_pad_control_set(1, true);
+    [pad layoutIfNeeded];
+    XCTAssertEqualWithAccuracy(menu.center.x, defaultMenu.x, 1.0, @"Showing left stick again falls the overlapping gear back to default");
+    XCTAssertEqualWithAccuracy([self dpadBoundsInPad:pad].size.width, pairedDpad.size.width, 1.0, @"D-pad shrinks back when left stick returns");
+
+    // Disabling right stick lets right-third swipes reach the game touch screen instead of rx/ry.
+    CGPoint rightSwipe = CGPointMake(bounds.size.width * 0.75, bounds.size.height * 0.45);
+    DuoFakeTouch *rs = [self touchAt:rightSwipe time:3];
+    [self beginTouches:@[rs] onPad:pad];
+    [self moveTouch:rs to:CGPointMake(rightSwipe.x + 40, rightSwipe.y) onPad:pad];
+    XCTAssertGreaterThan(duo_harness_input().rx, 0);
+    [self endTouches:@[rs] onPad:pad cancelled:NO];
+
+    dm_pad_control_set(2, false);
+    [pad layoutIfNeeded];
+    DuoFakeTouch *gameRight = [self touchAt:rightSwipe time:4];
+    [self beginTouches:@[gameRight] onPad:pad];
+    [self moveTouch:gameRight to:CGPointMake(rightSwipe.x + 40, rightSwipe.y) onPad:pad];
+    XCTAssertEqual(duo_harness_input().rx, 0, @"Disabled right stick must not claim right-third swipes");
+    XCTAssertEqual(duo_harness_input().touch_count, 1);
+    [self endTouches:@[gameRight] onPad:pad cancelled:NO];
+
+    // Toggling L3 / R3 hides both stick-click buttons and stops them from taking touches.
+    CGPoint l3Center = [self controlCenterNamed:@"L3" inPad:pad];
+    XCTAssertFalse([self textLayerNamed:@"L3" inLayer:pad.layer].superlayer.hidden);
+    XCTAssertFalse([self textLayerNamed:@"R3" inLayer:pad.layer].superlayer.hidden);
+    dm_pad_control_set(3, false);
+    [pad layoutIfNeeded];
+    XCTAssertFalse(dm_pad_control_shown(3));
+    XCTAssertTrue([self textLayerNamed:@"L3" inLayer:pad.layer].superlayer.hidden);
+    XCTAssertTrue([self textLayerNamed:@"R3" inLayer:pad.layer].superlayer.hidden);
+    DuoFakeTouch *l3Touch = [self touchAt:l3Center time:5];
+    [self beginTouches:@[l3Touch] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons & DM_BTN_LS, 0u, @"Hidden L3 must not trigger stick click");
+    [self endTouches:@[l3Touch] onPad:pad cancelled:NO];
+
+    // Portrait mode centers the D-pad on the left anchor at left-stick size when left stick is hidden.
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout sep = [self portraitControlLayoutForBounds:portrait insets:UIEdgeInsetsMake(59, 0, 34, 0) division:CGRectNull];
+    dm_pad_control_set(0, false);
+    dm_pad_control_set(1, true);
+    UIView *portraitPad = [self padForLayout:sep bounds:portrait];
+    CGFloat pu = MIN(MIN(sep.controls.size.height / 430.0, sep.controls.size.width / 700.0), 1.3);
+    CGPoint leftAnchor = CGPointMake(CGRectGetMinX(sep.controls) + 0.28 * sep.controls.size.width,
+                                     CGRectGetMinY(sep.controls) + 0.58 * sep.controls.size.height);
+    CGRect portraitSoloDpad = [self dpadBoundsInPad:portraitPad];
+    XCTAssertEqualWithAccuracy(portraitSoloDpad.size.width, 2 * 77 * pu, 1.5, @"Portrait solo D-pad matches left-stick size");
+    XCTAssertEqualWithAccuracy(portraitSoloDpad.size.height, 2 * 77 * pu, 1.5);
+    DuoFakeTouch *pUp = [self touchAt:CGPointMake(leftAnchor.x, leftAnchor.y - 30 * pu) time:6];
+    [self beginTouches:@[pUp] onPad:portraitPad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_UP, @"Portrait D-pad centers on the left thumb anchor when left stick is off");
+    [self endTouches:@[pUp] onPad:portraitPad cancelled:NO];
+}
+
+- (void)testControlsScaleOpacityAndResetContract {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self attachedPadForBounds:bounds layout:layout];
+    CGFloat baseWidth = [self controlPathBoundsNamed:@"A" inPad:pad].size.width;
+    CALayer *controlsLayer = pad.layer.sublayers.firstObject;
+    CAShapeLayer *keyA = (CAShapeLayer *)[self textLayerNamed:@"A" inLayer:pad.layer].superlayer;
+    CGFloat baseAlpha = CGColorGetAlpha(keyA.fillColor);
+
+    dm_pad_scale_set(120);
+    [pad layoutIfNeeded];
+    XCTAssertEqual(dm_pad_scale(), 120);
+    XCTAssertEqualWithAccuracy([self controlPathBoundsNamed:@"A" inPad:pad].size.width, baseWidth * 1.2, 1.0);
+    dm_pad_scale_set(80);
+    [pad layoutIfNeeded];
+    XCTAssertEqualWithAccuracy([self controlPathBoundsNamed:@"A" inPad:pad].size.width, baseWidth * 0.8, 1.0);
+    dm_pad_scale_set(999);   // unsupported value is ignored
+    XCTAssertEqual(dm_pad_scale(), 80);
+
+    dm_pad_opacity_set(25);
+    XCTAssertEqual(dm_pad_opacity(), 25);
+    XCTAssertEqualWithAccuracy(controlsLayer.opacity, 1.0f, 0.001f, @"Opacity scales leaf colors without lowering _controls.opacity");
+    XCTAssertEqualWithAccuracy(CGColorGetAlpha(keyA.fillColor), baseAlpha * 0.25, 0.01);
+    XCTAssertEqualWithAccuracy([self menuButtonInPad:pad].alpha, 1.0, 0.01, @"Controls opacity leaves the menu button's own alpha alone");
+
+    // Offered gating: off in Tap, while a physical controller is connected, or while hidden by keyboard use.
+    dm_set_opmode(0);
+    XCTAssertTrue(dm_pad_custom_offered());
+    dm_pad_tap_set(true);
+    XCTAssertFalse(dm_pad_custom_offered(), @"Customization is hidden in Tap mode");
+    dm_pad_tap_set(false);
+    XCTAssertTrue(dm_pad_custom_offered());
+    DuoFakeKeyboard *kbd = [DuoFakeKeyboard new];
+    [self setHarnessKeyboard:kbd notification:GCKeyboardDidConnectNotification object:kbd];
+    XCTAssertTrue(dm_pad_custom_offered(), @"Customization stays offered while a keyboard is merely attached");
+    [kbd.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    [kbd.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    XCTAssertFalse(dm_pad_custom_offered(), @"Customization is hidden after a mapped keyboard key hides virtual controls");
+    DuoFakeTouch *wake = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:10];
+    [self beginTouches:@[wake] onPad:pad];
+    [self endTouches:@[wake] onPad:pad cancelled:NO];
+    XCTAssertTrue(dm_pad_custom_offered(), @"Direct touch restores virtual controls and customization");
+    [kbd.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    [kbd.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    XCTAssertFalse(dm_pad_custom_offered());
+    [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:kbd];
+    XCTAssertTrue(dm_pad_custom_offered(), @"Disconnecting the keyboard restores customization");
+
+    // Reset clears every custom preference back to defaults.
+    dm_pad_swap_face_set(true);
+    dm_pad_control_set(0, false);
+    dm_pad_control_set(3, false);
+    XCTAssertTrue(dm_pad_custom_changed());
+    dm_pad_custom_reset();
+    [pad layoutIfNeeded];
+    XCTAssertFalse(dm_pad_custom_changed());
+    XCTAssertEqual(dm_pad_scale(), 100);
+    XCTAssertEqual(dm_pad_opacity(), 100);
+    XCTAssertFalse(dm_pad_swap_face());
+    XCTAssertTrue(dm_pad_control_shown(0) && dm_pad_control_shown(3));
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    for (NSString *k in @[@"DmPadSwapFace", @"DmPadShow", @"DmPadScale", @"DmPadOpacity"]) XCTAssertNil([defaults objectForKey:k]);
+
+    // Malformed or legacy UserDefaults values are safely ignored.
+    [defaults setObject:@YES forKey:@"DmPadScale"];
+    [defaults setObject:@(75.5) forKey:@"DmPadOpacity"];
+    [defaults setObject:@[@1, @9, @0, @1] forKey:@"DmPadShow"];
+    UIView *clean = [self padForLayout:layout bounds:bounds];
+    (void)clean;
+    XCTAssertEqual(dm_pad_scale(), 100);
+    XCTAssertEqual(dm_pad_opacity(), 100);
+    XCTAssertFalse(dm_pad_custom_changed());
+    [defaults setObject:@[@0, @1, @0, @2, @1, @0] forKey:@"DmPadShow"];   // legacy 6-entry 2D/3D format
+    UIView *legacy = [self padForLayout:layout bounds:bounds];
+    (void)legacy;
+    XCTAssertTrue(dm_pad_control_shown(0) && dm_pad_control_shown(1) && dm_pad_control_shown(2) && dm_pad_control_shown(3));
+    XCTAssertFalse(dm_pad_custom_changed());
+
+    // DM_SAVED_CHOICES=0 ignores saved customizations and leaves them untouched in UserDefaults.
+    [defaults setObject:@120 forKey:@"DmPadScale"];
+    [defaults setObject:@50 forKey:@"DmPadOpacity"];
+    setenv("DM_SAVED_CHOICES", "0", 1);
+    UIView *ignored = [self padForLayout:layout bounds:bounds];
+    (void)ignored;
+    XCTAssertEqual(dm_pad_scale(), 100);
+    XCTAssertEqual(dm_pad_opacity(), 100);
+    dm_pad_scale_set(80);
+    dm_pad_custom_reset();
+    unsetenv("DM_SAVED_CHOICES");
+    XCTAssertEqualObjects([defaults objectForKey:@"DmPadScale"], @120);
+    XCTAssertEqualObjects([defaults objectForKey:@"DmPadOpacity"], @50);
 }
 
 @end

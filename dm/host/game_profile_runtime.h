@@ -26,6 +26,16 @@ typedef struct {
     int fps_target, fps_hold, present_snap, pso_mtl4, pad_layout;
     int opmode, perf_boost, tex_flush_upload, render_cond, tex_dirty_upload;
     int tex_dyn_slots, gpu_ts_segment, vconv_range;
+    uint64_t mem_alias_align, snowdrop_large, snowdrop_512k, snowdrop_64k;
+    int mem_39bit, nvn_prefetch, tex_bc_cpu, family_compress;
+    const char *tfx_compose;
+    int tfx_depth_reversed, tfx_view_stage, tfx_view_slot, tfx_view_size;
+    int tfx_view_vp, tfx_view_rows, tfx_view_prev, tfx_cut_inv;
+    float tfx_cut_dist, tfx_cut_deg;
+    int tfx_glow, tfx_glow_stage, tfx_glow_slot, tfx_jitter;
+    int tfx_jit_p, tfx_jit_view, tfx_jit_view_len, tfx_jit_size;
+    int fps_target_mac;
+    const char *present_upscale;
     const char *ue_fps_cvar;
     int ue_texture_pool, enc_thread, shader_key_skip_off, shader_key_skip_len;
     int shared_font_ttf; // -1: SDK/import default

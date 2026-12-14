@@ -160,6 +160,15 @@ class MemMapLimit(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn('mem_map_limit must be on or off: maybe', out)
 
+    def test_mem_39bit_macro_and_validation(self):
+        for rows, want in (('', '0'), ('mem_39bit\ton\n', '1'), ('mem_39bit\toff\n', '0')):
+            rc, text = self.header_text(rows)
+            self.assertEqual(rc, 0, text)
+            self.assertIn(f'#define DM_GAME_MEM_39BIT {want}', text)
+        rc, out = self.header_text('mem_39bit\tmaybe\n')
+        self.assertNotEqual(rc, 0)
+        self.assertIn('mem_39bit must be on or off: maybe', out)
+
     def test_multi_program_header_keeps_tristate_type(self):
         other = '0400000000F0F001'
         with tempfile.TemporaryDirectory() as d:
@@ -233,6 +242,44 @@ class RepositoryProfileTables(unittest.TestCase):
             'generated shader split tables belong in <id>_build/profile/<id>/ and prewarm manifests must be pso_manifest.tsv.gz: '
             + ', '.join(found),
         )
+
+
+class SnowdropPools(unittest.TestCase):
+    def header_text(self, rows):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir()
+            (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+            out = Path(d, ID) / 'game.h'
+            r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
+                               env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            return r.returncode, (r.stderr + r.stdout).strip(), (out.read_text() if out.exists() else '')
+
+    def test_default_custom_and_invalid(self):
+        rc, out, text = self.header_text('')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x80000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_512K 0x20000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text)
+
+        rc, out, text = self.header_text('snowdrop_pools\t1024\t256\t768\n')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x40000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_512K 0x10000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_64K 0x30000000ull', text)
+
+        for bad in ('2048\t512', '2048\t512\t2048', '0\t512\t512', 'a\tb\tc'):
+            rc, out, _ = self.header_text(f'snowdrop_pools\t{bad}\n')
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('snowdrop_pools takes', out, bad)
+
+    def test_the_two_mario_rabbids_profiles(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import game
+        for gid in ('0100317013770000', '010067300059A000'):
+            text = game.header(game.load(gid))
+            self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x80000000ull', text, gid)
+            self.assertIn('#define DM_GAME_SNOWDROP_512K 0x20000000ull', text, gid)
+            self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text, gid)
 
 
 if __name__ == '__main__':

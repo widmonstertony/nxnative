@@ -6,14 +6,38 @@
 # FRAME_STEP function against a recording context (no game files). Run it after changing a patch file, a build-keyed host table or a profile key; --check only reports whether the page is
 # current (dm/tools/tests/test_docs.py runs it).
 # Usage: docs_patches.py [--check]
-import importlib.util, inspect, re, subprocess, sys, pathlib, types
+import inspect, re, subprocess, sys, pathlib
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/games'))
 import game   # noqa: E402
+from patch_classify import (   # noqa: E402
+    BINDINGS,
+    LOCATOR_RANK,
+    LOCATORS,
+    OTHER_BASE as OTHER_BASE,
+    OTHER_STEP as OTHER_STEP,
+    PURPOSES,
+    UNREVIEWED,
+    arrow,
+    binding_error,
+    checked,
+    classify_module_rules,
+    frame_step_sites,
+    load_module as load,
+    match_groups,
+    payoff,
+    reason,
+    rule_fns as rule_fns,
+    rule_fp_variants as rule_fp_variants,
+    rule_locator as rule_locator,
+    same,
+    status,
+)
 
 OUT = REPO / 'docs' / 'agents' / 'game-patches.md'
 SDK = REPO / 'dm/tools/sdk_patches.py'
+ENGINE = REPO / 'dm/tools/engine_patches.py'
 HOST = ['dm/host', 'dm/gfx', 'dm/ios']   # tracked files only: dm/host/gen and other build output are git-ignored
 HOST_EXT = ('.c', '.m', '.mm', '.h', '.inc', '.swift')
 # What a build-keyed host table does (the table's name in the source; a row of another table is listed under its own name)
@@ -21,59 +45,12 @@ TABLES = {'k_locks': 'engine frame limit set to fps_target', 'k_ue': "Unreal's a
 # Profile keys that are not behaviour switches: per-game data or controls, not something the host does differently
 NOT_SWITCHES = {'pad_layout', 'depth_mode', 'mem_used', 'sys_resource', 'shader_versions', 'shader_covers'}
 
-# ---- Binding: what a patch's correctness is anchored to, from the loosest (GitHub issue #635). A patch is at its goal when its binding is the loosest it could have; the gap between the two
-# is the work list. A patch file's BINDING is a list of {'what', 'now', 'goal', 'purpose', 'why'} with an optional 'blocked' (why the gap cannot close yet) or 'kept' (why it stays
-# open on purpose: a decision, not an oversight), and an optional 'checked' (what was checked on game files, and when; without it the goal is a judgement); the host's build-keyed rows,
-# translator rules and profile switches have their entries below, since they have no patch file. Every one must be classified: the page is not written otherwise. A bring-up need not guess
-# the goal: a game's own build-bound patch may say goal 'unreviewed' (listed under Gaps, after the reviewed ones); nothing shared (sdk_patches.py, host rows, translator rules, switches) may
-BINDINGS = {   # binding: (anchored to, found by, survives)
-    'host': ('Horizon / NVN / Vulkan semantics', 'nothing in the binary', 'every game and update'),
-    'sdk': ('Nintendo SDK code (the `sdk` module)', 'a symbol, or a fingerprint of a reviewed SDK implementation', 'any game shipping that implementation'),
-    'engine': ('middleware code: Unreal, Unity, Snowdrop, KTGL, sead, PhysX', 'a registered name, a string, or a fingerprint per engine version', 'any game on that engine version'),
-    'game': ("the game's own code, or its profile's data", 'a function fingerprint (`MATCH_CUTS`), or a profile key', "the game's updates that keep the function"),
-    'build': ('fixed offsets', 'the NSO build ID', 'nothing: redone for every update'),
-}
-RANK = {b: i for i, b in enumerate(BINDINGS)}
-PURPOSES = ('address space', 'memory', 'race', 'frame rate', 'power', 'rendering', 'shaders', 'runtime')
-UNREVIEWED = 'unreviewed'   # a goal nobody has judged yet
-
-
-def binding_error(e, own=False):   # what is wrong with a BINDING entry (own: in a game's own patches.py), or None
-    if not isinstance(e, dict) or set(e) - {'what', 'now', 'goal', 'purpose', 'why', 'blocked', 'kept', 'checked'} or \
-            not all(isinstance(e.get(k), str) and e[k] for k in ('what', 'now', 'goal', 'purpose', 'why')) or not all(isinstance(e[k], str) and e[k] for k in ('blocked', 'kept', 'checked') if k in e):
-        return f'not {{what, now, goal, purpose, why[, blocked or kept][, checked]}} strings: {e!r}'
-    if e['goal'] == UNREVIEWED:
-        if not own or e['now'] != 'build': return f'{e["what"]}: only a game\'s own build-bound patch may leave its goal unreviewed'
-        if 'blocked' in e or 'kept' in e: return f'{e["what"]}: an unreviewed goal has no gap to block or keep'
-    elif e['now'] not in RANK or e['goal'] not in RANK: return f'{e["what"]}: bindings are {", ".join(BINDINGS)}'
-    elif RANK[e['goal']] > RANK[e['now']]: return f'{e["what"]}: the goal {e["goal"]} is tighter than the binding now, {e["now"]}'
-    if e['purpose'] not in PURPOSES: return f'{e["what"]}: purposes are {", ".join(PURPOSES)}'
-    if ('blocked' in e or 'kept' in e) and e['now'] == e['goal']: return f'{e["what"]}: blocked and kept are reasons a gap stays open; this patch is at its goal'
-    if 'blocked' in e and 'kept' in e: return f'{e["what"]}: a gap is blocked or kept, not both'
-    return None
-
-
-def same(e): return (e['what'], e['now'], e['goal'], e['purpose'])   # one patch, wherever it is listed (several games, or a cut and its host row)
-def status(e):
-    if e['goal'] == UNREVIEWED: return UNREVIEWED
-    return 'at goal' if e['now'] == e['goal'] else f'blocked: {e["blocked"]}' if 'blocked' in e else f'kept: {e["kept"]}' if 'kept' in e else 'gap'
-def checked(e): return f'checked: {e["checked"]}' if 'checked' in e else 'judgement'
-def reason(e): return e["why"][:1].upper() + e["why"][1:]
-def arrow(e): return f'`{e["now"]}`' if e['now'] == e['goal'] else f'`{e["now"]}` → {UNREVIEWED}' if e['goal'] == UNREVIEWED else f'`{e["now"]}` → `{e["goal"]}`'
-def payoff(gap):   # the Gaps order: open gaps, then blocked, kept and unreviewed ones; in each, the most games reached first, then the farthest from the goal
-    e, _, ids = gap
-    group = 3 if e['goal'] == UNREVIEWED else 1 if 'blocked' in e else 2 if 'kept' in e else 0
-    return group, -max(1, len(ids)), RANK.get(e['goal'], 0) - RANK[e['now']], e['what'].casefold()
-
-
 # The host's build-keyed rows: (table, the start of the row's label ('' = any), main build ('' = any), entry); the first that fits classifies a row
 HOST_BINDING = [
     ('', '', '3b353895d8e688841c45c34b45169228', {'what': "Fate/EXTELLA's SDK 0.12 stack and alias allocators", 'now': 'build', 'goal': 'engine', 'purpose': 'address space',
      'why': "This SDK initializes the allocators at fixed addresses. The host substitutes the mapped ranges only when the SDK identity and constructor fields both agree."}),
     ('', '', 'b151a224a429f9a73abb05c5a3de9468', {'what': 'Classic Witcher 3 REDengine timing observation', 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': 'The retained timing observer uses fixed sites for this verified main build; other REDengine builds need their own disassembly'}),
-    ('k_locks', 'RE Engine', '', {'what': "RE Engine's frame limit at a fixed pointer", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
-     'why': 'engine code other RE Engine games ship', 'blocked': 'Rise has not been verified with the engine matcher that finds Apollo Justice'}),
     ('k_locks', 'NLG', '', {'what': "Next Level Games' frame limiter target at a fixed address", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
      'why': "the studio's engine, which its other games ship", 'blocked': 'one game on that engine here'}),
     ('k_locks', 'Criterion', '', {'what': "Criterion's 60 fps mode, frame ticks and game step at fixed addresses", 'now': 'build', 'goal': 'engine', 'purpose': 'frame rate',
@@ -107,6 +84,8 @@ DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
     ('mem_alias_align', '', {'what': "guest alias base alignment", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
+    ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the game tags pointer bits 39 and above (`pointer & 0x7fffffffff`); macOS 27's VM layout cannot fit a 64 GB alias region below 2^39, so affected profiles opt into the largest alias region that fits there"}),
     ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
     ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),
@@ -114,12 +93,8 @@ SWITCH_BINDING = [
      'why': "the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game"}),
     ('vconv_range', '', {'what': 'CPU vertex conversion over the vertices a draw reads', 'now': 'game', 'goal': 'host', 'purpose': 'power',
      'why': f'the same vertices as the whole range, for less work; DM_NVN_VCONV_CHECK checks it: {DEFAULT_SOON}'}),
-    ('tex_flush_upload', '', {'what': 'CPU-written textures uploaded after a flush', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
-     'why': 'unified memory semantics; off by default because a flushed range could cover an image a shader writes: tracking GPU writes would make it safe for every game'}),
     ('tex_dirty_upload', '', {'what': 'CPU-written textures uploaded without a flush', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
-     'why': 'as tex_flush_upload, for pools the CPU writes without a flush'}),
-    ('tex_copy_staging', '', {'what': 'record-time copy of CPU staging bytes at one verified buffer-to-texture upload site', 'now': 'build', 'goal': 'host', 'purpose': 'rendering',
-     'why': 'a main build ID and return address identify one CPU upload site because NVN also supports GPU-written buffer-to-texture copies; tracking GPU-written ranges would make staging capture general'}),
+     'why': 'unified memory semantics for pools the CPU writes without a flush; off by default because page write-protection faults heavily on unaffected games'}),
     ('feedback_snap', '', {'what': 'draws that sample their own colour attachment read a snapshot', 'now': 'game', 'goal': 'host', 'purpose': 'rendering',
      'why': 'the replay could find such draws itself, at the cost of a pass split each'}),
     ('present_snap', '', {'what': 'present snapshots', 'now': 'game', 'goal': 'host', 'purpose': 'rendering', 'why': f'a setting the game was tested with: {DEFAULT_SOON}'}),
@@ -133,13 +108,15 @@ SWITCH_BINDING = [
      'why': 'the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds'}),
     ('game_args', '-SwitchVirtualAddressSpaceSize=', {'what': "Unreal's engine address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': 'the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout'}),
+    ('game_args', '--nn_thread_pool_max_size=', {'what': "W4 Games' Godot thread-pool limit", 'now': 'game', 'goal': 'game', 'purpose': 'memory',
+     'why': 'the engine option limits the number of large worker stacks so the game has room in its allocator'}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default"}),
     ('shader_key_skip', '', {'what': 'control-section bytes left out of shader keys', 'now': 'game', 'goal': 'game', 'purpose': 'shaders',
      'why': "the engine shares one control section among shaders; leaving GLSLC's compile information out of every game's keys would change every shader key"}),
     ('ue_texture_pool', '', {'what': "Unreal's texture streaming pool", 'now': 'game', 'goal': 'game', 'purpose': 'memory', 'why': "the game's own budget, raised to its Windows value"}),
-    ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' address ranges", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
-     'why': "the rewriter finds the allocator in any build (snowdrop_pools.py); the sizes are measured against each game's regions, and the cause, an iPhone's address space, is a platform limit"}),
+    ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' compact address ranges for unentitled iOS", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit"}),
     ('present_interval', '', {'what': 'one frame per display tick', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'right only for games whose logic does not count frames'}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
@@ -186,13 +163,6 @@ def short(bid): return f'`{bid[:8]}…`'
 def lineno(text, needle): i = text.find(needle); return text.count('\n', 0, i) + 1 if i >= 0 else None
 
 
-def load(path, n):
-    spec = importlib.util.spec_from_file_location(f'patches_doc_{n}', path)
-    if spec is None or spec.loader is None: raise ImportError(f'cannot load {path}')
-    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-    return m
-
-
 def games():
     return [game.Game(d) for d in sorted((REPO / 'dm/games').iterdir()) if (d / 'game.tsv').is_file()]
 
@@ -206,28 +176,47 @@ def build_rows(gs):   # {build ID: [(game, display version, module)]}
     return out
 
 
-OTHER_STEP = 0x200000
-OTHER_BASE = 0x4000000   # Place matched dependencies 2 MiB apart, within branch reach of the primary function and the patch area.
-
-
-def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of each site a FRAME_STEP function (or a MATCH_FRAME_STEP stub, its function at base) writes, whether it marks a
-    pos, puts = [0x6000000], []                    # render-scale stub, the sites in each of the rule's other functions ({label: [(offset, reason)]}) and the capabilities it declares
-    def emit(w): pos[0] += 4
-    at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
-    ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
-                                others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0,
-                                unity_qs=(0, 0, 0, 4, 0), unity_target=0)
-    fn(ctx)
-    in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + OTHER_STEP) for label, a in at.items()}
-    return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)
-
-
 def anchor_description(rule):
     if 'locate' in rule:
         return rule.get('anchor', 'its image-anchored locator')
     if 'calls' in rule:
-        return f'the one function that calls `{rule["calls"]}`'
+        calls = rule['calls']
+        if isinstance(calls, str):
+            return f'the one function that calls `{calls}`'
+        return 'the one function that calls ' + ' and '.join(f'`{s}`' for s in calls)
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
+
+
+def format_locator(loc, fns=1, variants=1):
+    if 'fingerprint' not in loc:
+        return f'`{loc}`'
+    bits = []
+    if fns > 1:
+        bits.append(f'{fns} fns')
+    if variants > 1:
+        bits.append(f'{variants} variants')
+    return f'`{loc}` ({", ".join(bits)})' if bits else f'`{loc}`'
+
+
+def game_locators(m, es, n_host):
+    """Auto-derived update-resilience summary for one game's patches."""
+    groups = match_groups(m) if m else []
+    by_loc = {}
+    for _, _, _, loc, fns, variants in groups:
+        prev = by_loc.get(loc)
+        rank = (fns * variants, fns, variants)
+        if prev is None or rank > (prev[0] * prev[1], prev[0], prev[1]):
+            by_loc[loc] = (fns, variants)
+    has_fixed = bool(n_host or any(e['now'] == 'build' for e in es))
+    if m and not has_fixed:
+        has_fixed = bool(getattr(m, 'OBS', {})) or any(
+            getattr(m, fix, {}) and not getattr(m, mat, {})
+            for fix, mat in (('CUTS', 'MATCH_CUTS'), ('FRAME_STEP', 'MATCH_FRAME_STEP'), ('STUBS', 'MATCH_STUBS'))
+        )
+    parts = [format_locator(loc, *by_loc[loc]) for loc in sorted(by_loc, key=LOCATOR_RANK.__getitem__)]
+    if has_fixed:
+        parts.append('`fixed`')
+    return ', '.join(parts) if parts else '`runtime`'
 
 
 def reviewed_sites(record):
@@ -313,10 +302,24 @@ def page():
     files = {p.parent.name: p for p in sorted((REPO / 'dm/games').glob('*/patches.py'))}
     mods = {gid: load(p, n) for n, (gid, p) in enumerate(files.items())}
     sdk = load(SDK, 'sdk'); sdk_text = SDK.read_text()
+    engine = load(ENGINE, 'engine')
     host_games = {}
     for bid, rows in host.items():
         for g, _, _ in builds.get(bid, []): host_games.setdefault(g.id, set()).add(bid)
     gaps = []   # (entry, where, the IDs of the games it reaches)
+    watch = {}   # (name, loc, fns, variants) -> [where labels]
+    loc_totals = {k: 0 for k in LOCATORS}
+    multi_variant_fp = 0
+    def record_match_groups(m, where_label):
+        nonlocal multi_variant_fp
+        for _, _, rname, loc, fns, variants in match_groups(m):
+            loc_totals[loc] += 1
+            if 'fingerprint' in loc:
+                if variants > 1: multi_variant_fp += 1
+                if variants >= 3 or fns >= 4:
+                    key = (rname, loc, fns, variants)
+                    w = watch.setdefault(key, [])
+                    if where_label not in w: w.append(where_label)
     def gap(e):
         x = next((t for t in gaps if same(t[0]) == same(e)), None)
         if x is None: x = (e, [], set()); gaps.append(x)
@@ -365,7 +368,7 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
-                if 'calls' in r:
+                if 'calls' in r or 'locate' in r:
                     lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
                     continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
@@ -389,24 +392,32 @@ def page():
                                        for label, got in in_others.items())
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():
-            for i, r in enumerate(rules):
+            seen_names = set()
+            for r in rules:
+                first_of_group = r['name'] not in seen_names
+                seen_names.add(r['name'])
                 if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
-                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * first_of_group
                     lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
                                  + 'on the reviewed builds ' + '; '.join(dict.fromkeys(reviewed_sites(g) for g in got)))
                     continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
-                n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
+                n_fs += (len(sites) + sum(map(len, in_others.values()))) * first_of_group
                 lines.append(f'- **function-matched stub** (`{module}` of builds without STUBS): {r["name"]}: a function of {r["size"]:#x} bytes, '
                              + ', '.join(f'`+{off:#x}`' for off, _ in sites) + ' in it'
                              + ('; native frame targets require the complete correction' if r.get('fps_required') else ''))
         sections += lines + ['']
+        if m: record_match_groups(m, note(g))
         n_host = sum(len(host.get(b, [])) for b in bids)
         kinds = {}
         for e in es: kinds[arrow(e)] = kinds.get(arrow(e), 0) + 1
         summary.append(f'| [{name(g)}](#{slug(name(g))}) | {sum(map(len, cuts.values()))} | {sum(map(len, obs.values()))} | {n_fs} | '
-                       f'{sum(len(v) for v in mc.values())} | {n_host} | {", ".join(k + (f" ×{n}" if n > 1 else "") for k, n in kinds.items())} |')
+                       f'{sum(len(v) for v in mc.values())} | {n_host} | {", ".join(k + (f" ×{n}" if n > 1 else "") for k, n in kinds.items())} | '
+                       f'{game_locators(m, es, n_host)} |')
+
+    record_match_groups(sdk, link(SDK))
+    record_match_groups(engine, link(ENGINE))
 
     orphans = [f'- {short(bid)}: {link(p, n)}: {what}' for bid, rows in host.items() if bid not in builds for p, n, what, _ in rows]
     sdk_bind = bound(sdk, rel(SDK))
@@ -427,6 +438,8 @@ def page():
             where.append(f'`{k}`: ' + ', '.join(note(g) for g in gl))
     gaps.sort(key=payoff)
     n_unreviewed = sum(e['goal'] == UNREVIEWED for e, _, _ in gaps)
+    n_fixed_gaps = sum(1 for e, _, _ in gaps if e['now'] == 'build')
+    watch_rows = sorted(watch.items(), key=lambda kv: (-(kv[0][2] * kv[0][3]), -kv[0][2], -kv[0][3], kv[0][0].casefold()))
 
     sdk_lines = []
     for bid, cuts in getattr(sdk, 'CUTS', {}).items():
@@ -464,13 +477,25 @@ def page():
          'module may not need it (an SDK-wide rule). That is what makes a looser binding safe on builds nobody has seen ([function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)).',
          '- Evidence: **checked** (what was checked on game files, and when) or **judgement** (the goal is reasoned from the code and notes, not checked on game files).',
          f'- Purposes: {", ".join(PURPOSES)}.', '',
+         '### Update resilience (locators)', '',
+         'Scope (`Binding`) and update resilience (`Locator`) are tracked separately. A `game`-bound patch that hashes 20 whole functions still breaks on updates when the compiler '
+         'moves blocks or changes a direct callee; a `structural` locator survives those changes. Every locator below is derived automatically from the patch code (no extra field in `BINDING`):', '',
+         '| Locator | Finds its target by | Survives |', '|---|---|---|',
+         *[f'| `{k}` | {h} | {s} |' for k, (h, s) in LOCATORS.items()], '',
          '## Gaps', '',
          'Every patch bound tighter than it could be: the open gaps, then the blocked, kept and unreviewed ones; in each, those reaching the most games first (the games whose profiles '
          'register the builds it touches), then those farthest from their goal.' + (f' {n_unreviewed} patch{"es have" if n_unreviewed > 1 else " has"} no reviewed goal yet.' if n_unreviewed else ''), '',
          '| Now → goal | Patch | Purpose | Status | Evidence | Games | Where | Why |', '|---|---|---|---|---|---|---|---|',
          *[f'| {arrow(e)} | {e["what"]} | {e["purpose"]} | {status(e)} | {checked(e)} | {len(ids) or "—"} | {"; ".join(w)} | {e["why"]} |' for e, w, ids in gaps], '',
+         '## Fingerprint watch list', '',
+         f'High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patch groups across `dm/games/*/patches.py`, {link(SDK)} and {link(ENGINE)}, sorted by '
+         f'functions × variants. Across all patch files: {n_fixed_gaps} `fixed` (`build`-bound) patches, {loc_totals["fingerprint"] + loc_totals["fingerprint + find"]} '
+         f'`fingerprint` / `fingerprint + find` groups ({multi_variant_fp} already carrying multiple variants), and {loc_totals["structural"]} `structural` groups. '
+         'These are not automatically wrong — a 1-function fingerprint on a finished game is fine — but high-fanout or actively updated titles here are the best candidates for structural locators.', '',
+         '| Locator | Functions | Variants | Patch | Where |', '|---|---:|---:|---|---|',
+         *[f'| `{loc}` | {fns} | {variants} | {rname} | {", ".join(where)} |' for (rname, loc, fns, variants), where in watch_rows], '',
          '## Summary', '',
-         '| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding |', '|---|---|---|---|---|---|---|',
+         '| Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding | Locator |', '|---|---|---|---|---|---|---|---|',
          *summary, '',
          '## Games', '', *sections,
          '## SDK cuts', '',
@@ -479,8 +504,14 @@ def page():
          *[f'- **{arrow(e)}**, {e["purpose"]}, {status(e)}, {checked(e)}: {e["what"]}. {reason(e)}' for e in sdk_bind], '',
          *sdk_lines, '',
          '### SDK-wide function-matched rules', '',
-         'Applied to the `sdk` of any build without CUTS, found by function fingerprint ([function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
+         'Applied to the `sdk` of any build without CUTS, located structurally (`node`, `align`) or by function fingerprint (`Older VammManager`, [function-matched cuts](../reference/rewriter.md#function-matched-cuts-for-unregistered-builds)):', '',
          *rule_lines, '',
+         *(['## Engine-wide rules', '',
+            f'Applied automatically across every game\'s `main` module ({link(ENGINE)}, classified by `dm/tools/patch_classify.py` as `engine`-bound):', '',
+            '| Patch | Locator | FDE | Mechanism | Functions | Variants | Effects |',
+            '|---|---|---|---|---:|---:|---|',
+            *[f'| {r["name"]} | `{r["locator"]}` | {"yes" if r["fde_required"] else "no"} | {r["mechanism"]} | {r["fns"]} | {r["variants"]} | {", ".join(f"`{fx}`" for fx in r["effects"])} |'
+              for r in classify_module_rules(engine, source_kind="engine")], '']),
          *(['## Host rows of builds no profile registers', '', 'Dead code unless such a build is run; a candidate for removal, or for a build row in its profile.', '', *orphans, ''] if orphans else []),
          '## Translator rules keyed by a shader\'s code', '',
          *[f'- {link(p, n)}: {c} (**{arrow(e)}**, {status(e)}: {e["why"]})' for p, n, c, e in shaders], '',

@@ -36,6 +36,7 @@ void hle_signal_system_event(void *g) {
     }
 #endif
 }
+int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // call sites in the log: no guest modules in the unit test

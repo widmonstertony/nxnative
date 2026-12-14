@@ -23,6 +23,7 @@
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
+# The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
@@ -42,8 +43,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
+FSL_MAGIC = b'@FSL'
+FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
-BGFX_SHADER = re.compile(rb'[VF]SH\x05|CSH\x03')
+BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 OP_DECORATE, OP_MEMBER_DECORATE, OP_TYPE_ARRAY, OP_TYPE_RTARRAY, OP_TYPE_STRUCT = 71, 72, 28, 29, 30
 DEC_ARRAY_STRIDE, DEC_BINDING, DEC_SET = 6, 33, 34
 DEC_BUILTIN, DEC_LOCATION = 11, 30
@@ -72,14 +75,16 @@ def whole_module(data, start, end):
 
 
 def bgfx_modules(data):
-    """Read the size-delimited SPIR-V payload of a bgfx v5 graphics or v3 compute shader."""
+    """Read size-delimited SPIR-V from bgfx v5/v6/v8 graphics and v3 compute shaders."""
     for match in BGFX_SHADER.finditer(data):
-        pos = match.end() + 4   # shader I/O hash
+        version = data[match.end() - 1]
+        pos = match.end() + (8 if version >= 6 else 4)   # separate input and output hashes from v6
         if pos + 2 > len(data): break
+        uniform_size = 9 if version >= 8 else 7   # includes the name length byte; v8 adds texture component and dimension
         uniforms = struct.unpack_from('<H', data, pos)[0]; pos += 2
         for _ in range(uniforms):
             if pos >= len(data): break
-            pos += 7 + data[pos]   # name length, name, type, element count, register index and count
+            pos += uniform_size + data[pos]
         if pos + 4 > len(data): continue
         size = struct.unpack_from('<I', data, pos)[0]
         start, end = pos + 4, pos + 4 + size
@@ -119,6 +124,25 @@ def ucfb_modules(f):
                 if len(data) == size and whole_module(data, 0, size): yield start, data
 
 
+def fsl_modules(data):
+    """Read SPIR-V derivatives from a The Forge @FSL shader binary."""
+    if len(data) < 36 or data[:4] != FSL_MAGIC: return
+    count = struct.unpack_from('<I', data, 4)[0]
+    if not count: return
+    for header_size in FSL_HEADER_SIZES:
+        table_end = header_size + 24 * count
+        if table_end > len(data): continue
+        entries = [struct.unpack_from('<QQQ', data, header_size + 24 * i) for i in range(count)]
+        pos = table_end
+        if any(offset < pos or (pos := offset + size) > len(data) for _, offset, size in entries):
+            continue
+        modules = [(offset, data[offset:offset + size]) for _, offset, size in entries
+                   if whole_module(data, offset, offset + size)]
+        if modules:
+            yield from modules
+            return
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -129,6 +153,7 @@ def shader_inputs(root):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
+            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
@@ -153,6 +178,9 @@ def embedded_modules(path, kind):
             yield from ucfb_modules(f)
             return
         data = f.read()
+    if kind == 'fsl':
+        yield from fsl_modules(data)
+        return
     if kind == 'nso': data = nso.load(data, path).image
     yield from bgfx_modules(data)
 
@@ -171,7 +199,7 @@ def spirv_sources(roots):
     for root in roots:
         if not os.path.exists(root): red(f'{root}: no such file or folder')
         for path, kind in shader_inputs(root):
-            name = os.path.basename(path) if kind == 'nso' else '/' + os.path.relpath(path, root)
+            name = os.path.basename(path) if kind == 'nso' else '/' + os.path.relpath(path, root).replace(os.sep, '/')
             if kind == 'spirv':
                 with open(path, 'rb') as f: modules = [(None, f.read())]
             else:

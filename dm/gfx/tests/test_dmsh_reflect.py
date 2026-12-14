@@ -229,7 +229,7 @@ class UniformArraysWithDriverSampler(unittest.TestCase):
         self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['soff'], samp['sreg']), ('samp_ubo', 3, 0, 0x570, dmsh_abi.SREG_C2))
 
 
-class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word in c2, the sampler a raw SeparateSamplerId in a word of a uniform buffer
+class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the sampler's uniform word holds the ID before shifting it into the handle
     def reflect(self, name):
         source = f'struct spvDescriptorSetBuffer0\n{{\n    texture2d<float> {name} [[id(0)]];\n    sampler {name}Smplr [[id(1)]];\n}};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -249,6 +249,11 @@ class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word
         tex, samp = self.reflect('fp_t_cb720898_2004005A')
         self.assertEqual(tex['reg'], 128)
         self.assertEqual((samp['reg'], samp['off']), (7, 0x40))
+
+    def test_texture_and_sampler_both_in_game_uniforms(self):
+        tex, samp = self.reflect('fp_t_cb393220_20E10012')
+        self.assertEqual((tex['kind'], tex['reg'], tex['off'], tex['sreg'], tex['soff'], tex['raw_id']), ('tex_ubo', 1, 0x48, 2, 0xe10, True))
+        self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['sreg'], samp['soff'], samp['raw_id']), ('samp_ubo', 2, 0xe10, 1, 0x48, True))
 
     def test_other_handle_types_carry_no_raw_id(self):   # type 1 with the same slots stays a separate texture + separate sampler pair
         _, samp = self.reflect('fp_t_cb720898_1000005A')
@@ -298,6 +303,26 @@ class DriverReads(unittest.TestCase):
 
     def test_index_reassigned_in_a_loop_stays_dynamic(self):
         self.assertEqual(UNFILLABLE(self.SAMPLE_BYTE.replace('int _148', '_146 = 7u;\nint _148')), ['c0 dynamic index'])
+
+
+class DomainStorageBuffers(unittest.TestCase):
+    def test_ds_storage_buffers_resolve_from_c0_0x310(self):
+        src = (
+            'struct tep_s0 { uint _m0[1]; };\n'
+            'struct tep_s1 { uint _m0[1]; };\n'
+            'struct spvDescriptorSetBuffer0 {\n'
+            '    device tep_s0* tep_s0 [[id(0)]];\n'
+            '    device tep_s1* tep_s1 [[id(1)]];\n'
+            '};\n'
+        )
+        res = {
+            'sbufs': [
+                {'binding': 4, 'cb_slot': 0, 'cb_offset': 0x310 // 4, 'flags': 0, 'slot': 0},
+                {'binding': 6, 'cb_slot': 0, 'cb_offset': 0x330 // 4, 'flags': 1, 'slot': 1},
+            ],
+        }
+        binds = dmsh_reflect.reflect('test_ds', 'ds', src, res)
+        self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
 
 
 if __name__ == '__main__':

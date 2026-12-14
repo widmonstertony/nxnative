@@ -2,6 +2,29 @@
 
 The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/sdk_patches.py`, a profile's `patches.py`). Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 
+## ARM32 translation
+
+### ARM and Thumb interworking
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.
+- **Cause:** The rewriter decoded every word as ARM, and the host rejected odd branch targets. A module can contain both ARM and Thumb functions, with bit zero selecting Thumb on indirect calls and returns.
+- **Fix:** `arm32_thumb.py` uses Capstone to follow BLX calls into Thumb functions that save LR, then follows branches and bounded table jumps. Clang assembles equivalent ARM operations for the existing AArch64 emitter. Branches retain their original PCs. A sorted list of Thumb targets follows the dense ARM table in `.tr.idx`. The host looks up odd targets there. This covers the observed compiler patterns, not arbitrary Thumb entry points or jump tables.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### ARM32 vector bit tests
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf26228b6` at startup or `0xf3602fa1` after the opening movie.
+- **Cause:** The NEON comparison decoder handled VCEQ but missed VTST in the same opcode group. The floating-point min/max decoder lacked the pairwise forms.
+- **Fix:** Map VTST to AArch64 CMTST for 8-, 16- and 32-bit lanes. Each lane tests whether the operands share any set bit. Map VPMIN/VPMAX.F32 to FMINP/FMAXP on two-lane vectors. Use INS for byte and halfword writes, FRINT for vector rounding and FMINNM/FMAXNM for numeric min/max.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### Vector audio operations
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load.
+- **Cause:** the ARM32 translator lacked the fused NEON operation and instructions used for audio sample conversion and interpolation.
+- **Fix:** `arm32_xlate.c` emits native fused arithmetic, scaled conversion, saturating narrowing, two- and four-register halfword lane loads and widening subtraction. The lane load preserves the other lanes even if both destination halves share a host vector.
+- **Found on:** [Luigi's Mansion 2 HD](../../dm/games/010048701995E000/README.md#found-on-this-game).
+
 ## Disassembler dependencies
 
 ### Capstone API version
@@ -125,6 +148,13 @@ To enroll a cut for any game's own module:
 - **Found on:** every form below. It replaced their recognizers and helpers (`jump_offsets`, `jump_adr_offsets`, `jump_masked_pred`, `guarded_run`, `jump_guarded_tail`, `jump_guarded_cfg`, `copied_base`, `table_base`, `forward_table_base`, `check_before_copy`, `guarded_count`, `null_base`, `half_count`) when Manual Samuel needed another form ([#2562](https://github.com/seedds/nxnative/issues/2562), [PR #2695](https://github.com/seedds/nxnative/pull/2695)).
 - **Check:** `dm/tools/tests/test_jump_solver.py`: each form with its game's instructions, the refusals, and the driver on synthetic modules. On the newest build of every supported game (457 modules of 150 games, rewritten by the old recognizers and by the solver), 453 rewrite byte-identically and four differ only where the solver proves a halfword table the recognizers left at 65,536 pads: Animal Crossing: New Horizons 3.0.3 `main` (six tables, now 608–929 pads), Pikmin 4 1.1.1 `main` (two, 451 and 562), Tears of the Kingdom 1.4.3 `main+0x680528` (667) and PRAGMATA `main` (three, 417–2,504). Manual Samuel `main` matches the rewrite of PR #2695's own patch. Rewrite time over the corpus: 12,430 s of CPU before, 10,591 s after.
 - **Limits:** a `br` it cannot read (an indirect tail call) is taken to leave the function, and code no path, table or landing pad reaches is dead to it, as both are to the rewriter's own sites. A 32-bit compare bounds a 64-bit index only where the upper half is known to be zero.
+
+### A conditional compare guarding a jump table
+
+- **Symptom:** `jump table 46077c: the index reaches 0xffffffff` stops the rewrite.
+- **Cause:** the solver discarded the flags from `ccmp w13,#13,#2,ne`. If the comparison is skipped, the literal flags set C and clear Z, so `b.hi` always skips the table. Only a comparison with an unsigned result at or below 13 can reach the load.
+- **Fix:** track both the immediate comparison and the fallback flags. For `b.hi` and `b.ls`, refine the index only on the edge the fallback cannot take. The other edge keeps the full incoming range.
+- **Found on:** [WORLD OF FINAL FANTASY MAXIMA](../../dm/games/010072000BD32000/README.md) 1.0.1.
 
 ### A guard on a wrapping 32-bit jump-table index
 
@@ -369,11 +399,11 @@ To enroll a cut for any game's own module:
 
 ### Unframed pointer tail calls followed by compiler padding
 
-- **Symptom:** `AssertionError: jump table d29e68` while rewriting Moving Out 2 1.3.315, or `jump table 478a7b4` on Hello Kitty Island Adventure 2.17.2 (`4a521d4` in 3.0.0).
-- **Cause:** Moving Out 2 loads its method pointer with `ldp x18,x17,[x17,#0x138]`, moves caller stack arguments and ends with `br x18`, followed by one `udf #0` padding word before the next unwind entry. The terminal-tail rule accepted only `ldr` and required the branch to be the last decoded instruction. Hello Kitty Island Adventure has the same unframed thunk shape with `ldr x18,[x0,#0x18]` and two trailing `nop` words; the padded-tail rule initially accepted only `udf #0`.
-- **Fix:** accept a plain paired pointer load as well as a single load when every decoded instruction after the tail is `nop` or `udf #0`, with contiguous decoding, straight-line argument moves and memory transfers, and no writes to SP, FP or LR, including their 32-bit aliases and writeback. The last write to either `x18` or `w18` must be the pointer load. Branches (including those entering the padding), calls, nonzero traps, decoding gaps and framed thunks do not match this fallback. NOPs and traps differ when executed; this proof leaves the suffix unreachable from the straight-line body after its unconditional tail branch. The terminal-tail rule and other nonterminal-tail checks are unchanged. The binding is the general rewriter's instruction shape, with no engine, game or build gate.
-- **Found on:** Moving Out 2 1.3.315, `main` build `c552b6464e7348a7bb261a708b353137`, at `+0xd29e68`. Hello Kitty Island Adventure (`010027901C89C000`) 2.17.2 and 3.0.0, reported with disassembly and rewrite results in [issue #2923](https://github.com/seedds/nxnative/issues/2923). These are rewrite-stage findings, not local gameplay validation or game profiles.
-- **Check:** `dm/tools/tests/test_tail_call.py` covers synthetic single and paired loads, zero, NOP and mixed padding, argument stores and rejection of branches into the padding, frame changes, pointer clobbers and missing instructions. A NOP followed by live code or a nonzero trap is rejected; the whole suffix must be padding.
+- **Symptom:** `AssertionError: jump table d29e68` while rewriting Moving Out 2 1.3.315, `jump table 478a7b4` on Hello Kitty Island Adventure 2.17.2 (`4a521d4` in 3.0.0), or `jump table 9e84f54: not a table` on Dungeons 4 v1.11.
+- **Cause:** Moving Out 2 loads its method pointer with `ldp x18,x17,[x17,#0x138]`, moves caller stack arguments and ends with `br x18`, followed by one `udf #0` padding word before the next unwind entry. The terminal-tail rule accepted only `ldr` and required the branch to be the last decoded instruction. Hello Kitty Island Adventure has the same unframed thunk shape with `ldr x18,[x0,#0x18]` and two trailing `nop` words; the padded-tail rule initially accepted only `udf #0`. Dungeons 4 (`main+0x9e84f10..0x9e84f60`) has the same unframed `ldr x18,[x0,#0x18]` + `nop` padding shape, copying a 1-byte stack argument with `ldrb`/`strb`, which `tail_call_padded`'s straight-line allowlist omitted (allowing `ldrh`, `ldr`, `ldp`, `str`, `stp` only).
+- **Fix:** accept a plain paired pointer load as well as a single load when every decoded instruction after the tail is `nop` or `udf #0`, with contiguous decoding, straight-line argument moves and memory transfers (`mov`, `add`, and plain word/pair/narrow/unscaled loads and stores: `ldr`, `ldrb`, `ldrh`, `ldur`, `ldurb`, `ldurh`, `ldp`, `str`, `strb`, `strh`, `stur`, `sturb`, `sturh`, `stp`), and no writes to SP, FP or LR, including their 32-bit aliases and writeback. The last write to either `x18` or `w18` must be the pointer load (`ldr` or `ldp`). Branches (including those entering the padding), calls, nonzero traps, decoding gaps and framed thunks do not match this fallback. NOPs and traps differ when executed; this proof leaves the suffix unreachable from the straight-line body after its unconditional tail branch. The terminal-tail rule and other nonterminal-tail checks are unchanged. The binding is the general rewriter's instruction shape, with no engine, game or build gate.
+- **Found on:** Moving Out 2 1.3.315, `main` build `c552b6464e7348a7bb261a708b353137`, at `+0xd29e68`. Hello Kitty Island Adventure (`010027901C89C000`) 2.17.2 and 3.0.0, reported with disassembly and rewrite results in [issue #2923](https://github.com/seedds/nxnative/issues/2923) (rewrite-stage findings, not local gameplay validation or game profiles). [Dungeons 4 - Nintendo Switch™ Edition](../../dm/games/0100F7901971C000/README.md#found-on-this-game) v1.11 (`main` build `6aa84a4f111952a0acc80e813f0941a9`, `+0x9e84f54`).
+- **Check:** `dm/tools/tests/test_tail_call.py` covers synthetic single and paired loads, narrow (`ldrb`/`strb`, `ldrh`/`strh`) and unscaled (`ldur`/`stur`, `ldurb`/`sturb`, `ldurh`/`sturh`) stack moves, zero, NOP and mixed padding, argument stores and rejection of branches into the padding, frame changes, pointer clobbers (including narrow/unscaled loads into `x18`/`w18`) and missing instructions. A NOP followed by live code or a nonzero trap is rejected; the whole suffix must be padding.
 
 ### Loaded method-pointer tail call before an error block
 
@@ -647,6 +677,14 @@ To enroll a cut for any game's own module:
 - **Cause:** the overlay only takes RomFS files; nothing loaded the plugin. Rewritten as it was, its start-up then stops on what exlaunch asks of Horizon: `patch_nso.py` found no `.eh_frame_hdr` (devkitA64 links none); its module walk (`FindModules`) asserts the first module is `rtld`, which the host does not load; it takes its process handle from `GetInfo` 65001 (Mesosphere) and writes hooks through `MapProcessMemory` views of module code; and it seeds `std::mt19937_64` from `svcGetSystemTick`, which answered 0 in `x0`, so `virtmemFindAslr` drew the same address forever.
 - **Fix:** `scripts/prepare_mod.py <mod>` rewrites a mod's `subsdk<N>` NSOs once into `<mod>/exefs/nxnative/`; on the Mac, with the mod's RomFS in `DM_ROMFS_OVERLAY`, the host loads them in numeric order before `sdk` (`hle_exl.c`), and `loader.c` reserves one contiguous virtual span for non-JIT startup modules so they sit in strict ascending load order with a 3-page slot below `main` for the stand-in `rtld`. `patch_nso.py` and `mod_layout.py` walk `.eh_frame` directly when `MOD0`'s `.eh_frame_hdr` range is empty. When a mod plugin is loaded (or a manually loaded `subsdk` carries exlaunch's signature in `.rodata`), the stand-in `rtld` is populated below `main`; `GetInfo` 65001 answers the current-process handle; `MapProcessMemory` maps a writable copy in the free ASLR region and `UnmapProcessMemory` / per-module `DT_INIT` sync write only changed words back into the module's guest image through a shared `mach_vm_remap` writable alias (`code_write.h`), refusing any word in `<module>.changed.tsv` (verified against `build_id`) or past `key_page_off`. `svcGetSystemTick` returns the tick in `x0` as Horizon does. A mod's `exefs/main` is refused, and iOS skips mod code plugins cleanly (signed code pages cannot be written).
 - **Found on:** [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md) 3.0.1 (`v720896`, a derived profile) with Pokémon Compass 2.1.1.1 (PR #3178, M3, macOS 27.2: 12 hooks in `main`, none refused, reaches the new-game character screen). Not checked: playing past the character screen with Compass, other exlaunch plugins, plugins that replace `main`.
+
+### SDK-wide rules when nnSdk is packaged in subsdk
+
+- **Symptom:** a title with no `sdk` NSO in ExeFS (its `nnSdk` ships in `subsdk0`) misses SDK-wide patches such as the AddressRegionManager 1 GB → 62 MB node-area cut, and provisional profiling misses `spec: Ounce` and picks Switch 1's `app_pool 0xCD500000` instead of Switch 2's `0x240000000`.
+- **Cause:** `patch_nso.py` keyed `SDK_MATCH_CUTS` and `SDK_MATCH_STUBS` only by `NAME == 'sdk'`, and `profile_guess.py` only checked `spec: Ounce` in `p.name == 'sdk'`.
+- **Fix:** `patch_nso.py` maps `SDK_KEY` to `'sdk'` when `NAME` is `subsdk<N>` and the image contains `NintendoSDK_nnSdk-` or `NintendoSdk_nnSdk-`, and `profile_guess.py` checks `spec: Ounce` in `subsdk<N>` as well as `sdk`.
+- **Check:** `dm/tools/tests/test_nso_match.py` (`test_sdk_wide_rules_apply_to_nnsdk_in_subsdk`) and `dm/tools/tests/test_profile_guess.py` (`test_ounce_in_subsdk`).
+- **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7 in `subsdk0`, node-area cut matched at `subsdk0+0x14de78` / `+0x14df04`).
 
 ## Checking a rewriter change
 

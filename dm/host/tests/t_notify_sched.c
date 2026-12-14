@@ -19,6 +19,8 @@ int dm_teardown_is_parking(void) { return 0; }   // No session teardown in the s
 void dm_teardown_check_current_thread(void) {}
 void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
 unsigned dm_account_pushed_users(void) { return 0; }
+int dm_sdk_ounce(void) { return 0; }   // loader.c and hle_vi.c (oe::GetDefaultDisplayResolution); not exercised here
+int dm_vi_docked_res(int *w, int *h) { (void)w; (void)h; return 0; }
 static _Atomic int waiting, resumed;
 static uint32_t message;
 static thr_t *notifier;

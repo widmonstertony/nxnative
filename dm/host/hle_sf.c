@@ -31,7 +31,7 @@ static pthread_mutex_t g_sf_mu = PTHREAD_MUTEX_INITIALIZER;
 // notif:a, the reminder alarms (nn::notification, linked by most SDKs; Fit Boxing 3 lists them when its Settings open, PR 1974): the SDK's client sends only 1000 Initialize (with the process
 // ID), 500 Register, 510 Update, 520 List, 530 LoadApplicationParameter and 540 Delete (SDK 21's sdk+0x58ac80..0x58ad10), and aborts on any failure; its notification event comes from am.
 // The host schedules no alarms, so zeroed output is its answer: no alarms listed, a registration that never fires (ID 0), a parameter of 0 bytes
-// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c)
+// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c), bt and btm:u (hle_bt_sv.c)
 static const sf_service_ent *sf_registered(unsigned long *n) {
     unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swsf", &sz);
     *n = e ? sz / sizeof *e : 0; return e;
@@ -82,11 +82,10 @@ int dm_sf_classic_close_all(void) {
     if (dm_guest_pthreads_alive()) return 0;
     for (unsigned i = 0; i < SF_MAX; i++) {
         pthread_mutex_lock(&g_sf_mu);
-        void (*close)(void *) = g_sf[i].used ? g_sf[i].close : NULL;
-        void *ctx = g_sf[i].ctx;
+        sf_obj *o = g_sf[i].used ? g_sf[i].obj : NULL;
         memset(&g_sf[i], 0, sizeof g_sf[i]);
         pthread_mutex_unlock(&g_sf_mu);
-        if (close) close(ctx);
+        if (o) sf_obj_put(o);
     }
     return 1;
 }
@@ -225,9 +224,16 @@ HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "con
 // A request on a host session. The message (Atmosphère / libnx): HIPC header {u16 type, X / A / B / W descriptor counts; data word count, special header flag}, the special header (process ID,
 // copied and moved handles) and the descriptors, then the data words, whose CMIF part starts 16-byte aligned to the buffer. X descriptors are 2 words {index:6, address 36..41:6, address
 // 32..35:4, size:16; address low}, A / B / W 3 words {size low; address low; mode:2, address 36..57:22, size 32..35:4, address 32..35:4}
-static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) { return lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36; }
+static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) {
+    uint64_t a = lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36;
+    return (g_is_arm32 && a) ? (uint64_t)(uintptr_t)arm32_ptr((uint32_t)a) : a;
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
 HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,
           uint32_t h, uint32_t *m, uint64_t size) {
+    return sf_send_sync_request(h, m, size);
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     pthread_mutex_lock(&g_sf_mu);
     int i = sf_slot_locked(h);
     if (i < 0 || size < 0x40) {

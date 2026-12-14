@@ -14,10 +14,10 @@ env = dict(os.environ, GAME=game)
 renderer = os.environ.get('DM_IOS_RENDERER', 'legacy')
 if renderer not in ('legacy', 'metal4'): sys.exit('DM_IOS_RENDERER must be legacy or metal4')
 minimum = '16.1' if renderer == 'legacy' else '26.0'
-subprocess.run(['make', '-s', '-C', host, 'game_profile', 'host_msl', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum], check=True, env=env)
+subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum], check=True, env=env)
 cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
-lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
+lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/', 'gen/spirv_cross/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
 srcs, incs, defs = [], [], []
 for toks in lines:
     for t in toks:
@@ -26,7 +26,7 @@ for toks in lines:
             if d not in incs: incs.append(d)
         elif t.startswith('-D'):
             if t not in defs: defs.append(t)
-        elif t.endswith(('.c', '.m', '.S')): srcs.append(os.path.normpath(os.path.join(host, t)))
+        elif t.endswith(('.c', '.m', '.S', '.cpp')): srcs.append(os.path.normpath(os.path.join(host, t)))
 assert srcs, 'no source files in the compile commands'
 ios_src = os.path.normpath(f'{ios}/Sources')
 srcs = [s for s in dict.fromkeys(srcs) if not os.path.splitext(s)[0].endswith('_mac') and os.path.dirname(s) != ios_src]
@@ -35,8 +35,12 @@ dirs = list(dict.fromkeys(os.path.dirname(s) for s in srcs))
 if renderer == 'metal4': defs.append('-DDM_NVN_MODERN_RENDERER=1')
 flags = ['-arch', 'arm64', '-miphoneos-version-min=' + minimum, '-mcpu=' + ('apple-a10' if renderer == 'legacy' else 'apple-m1'), '-fobjc-arc', '-O1', '-w'] + defs + [f'-I{d}' for d in incs + dirs]
 def one(s):
-    c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
-    if s.endswith('.c'): c[4:4] = ['-std=gnu11']
+    if s.endswith('.cpp'):
+        cxx_flags = [f for f in flags if f != '-fobjc-arc']
+        c = ['xcrun', '-sdk', 'iphoneos', 'clang++', '-std=c++17'] + cxx_flags + ['-c', s, '-o', '/dev/null']
+    else:
+        c = ['xcrun', '-sdk', 'iphoneos', 'clang'] + flags + (['-Dmain=dm_main'] if s == os.path.join(host, 'main.c') else []) + ['-c', s, '-o', '/dev/null']
+        if s.endswith('.c'): c[4:4] = ['-std=gnu11']
     p = subprocess.run(c, capture_output=True, text=True)
     return s, p.returncode, p.stderr
 bad = 0

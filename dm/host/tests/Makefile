@@ -38,6 +38,7 @@ run: $(B)/t_launcher_contract $(B)/t_profile_runtime
 	$(B)/t_audio_stats
 	$(B)/t_fpslock
 	$(B)/t_uecvar
+	$(B)/t_oodle
 	$(B)/t_ue_heap_span
 	$(B)/t_audren_work
 	$(B)/t_audren_layout
@@ -62,6 +63,7 @@ run: $(B)/t_launcher_contract $(B)/t_profile_runtime
 	$(B)/t_net --online
 	$(B)/t_net_resolve
 	$(B)/t_ldn
+	$(B)/t_lan_discovery
 	$(B)/t_sf
 	$(B)/t_audren_sv
 	$(B)/t_time
@@ -131,6 +133,12 @@ run: $(B)/t_launcher_contract $(B)/t_profile_runtime
 	$(B)/t_stick_deadzone
 	$(B)/t_gates
 	$(B)/t_server_environment
+	$(B)/t_arm32_xlate $(B)/arm32_xlate
+run: $(B)/t_arm32_xlate $(B)/arm32_xlate
+$(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+	$(CLANG) -O2 -Wall -Werror -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
+$(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 run: $(B)/t_nro
 run: $(B)/t_album
 $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -306,6 +314,9 @@ $(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_
 run: $(B)/t_uecvar
 $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c ../hle_profile.c
+run: $(B)/t_oodle
+$(B)/t_oodle: t_oodle.c ../hle_oodle.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_oodle.c
 $(B)/t_swkbd: t_swkbd.c ../hle_swkbd.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_swkbd.c ../hle_swkbd.c
 run: $(B)/t_err
@@ -361,22 +372,24 @@ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 run: $(B)/t_net_resolve
 $(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
-# Online-mode TLS (DM_NETWORK=online, hle_ssl.c, hle_ssl_apple.m) against a local test server (test_ssl_transport.py); `offline` and `lan` check offline answers
+# Local TLS context setup in offline and LAN modes, plus TLS transport against a loopback server.
 run: ssl
 .PHONY: ssl
 ssl: $(B)/t_ssl
-	$(B)/t_ssl offline $(QUIET)
-	$(B)/t_ssl lan $(QUIET)
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
 $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
+# HTTP discovery's TXT rule for DM_NETWORK=lan: the same title, or a LocalCommunicationId both games' control data list
+run: $(B)/t_lan_discovery
+$(B)/t_lan_discovery: t_lan_discovery.m ../lan_discovery.m ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_lan_discovery.m -framework Foundation -framework Network
 run: $(B)/t_ldn
 $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
-$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle_bt_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
 $(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c
@@ -581,6 +594,8 @@ $(B)/t_svc_memory: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -o $@ t_svc_memory.c ../hle_profile.c
 $(B)/t_svc_memory_aligned: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_ALIAS_ALIGN=0x100000000ull -o $@ t_svc_memory.c ../hle_profile.c
+$(B)/t_svc_memory_39bit: $(MEM_DEPS) | $(B)
+	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_39BIT=1 -o $@ t_svc_memory.c ../hle_profile.c
 $(B)/t_svc_memory_unlimited: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=undefined -DDM_GAME_MEM_MAP_LIMIT=0 -o $@ t_svc_memory.c ../hle_profile.c
 $(B)/t_svc_memory_auto_nx: $(MEM_DEPS) | $(B)
@@ -595,31 +610,47 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=thread -o $@ t_svc_memory.c ../hle_profile.c
 $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c ../hle_profile.c
-.PHONY: memory memory-tsan memory-dirty memory-profile
-memory: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx $(B)/t_svc_memory_ounce $(B)/t_svc_memory_ounce_unlimited $(B)/t_svc_memory_16k
+.PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
+memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_39bit
 	$(B)/t_svc_memory
 	DM_HEAP_EXTRA=8 $(B)/t_svc_memory --heap-extra-probe
+	$(B)/t_svc_memory_39bit
+	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_39bit --alias-probe
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
+memory-unlimited: $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx
 	$(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_auto_nx
+memory-ounce: $(B)/t_svc_memory_ounce
 	$(B)/t_svc_memory_ounce
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_ounce --alias-probe
+memory-ounce-unlimited: $(B)/t_svc_memory_ounce_unlimited
 	$(B)/t_svc_memory_ounce_unlimited
+memory-16k: $(B)/t_svc_memory_16k
 	$(B)/t_svc_memory_16k
+memory: memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k
 memory-tsan: $(B)/t_svc_memory_tsan
 	$(B)/t_svc_memory_tsan
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
 memory-dirty: $(B)/t_svc_memory_dirty
 	$(B)/t_svc_memory_dirty
 memory-profile: $(B)/t_svc_memory
 	DM_TEST_BUILD=$(B) $(PYTHON) test_memory_profile.py
-# The same test with the guest's memory in files (DM_GUEST_FILE, hle_svc.c), one file and then 64 MB files, made in the build folder; its last line says how many files held it
+# The same test with the guest's memory in files (DM_GUEST_FILE, hle_svc.c), one file and then 64 MB files, made in isolated build subdirectories so they can run in parallel
 # (0: the files could not be made there, and the guest stayed anonymous)
-GUEST_FILE_ENV = DM_GUEST_FILE=1 DM_GUEST_FILE_MIN_FREE=0 DM_GUEST_FILE_DIR="$(abspath $(B))"
-.PHONY: memory-file
-memory-file: $(B)/t_svc_memory $(B)/t_svc_memory_16k
-	$(GUEST_FILE_ENV) $(B)/t_svc_memory
-	$(GUEST_FILE_ENV) DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory
-	$(GUEST_FILE_ENV) DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory_16k
+GUEST_FILE_ENV = DM_GUEST_FILE=1 DM_GUEST_FILE_MIN_FREE=0
+.PHONY: memory-file memory-file-single memory-file-64m memory-file-16k
+memory-file-single: $(B)/t_svc_memory | $(B)
+	@mkdir -p "$(abspath $(B))/gf-single"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-single" $(B)/t_svc_memory
+memory-file-64m: $(B)/t_svc_memory | $(B)
+	@mkdir -p "$(abspath $(B))/gf-64m"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-64m" DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory
+memory-file-16k: $(B)/t_svc_memory_16k | $(B)
+	@mkdir -p "$(abspath $(B))/gf-16k"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-16k" DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory_16k
+memory-file: memory-file-single memory-file-64m memory-file-16k
 run: memory memory-dirty memory-profile memory-file
 
 # A native blocking notification wait must release the thread's guest core.
@@ -643,7 +674,7 @@ run: handoff-wait
 # Sanitizer builds (../../sanitizers/sanitizers.mk): make asan runs every test of run under ASan and UBSan; make tsan-threads runs the tests that start threads under TSan
 # (t_audio_spsc, t_hid and t_svc_memory have their own TSan targets above: tsan, memory-tsan)
 include ../../sanitizers/sanitizers.mk
-.PHONY: asan tsan-threads tsan-threads-run
+.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
@@ -652,27 +683,31 @@ TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
-tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
-	$(B)/t_account
-	TMPDIR="$(abspath $(B))" $(B)/t_nfc
+tsan-run-save-sync: $(B)/t_save_sync | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-save-sync"
+	TMPDIR="$(abspath $(B))/tmp-save-sync" $(B)/t_save_sync
+tsan-run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ssl $(B)/t_ldn
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
 	$(B)/t_net --online
 	$(B)/t_net_resolve
-	$(B)/t_ssl offline
-	$(B)/t_ssl lan
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_ldn
+tsan-run-fs: $(B)/t_account $(B)/t_nfc $(B)/t_fs_commit_list $(B)/t_fs_case | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-fs"
+	$(B)/t_account
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_nfc
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_fs_commit_list
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_fs_case
+tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_device
 	$(B)/t_audio
 	$(B)/t_audio_in
 	$(B)/t_audio_stats
 	$(B)/t_audio_device
+tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
 	$(B)/t_thread_leak
 	$(B)/t_oe
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_case
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync
 	$(B)/t_condvar
 	$(B)/t_condvar_old
 	$(B)/t_preempt
@@ -688,6 +723,7 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
+tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
 $(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../pad_joycon.h ../motion_pro.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid.c
 run: $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_gip_mac

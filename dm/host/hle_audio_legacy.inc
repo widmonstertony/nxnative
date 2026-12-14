@@ -228,6 +228,17 @@ static void au_meter_publish(aout *a, const int16_t *pcm, uint64_t samples) {
     atomic_store_explicit(&a->pcm_levels, (uint64_t)peak << 32 | mean, memory_order_release);
     atomic_store_explicit(&a->pcm_counts, (uint64_t)zeros << 32 | n, memory_order_release);
 }
+static _Atomic int g_audio_mute = -1;
+int dm_audio_muted(void) {
+    int v = atomic_load_explicit(&g_audio_mute, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_AUDIO_MUTE");
+    v = (e && atoi(e) != 0) ? 1 : 0;
+    atomic_store_explicit(&g_audio_mute, v, memory_order_relaxed);
+    return v;
+}
+void dm_audio_mute_set(int on) { atomic_store_explicit(&g_audio_mute, on ? 1 : 0, memory_order_relaxed); }
+
 static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioTimeStamp *ts, UInt32 bus, UInt32 frames, AudioBufferList *bl) {
     (void)f; (void)ts; (void)bus; (void)frames;
     aout *a = ctx;
@@ -246,7 +257,7 @@ static OSStatus au_render(void *ctx, AudioUnitRenderActionFlags *f, const AudioT
             a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = a->st_count = 0; a->st_u0 = un; a->st_ub0 = ubb;
         } }
     backend_pull(a, BK_AU, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize);
-    if (a->mute) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
+    if (a->mute || atomic_load_explicit(&g_audio_mute, memory_order_relaxed) > 0) memset(bl->mBuffers[0].mData, 0, bl->mBuffers[0].mDataByteSize);
     au_meter_publish(a, bl->mBuffers[0].mData, bl->mBuffers[0].mDataByteSize / 2);
     atomic_fetch_sub_explicit(&a->au_callbacks, 1, memory_order_release);
     return noErr;
@@ -795,3 +806,4 @@ void dm_audio_reset(void) {
     LOG("audio outputs set up again after the media services reset");
     pthread_mutex_unlock(&g_aos_lock);
 }
+void dm_audio_route_changed(void) { dm_audio_reset(); }

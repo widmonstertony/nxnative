@@ -110,23 +110,165 @@ UIViewController *TonTonInGameCatalogController(dispatch_block_t returned) {
     return game_catalog ? (__bridge_transfer UIViewController *)game_catalog((__bridge void *)returned) : nil;
 }
 
-#ifdef DM_TONTON_MODERN_GAME
+#if !defined(DM_CLASSIC_SHELF_LIFECYCLE)
 #include "DmGameMenu.h"
-// The standalone app provides this hook in Swift. An independent engine
-// can change its own control layout, but can't promise to tear itself down.
-void *dm_game_menu(void) {
-    NSMutableArray<UIAction *> *items = [NSMutableArray array];
-    NSArray<NSString *> *names = @[@"2D", @"3D", @"\u89E6\u5C4F"];
+#include "hle.h"
+
+__attribute__((weak)) int mtl_get_present_upscale(void) { return 0; }
+__attribute__((weak)) int mtl_get_framegen(void) { return 0; }
+
+void dm_prewarm_upload_schedule(void) {}
+bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
+
+static UIMenu *tonton_touch_controls_menu(void) {
+    int curScale = dm_pad_scale();
+    const int scales[3] = {80, 100, 120};
+    NSMutableArray<UIAction *> *scaleItems = [NSMutableArray array];
     for (int i = 0; i < 3; i++) {
-        if (!dm_pad_layout_offered(i)) continue;
-        UIAction *action = [UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(__kindof UIAction *sender) {
-            (void)sender;
-            dm_pad_layout_set(i);
-        }];
-        action.state = dm_pad_layout() == i ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [items addObject:action];
+        int pct = scales[i];
+        UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%d%%", pct]
+                                          image:nil identifier:nil handler:^(__kindof UIAction *s) { (void)s; dm_pad_scale_set(pct); }];
+        a.state = curScale == pct ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [scaleItems addObject:a];
     }
-    return (__bridge_retained void *)[UIMenu menuWithTitle:@"\u624B\u67C4\u5E03\u5C40" children:items];
+    UIMenu *sizeMenu = [UIMenu menuWithTitle:@"\u6309\u952E\u5927\u5C0F" image:nil identifier:nil
+                                     options:UIMenuOptionsSingleSelection children:scaleItems];
+
+    int curOpacity = dm_pad_opacity();
+    const int opacities[4] = {25, 50, 75, 100};
+    NSMutableArray<UIAction *> *opacityItems = [NSMutableArray array];
+    for (int i = 0; i < 4; i++) {
+        int pct = opacities[i];
+        UIAction *a = [UIAction actionWithTitle:[NSString stringWithFormat:@"%d%%", pct]
+                                          image:nil identifier:nil handler:^(__kindof UIAction *s) { (void)s; dm_pad_opacity_set(pct); }];
+        a.state = curOpacity == pct ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [opacityItems addObject:a];
+    }
+    UIMenu *opacityMenu = [UIMenu menuWithTitle:@"\u900F\u660E\u5EA6" image:nil identifier:nil
+                                        options:UIMenuOptionsSingleSelection children:opacityItems];
+
+    BOOL swapOn = dm_pad_swap_face();
+    UIAction *swapAction = [UIAction actionWithTitle:@"\u4E92\u6362 A/B \u4E0E X/Y" image:nil identifier:nil
+                                             handler:^(__kindof UIAction *s) { (void)s; dm_pad_swap_face_set(!swapOn); }];
+    swapAction.state = swapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+
+    NSArray<NSString *> *ctrlNames = @[@"\u5DE6\u6447\u6746", @"\u5341\u5B57\u952E", @"\u53F3\u6447\u6746", @"L3 / R3"];
+    NSMutableArray<UIMenuElement *> *toggleItems = [NSMutableArray arrayWithObject:swapAction];
+    for (int i = 0; i < 4; i++) {
+        BOOL on = dm_pad_control_shown(i);
+        UIAction *a = [UIAction actionWithTitle:ctrlNames[i] image:nil identifier:nil
+                                        handler:^(__kindof UIAction *s) { (void)s; dm_pad_control_set(i, !on); }];
+        a.state = on ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [toggleItems addObject:a];
+    }
+
+    NSMutableArray<UIMenuElement *> *groups = [NSMutableArray arrayWithObjects:
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[sizeMenu, opacityMenu]],
+        [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:toggleItems],
+        nil];
+    if (dm_pad_custom_changed()) {
+        UIAction *reset = [UIAction actionWithTitle:@"\u91CD\u7F6E\u89E6\u5C4F\u5E03\u5C40" image:nil identifier:nil
+                                            handler:^(__kindof UIAction *s) { (void)s; dm_pad_custom_reset(); }];
+        reset.attributes = UIMenuElementAttributesDestructive;
+        [groups addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[reset]]];
+    }
+    return [UIMenu menuWithTitle:@"\u89E6\u5C4F\u63A7\u5236" image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil options:0 children:groups];
+}
+
+static NSArray<UIMenuElement *> *tonton_game_menu_items(void) {
+    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+
+    // 1. Screenshot
+    UIAction *shot = [UIAction actionWithTitle:@"\u622A\u56FE" image:[UIImage systemImageNamed:@"camera"] identifier:nil
+                                       handler:^(__kindof UIAction *s) { (void)s; front_screenshot_take(); }];
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shot]]];
+
+    // 2. Touch controls & Tap mode
+    NSMutableArray<UIMenuElement *> *controls = [NSMutableArray array];
+    if (dm_pad_tap_offered()) {
+        BOOL tapOn = dm_pad_tap();
+        UIAction *tap = [UIAction actionWithTitle:@"\u7EAF\u89E6\u5C4F\u6A21\u5F0F" image:[UIImage systemImageNamed:@"hand.tap"] identifier:nil
+                                          handler:^(__kindof UIAction *s) { (void)s; dm_pad_tap_set(!tapOn); }];
+        tap.state = tapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [controls addObject:tap];
+    }
+    if (dm_pad_custom_offered()) {
+        [controls addObject:tonton_touch_controls_menu()];
+    }
+    if (controls.count) {
+        [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:controls]];
+    }
+
+    // 3. Live graphics & performance toggles (MetalFX upscaling, Frame Generation, FPS, Metal HUD, Sound)
+    static int s_fps_on = -1, s_hud_on = -1;
+    if (s_fps_on < 0) { const char *e = getenv("DM_SHOW_FPS"); s_fps_on = e && atoi(e) != 0; }
+    if (s_hud_on < 0) { const char *e = getenv("DM_METAL_HUD"); s_hud_on = e && atoi(e) != 0; }
+
+    NSMutableArray<UIMenuElement *> *gfx = [NSMutableArray array];
+    BOOL upOn = mtl_get_present_upscale() != 0;
+    UIAction *upAct = [UIAction actionWithTitle:@"MetalFX \u8D85\u5206" image:[UIImage systemImageNamed:@"sparkles"] identifier:nil
+                                        handler:^(__kindof UIAction *s) {
+        (void)s;
+        const char *nv = upOn ? "0" : "metalfx";
+        setenv("DM_PRESENT_UPSCALE", nv, 1);
+        dm_setting_live("DM_PRESENT_UPSCALE", nv);
+    }];
+    upAct.state = upOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [gfx addObject:upAct];
+
+    BOOL fgOn = mtl_get_framegen() != 0;
+    UIAction *fgAct = [UIAction actionWithTitle:@"\u5E27\u751F\u6210 (30\u219260 fps)" image:[UIImage systemImageNamed:@"bolt.fill"] identifier:nil
+                                        handler:^(__kindof UIAction *s) {
+        (void)s;
+        const char *nv = fgOn ? "0" : "1";
+        setenv("DM_FRAMEGEN", nv, 1);
+        dm_setting_live("DM_FRAMEGEN", nv);
+    }];
+    fgAct.state = fgOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [gfx addObject:fgAct];
+
+    BOOL fpsOn = s_fps_on != 0;
+    UIAction *fpsAct = [UIAction actionWithTitle:@"\u663E\u793A\u5E27\u7387 (FPS)" image:[UIImage systemImageNamed:@"speedometer"] identifier:nil
+                                         handler:^(__kindof UIAction *s) {
+        (void)s;
+        s_fps_on = !fpsOn;
+        dm_setting_live("DM_SHOW_FPS", s_fps_on ? "1" : "0");
+    }];
+    fpsAct.state = fpsOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [gfx addObject:fpsAct];
+
+    BOOL hudOn = s_hud_on != 0;
+    UIAction *hudAct = [UIAction actionWithTitle:@"Metal HUD" image:[UIImage systemImageNamed:@"chart.xyaxis.line"] identifier:nil
+                                         handler:^(__kindof UIAction *s) {
+        (void)s;
+        s_hud_on = !hudOn;
+        dm_setting_live("DM_METAL_HUD", s_hud_on ? "1" : "0");
+    }];
+    hudAct.state = hudOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [gfx addObject:hudAct];
+
+    BOOL muted = dm_audio_muted() != 0;
+    UIAction *muteAct = [UIAction actionWithTitle:@"\u9759\u97F3" image:[UIImage systemImageNamed:muted ? @"speaker.slash.fill" : @"speaker.wave.2.fill"] identifier:nil
+                                          handler:^(__kindof UIAction *s) {
+        (void)s;
+        dm_setting_live("DM_AUDIO_MUTE", muted ? "0" : "1");
+    }];
+    muteAct.state = muted ? UIMenuElementStateOn : UIMenuElementStateOff;
+    [gfx addObject:muteAct];
+
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:gfx]];
+
+    // 4. Quit game (Switch-style confirmation prompt + clean save flush)
+    UIMenu *quit = (__bridge_transfer UIMenu *)dm_quit_menu();
+    if (quit) [items addObject:quit];
+    return items;
+}
+
+void *dm_game_menu(void) {
+    UIDeferredMenuElement *deferred = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        completion(tonton_game_menu_items());
+    }];
+    return (__bridge_retained void *)[UIMenu menuWithTitle:@"" children:@[deferred]];
 }
 #endif
 

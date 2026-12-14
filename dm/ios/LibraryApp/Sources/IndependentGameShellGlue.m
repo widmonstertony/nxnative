@@ -100,40 +100,43 @@ UIViewController *TonTonInGameCatalogController(dispatch_block_t returned) {
     return tonton_catalog ? (__bridge_transfer UIViewController *)tonton_catalog((__bridge void *)returned) : nil;
 }
 #include "DmGameMenu.h"
+void dm_prewarm_upload_schedule(void) {}
+bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
 void *dm_quit_menu(void);
 void *dm_game_menu(void) {
-    NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
-    NSMutableArray<UIAction *> *layouts = [NSMutableArray array];
-    NSArray<NSString *> *names = @[@"2D", @"3D", @"\xe8\xa7\xa6\xe5\xb1\x8f"];
-    for (int i = 0; i < 3; i++) {
-        if (!dm_pad_layout_offered(i)) continue;
-        UIAction *action = [UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(__kindof UIAction *sender) { (void)sender; dm_pad_layout_set(i); }];
-        action.state = dm_pad_layout() == i ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [layouts addObject:action];
-    }
-    [items addObject:[UIMenu menuWithTitle:@"\xe6\x89\x8b\xe6\x9f\x84\xe5\xb8\x83\xe5\xb1\x80" image:nil identifier:nil options:UIMenuOptionsSingleSelection children:layouts]];
-    if (dm_pad_toggle_offered()) {
-        const int controls[] = {1,2,3,4,8,10,7,9,11,12,13,14};
-        NSArray<NSString *> *names = @[@"A",@"B",@"X",@"Y",@"L",@"R",@"ZL",@"ZR",@"L3",@"R3",@"-",@"+"];
-        NSMutableArray<UIAction *> *toggles = [NSMutableArray array];
-        for (unsigned i = 0; i < sizeof controls / sizeof *controls; i++) {
-            const int control = controls[i];
-            UIAction *action = [UIAction actionWithTitle:names[i] image:nil identifier:nil handler:^(__kindof UIAction *sender) { (void)sender; dm_pad_toggle_set(control, !dm_pad_toggles(control)); }];
-            action.state = dm_pad_toggles(control) ? UIMenuElementStateOn : UIMenuElementStateOff;
-            [toggles addObject:action];
+    UIDeferredMenuElement *deferred = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
+        NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
+        UIAction *shot = [UIAction actionWithTitle:@"\u622A\u56FE" image:[UIImage systemImageNamed:@"camera"] identifier:nil
+                                           handler:^(__kindof UIAction *s) { (void)s; front_screenshot_take(); }];
+        [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[shot]]];
+        NSMutableArray<UIMenuElement *> *controls = [NSMutableArray array];
+        if (dm_pad_tap_offered()) {
+            BOOL tapOn = dm_pad_tap();
+            UIAction *tap = [UIAction actionWithTitle:@"\u7EAF\u89E6\u5C4F\u6A21\u5F0F" image:[UIImage systemImageNamed:@"hand.tap"] identifier:nil
+                                              handler:^(__kindof UIAction *s) { (void)s; dm_pad_tap_set(!tapOn); }];
+            tap.state = tapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [controls addObject:tap];
         }
-        [items addObject:[UIMenu menuWithTitle:@"\xe5\x88\x87\xe6\x8d\xa2\xe5\xbc\x8f\xe6\x8c\x89\xe9\x94\xae" children:toggles]];
-    }
-    UIMenu *quit = (__bridge_transfer UIMenu *)dm_quit_menu();
-    if (tonton_returned && quit.children.count == 1 && [quit.children.firstObject isKindOfClass:UIAction.class]) {
-        // Keep upstream's confirmation handler. Offer a shelf return only
-        // when this particular game has a complete teardown callback.
-        UIAction *action = [(UIAction *)quit.children.firstObject copy];
-        action.title = @"\u8FD4\u56DE\u6E38\u620F\u5323";
-        action.image = [UIImage systemImageNamed:@"rectangle.portrait.and.arrow.right"];
-        quit = [quit menuByReplacingChildren:@[action]];
-    }
-    [items addObject:quit];
-    return (__bridge_retained void *)[UIMenu menuWithTitle:@"" children:items];
+        if (dm_pad_custom_offered()) {
+            BOOL swapOn = dm_pad_swap_face();
+            UIAction *swap = [UIAction actionWithTitle:@"\u4E92\u6362 A/B \u4E0E X/Y" image:nil identifier:nil
+                                               handler:^(__kindof UIAction *s) { (void)s; dm_pad_swap_face_set(!swapOn); }];
+            swap.state = swapOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [controls addObject:swap];
+        }
+        if (controls.count) {
+            [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:controls]];
+        }
+        UIMenu *quit = (__bridge_transfer UIMenu *)dm_quit_menu();
+        if (tonton_returned && quit.children.count == 1 && [quit.children.firstObject isKindOfClass:UIAction.class]) {
+            UIAction *action = [(UIAction *)quit.children.firstObject copy];
+            action.title = @"\u8FD4\u56DE\u6E38\u620F\u5323";
+            action.image = [UIImage systemImageNamed:@"rectangle.portrait.and.arrow.right"];
+            quit = [quit menuByReplacingChildren:@[action]];
+        }
+        if (quit) [items addObject:quit];
+        completion(items);
+    }];
+    return (__bridge_retained void *)[UIMenu menuWithTitle:@"" children:@[deferred]];
 }
 __attribute__((used,visibility("default"))) const unsigned char dm_game_image_marker = 1;

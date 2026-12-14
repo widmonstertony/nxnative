@@ -39,8 +39,8 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 
 # ---- Graphics ----
-# Streamed textures are written by the CPU straight into pool memory (already in GPU layout) and published with nvnMemoryPoolFlushMappedRange (hle_nvn.c ft_add)
-tex_flush_upload	on
+# Streamed textures are written by the CPU straight into pool memory (already in GPU layout) and published with nvnMemoryPoolFlushMappedRange (host flush upload);
+# ASTC terrain arrays are filled without a flush and need page write-protection (tex_dirty_upload).
 # BC textures on GPUs without BC support (A15/A16 and older): decode them on the CPU into
 # RGBA8 (nvn_bcdec.c). No effect on Macs and A19+ devices, which keep the GPU path.
 tex_bc_cpu	on

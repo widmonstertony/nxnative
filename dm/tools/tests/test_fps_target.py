@@ -222,14 +222,24 @@ class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
 
-    def make_image(self, *, other_slot=False, other_fixed_rate=False):
+    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, base_mismatch=False):
         img = image()
         names = b'via.Application\0get_MaxFps\0set_MaxFps\0'
         img[RO:RO + len(names)] = names
         limit = FIELD + 4
-        loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
-                0xbd041e60, 0x1e2021e0, ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9, fdiv(1, 13, 0)]
-        struct.pack_into('<8I', img, self.LOOP, *loop)
+        if rise_schedule:
+            base_reg = 14
+            fixed_base = 13 if base_mismatch else base_reg
+            loop = [ldr_s(base_reg, 19, FIELD), ldr_s(1, 19, limit), fdiv(11, base_reg, 1),
+                    0x1e202160, 0xbd041e60,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), fdiv(0, fixed_base, 0),
+                    0xaa1803fa, 0xbd041e60]
+        else:
+            loop = [ldr_s(13, 19, FIELD), ldr_s(1, 19, limit), fdiv(15, 13, 1),
+                    0xbd041e60, 0x1e2021e0,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9,
+                    fdiv(1, 12 if base_mismatch else 13, 0)]
+        struct.pack_into(f'<{len(loop)}I', img, self.LOOP, *loop)
         for j, field in enumerate((FIELD, FIELD, limit, limit)):
             at = self.ACCESSORS + j * 20
             load = ldr_s(0, 8, field)
@@ -240,14 +250,17 @@ class REEngineTest(unittest.TestCase):
         return img
 
     def test_re_engine_rate_and_global(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            ptr, field, why = fps_target.find_float(bytes(self.make_image()), TEXT, DATA, END)
-        self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
+        for kw in ({}, {'rise_schedule': True}):
+            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+                ptr, field, why = fps_target.find_float(bytes(self.make_image(**kw)), TEXT, DATA, END)
+            self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            for img in (self.make_image(other_slot=True), self.make_image(other_fixed_rate=True)):
-                self.assertIsNone(fps_target.find_re_engine(bytes(img), TEXT, DATA)[0])
+        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+            for kw in ({'other_slot': True}, {'other_fixed_rate': True}, {'base_mismatch': True},
+                       {'rise_schedule': True, 'other_fixed_rate': True},
+                       {'rise_schedule': True, 'base_mismatch': True}):
+                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
 
 
 class HedgehogEngineTest(unittest.TestCase):
@@ -296,6 +309,75 @@ class HedgehogEngineTest(unittest.TestCase):
         img = image(self.reset, self.budget, lambda a: self.reset(a, GLOBAL2), lambda a: self.budget(a, GLOBAL2))
         ptr, field, why = fps_target.find_float(bytes(img), TEXT, DATA, END)
         self.assertEqual((ptr, field), (None, None))
+        self.assertTrue(why.startswith('[RED] '), why)
+
+
+class FromSoftwareCSFlipperTest(unittest.TestCase):
+    FN = 0x1000
+    TICK = 0x500
+    DT_TBL = RO + 0x200
+    ITV_TBL = RO + 0x1d8
+    DT_TBL2 = RO + 0x280
+
+    def make_image(self, *, missing_str=False, bad_slot8=False, missing_tick=False,
+                   extra_reader=False, two_tables=False, bad_itv=False):
+        img = image()
+        if not missing_str:
+            strs = b'CSFlipper\0' + 'Game.FlipMode\0Game.IsVFRMode\0'.encode('utf-16le')
+            img[RO:RO + len(strs)] = strs
+        dts = [0x3d088889, 0x3c888889, 0x3ccccccd, 0x3ccccccd, 0x3ccccccd,
+               0x3ccccccd, 0x3ccccccd, 0x3ccccccd, 0x3ccccccd if bad_slot8 else 0x3c088889, 0x3ccccccd]
+        itvs = [1, 1, 1, 1, 1, 1, 1, 1, 1 if bad_itv else 0, 1]
+        struct.pack_into('<10I', img, self.DT_TBL, *dts)
+        struct.pack_into('<10I', img, self.ITV_TBL, *itvs)
+        if two_tables:
+            struct.pack_into('<10I', img, self.DT_TBL2, *dts)
+
+        def emit_reader(at, tbl):
+            code = [
+                ADRP(10, at, tbl), ADDI(10, 10, tbl & 0xfff),
+                ADRP(8, at + 8, self.ITV_TBL), ADDI(8, 8, self.ITV_TBL & 0xfff),
+                0xbc695940,  # ldr s0, [x10, w9, uxtw #2]
+                0xb8695908,  # ldr w8, [x8, w9, uxtw #2]
+                0xbd001e60,  # str s0, [x19, #0x1c]
+                0xd503201f if missing_tick else BL(at + 28, self.TICK),
+                RET,
+            ]
+            struct.pack_into(f'<{len(code)}I', img, at, *code)
+
+        emit_reader(self.FN, self.DT_TBL)
+        if two_tables:
+            emit_reader(self.FN + 0x40, self.DT_TBL2)
+        if extra_reader:
+            # Stray non-flipper reference to DT_TBL
+            at = self.FN + 0x80
+            struct.pack_into('<3I', img, at, ADRP(10, at, self.DT_TBL), ADDI(10, 10, self.DT_TBL & 0xfff), RET)
+        return img
+
+    def test_finds_verified_csflipper_table(self):
+        img = self.make_image()
+        with patch('nso_code.fde_ranges', return_value=[(self.FN, self.FN + 0x40)]), \
+             patch('nso_match.Image._plt_import', side_effect=lambda a: '_ZN2nn2os13GetSystemTickEv' if a == self.TICK else None):
+            tbl, cnt, why = fps_target.fromsoft_flipper_table(bytes(img), TEXT, RO, DATA)
+        self.assertEqual((tbl, cnt), (self.DT_TBL, 10), why)
+
+    def test_rejects_missing_guards_or_unverified_sites(self):
+        for kw in ({'missing_str': True}, {'bad_slot8': True}, {'missing_tick': True},
+                   {'extra_reader': True}, {'bad_itv': True}):
+            img = self.make_image(**kw)
+            with patch('nso_code.fde_ranges', return_value=[(self.FN, self.FN + 0x40)]), \
+                 patch('nso_match.Image._plt_import', side_effect=lambda a: '_ZN2nn2os13GetSystemTickEv' if a == self.TICK else None):
+                tbl, cnt, _ = fps_target.fromsoft_flipper_table(bytes(img), TEXT, RO, DATA)
+            self.assertIsNone(tbl, f'should reject {kw}')
+            self.assertEqual(cnt, 0)
+
+    def test_two_tables_fail_closed_with_red(self):
+        img = self.make_image(two_tables=True)
+        with patch('nso_code.fde_ranges', return_value=[(self.FN, self.FN + 0x40), (self.FN + 0x40, self.FN + 0x80)]), \
+             patch('nso_match.Image._plt_import', side_effect=lambda a: '_ZN2nn2os13GetSystemTickEv' if a == self.TICK else None):
+            tbl, cnt, why = fps_target.fromsoft_flipper_table(bytes(img), TEXT, RO, DATA)
+        self.assertIsNone(tbl)
+        self.assertEqual(cnt, 0)
         self.assertTrue(why.startswith('[RED] '), why)
 
 
