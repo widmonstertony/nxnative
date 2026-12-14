@@ -58,19 +58,73 @@ The modern chain is regenerated for the merged tool sources. It is for new build
 | Fate/Samurai Remnant<br>`0100B0701AA78000` | No title-specific upstream profile at this snapshot; common NVN/host changes must be assessed against its frozen shader chain. | Air: 77,671 shaders and final image/tables read back, can open; user gameplay pending. M2 missing shaders continue independently; no body re-upload. |
 | Fate/EXTELLA LINK<br>`010051400B17A000` | No title-specific upstream profile. Air uses NX2Apple `d0adbda8` / engine base `0c078130` plus its 44-patch queue and the local depth/stencil linear-view fix. M2 retains the coherent `a3a5cfdab59c` classic chain. | 1.0.2 + 58 DLC verified/extracted; 1,488 discovered shader stages compiled for each device lineage. Air 60.78 installed and launch-ready; 27 existing directories and original body identities retained. M2 60.102 installed with the compatible host, all matched resources and 58 DLC verified; the card reports ready. Original body and save identities are unchanged. Mac first-frame crash fixed; mobile combat and complete shader coverage remain open. |
 | Crisis Core: Final Fantasy VII Reunion<br>`0100D09016C6A000` | No title-specific upstream profile; common NVN/shader/host fixes need compatibility verification. | Air passed a previously crashing scene, with stutter. M2 component repair installed/read back; latest gameplay unverified. |
-| Naruto Shippuden: Ultimate Ninja Storm 4<br>`010020100CF62000` | No title-specific upstream profile. Generic GL/NVN interop fixes and TonTon battle/memory repairs apply through its retained engine. | Air reached battle on one build; black characters and later battle-entry crashes remain open. |
+| Naruto Shippuden: Ultimate Ninja Storm 4<br>`010020100CF62000` | No title-specific upstream profile. Generic GL/NVN interop fixes and TonTon battle/memory repairs apply through its retained engine. | Air reached battle on one build. Black characters and later battle-entry crashes remain open. A10X 60.175 held 30 fps in Story mode selection. Highlighting Adventure faulted two 1120×630 NVN p10 encoders before the GL timeouts. Both contained 35 draws and began with 16,083 elements using `d6aa0544df625514` and `b678d648d3713c25`. All 37,691 captured indices were in bounds for their recorded vertex bindings. With only fragment `b678d648d3713c25` bypassed for diagnosis, Adventure and character selection held 30 fps. The kernel then killed `DmIOS` while loading the battle, at 196,608 16 KiB pages (3 GiB), citing `per-process-limit`. The fragment bypass was removed. Battle gameplay on the A10X remains unverified. |
+
 | The Witcher 3<br>`0100E67012924000` | No title-specific upstream profile. TonTon has REDengine extraction and raw sampler/unsigned fragment fixes. | Air player confirmed title/game entry. M2 character materials still incorrect; no visual pass. |
 | Everyday Today’s MENU for EMIYA Family<br>`01005E6010114000` | No title-specific upstream profile; retained engine and DLC/resource work are TonTon-specific. | Air player selected Simplified Chinese in the game and confirmed it. M2 matching runtime components remain incomplete. |
 | Pokkén Tournament DX<br>`0100B3F000BE2000` | No title-specific upstream profile; generic captured-shader and legacy renderer fixes. | Old iPad training HUD reached, fighters missing; not a gameplay pass. |
 | Fate/stay night REMASTERED<br>`010023301E41C000` | No title-specific upstream profile; TonTon GL framebuffer and sizing repairs. | Air player confirmed correct title-screen size; full story coverage not tested. |
 | Fate/hollow ataraxia REMASTERED<br>`010070E022546000` | No title-specific upstream profile; TonTon GL framebuffer aliases and story-init repair. | Air player confirmed Start enters the story without the reported crash. |
-| Witch on the Holy Night<br>`0100751018DBA000` | No title-specific upstream profile; TonTon retained-engine startup fix. | Air player confirmed title/game entry; no full-route test. |
+| Witch on the Holy Night<br>`0100751018DBA000` | No title-specific upstream profile; TonTon retained-engine startup fix. | Air player confirmed title/game entry. On A10X 60.175, the retained signed `main` starts one 16 KiB page before the real `MOD0` header and crashes in `parse_dynamic`. The local correction realigns the existing signed text and verifies the dynamic table with the original writable bytes. Device retest is pending. The local 60.177 package combines this repair with Fate/hollow in a 3,799,653-byte program delta. It rebuilds eight retained Witch spans from the prior package and adds one zero page. Both repairs await device validation. |
 | Tsukihime -A piece of blue glass moon-<br>`010057A01E4D4000` | No title-specific upstream profile; retained GL engine and startup diagnostics. | Earlier M2 pink startup later recovered according to the player; no sustained-rendering claim. |
 | Knowledge, or Know Lady<br>`0100FFE0241AC000` | No title-specific upstream profile; TonTon Unity asynchronous prefab-loading fix. | M2 title menu measured, Air player confirmed title/video entry after Loading repair. |
 | Ladies, Don’t Tempt My Immortality<br>`01003CC0253DE000` | No title-specific upstream profile; generic retained Unity/runtime changes. | M2 readiness record present; this audit did not test a story scene. |
 | Grand Theft Auto V<br>`gta5` | Uses the separate native GTA engine, not nxnative upstream shader optimizations. | Air gameplay/mode picker confirmed. M2 embedded-engine experience still requires comparison; preserve mode picker and saves. |
 | Command & Conquer: Red Alert 2<br>`redalert2` | Separate native engine; nxnative renderer optimizations do not apply. TonTon touch controls are maintained separately. | Player confirmed playable; touch patch compiled/pushed. Updated old-iPad retail-resource restoration and test remain open. |
 | Command & Conquer: Yuri’s Revenge<br>`yurisrevenge` | Separate native engine; nxnative renderer optimizations do not apply. | Player confirmed playable; same touch and device-restoration limits as Red Alert 2. |
+
+## A10X Naruto Adventure diagnostics
+
+The next A10X Naruto replay kept every draw and decoded BC2 and BC3 into
+uncompressed textures while retaining ASTC for BC1. Story held 30 fps.
+Highlighting Adventure reproduced two GPU address faults in the same
+1120×630 p10 encoder with the same first draw and fragment. The transition
+added 24 BC1/ASTC textures (31.5 MB) while BC2 and BC3 usage stayed flat.
+The diagnostic override was restored. This rules out BC2/BC3 transcoding
+as a sufficient fix for that menu failure.
+
+A separate A10X comparison used the same one-fragment isolation as the
+original Jetsam run and enabled the installed engine's file-backed guest
+memory. It passed the 80% load, rendered the Adventure cutscene and
+subsequent dialogue, and was still in the foreground in the same process
+at frame 12900 with a 1305 MiB footprint. The diagnostic run still showed
+missing surfaces and slow frames. The temporary launch settings were
+restored. The memory workaround was verified separately from graphics
+and full gameplay compatibility.
+
+A third A10X 60.175 replay kept every shader, used file-backed guest
+memory, and decoded BC1, BC2 and BC3. Texture residency confirmed all
+three formats were decompressed. Highlighting Adventure added 24
+decompressed BC1 textures, increasing their residency from 392.8 MB
+to 518.0 MB. The renderer still produced two GPU address faults before
+the GL queue timed out. The temporary game settings were restored.
+
+The Adventure pass dump recorded 27 uses of the affected vertex and
+fragment pair. The two sampled textures were separate from both color
+attachments and the depth attachment in all 27 cases. The binding
+decoder confirmed 528-byte constant buffers for both stages. The base
+AIR entry points load fixed offsets within those bindings.
+
+A later diagnostic split the occurrences of the suspect fragment into
+new render encoders while keeping the shader and original attachments.
+The command encoder containing only draw 77613 with 3,363 indices
+faulted. The same draw faulted again in the next frame, and the
+16,083-index draw from the start of the original p10 completed.
+A separate faulted encoder began with a 611-index draw using the same
+shader pair. The two suspect draws both sampled the same 768×2048,
+single-mip texture in fragment slot 0, with the same sampler and
+528-byte constant binding. The index trace for both draws stayed
+within their vertex streams. The single-mip texture is the remaining
+candidate for shader and sampler validation.
+
+An override of the base fragment library kept both entry points and
+specified LOD 0 for slot 0 samples only when the texture had one mip.
+The device loaded the override along with the original OpenGL
+libraries, drew Story at 30 fps and then faulted the same 3,363-index
+draw when Adventure was highlighted. The following faulted encoder
+again started with the 611-index draw. Explicit LOD 0 is insufficient
+to fix the reproduced resource fault. The original settings were
+restored after the run.
 
 ## Evidence and scope
 

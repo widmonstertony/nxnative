@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// Rotate through the game's multi-frame render cycles. A 240-frame interval
+// repeatedly selects the same phase of the alternating reflection updates.
+enum { OOT_TRACE_FRAME_INTERVAL = 241 };
+
 typedef enum {
     OOT_OP_DRAW, OOT_OP_COMPUTE, OOT_OP_BUFFER, OOT_OP_TEXTURE,
     OOT_OP_TARGET, OOT_OP_COUNTER, OOT_OP_STATE,

@@ -284,6 +284,8 @@ static oot_mesh_companion *oot_mesh_metadata(NvShader *geometry, bool allow_extr
             id<MTLLibrary> library = readonly_digest
                 ? lib_from_file_checked(path, NULL, readonly_digest, &mesh->foliage_first_storage_readonly)
                 : oot_companion_library(key);
+            if (library && mesh->foliage_first_storage_readonly)
+                library = oot_raw_directory_library(path, library);
             NSString *record = [NSString stringWithFormat:@"dm_kinfo_%u_%u_%u",mesh->vertices, mesh->primitives, mesh->stride];
             if (![library.functionNames containsObject:record] || ![library.functionNames containsObject:@"dm_ios_mesh_v1"])
                 MDIE("[RED] Ocarina compute mesh companion has unexpected record layout: %s", key);
@@ -354,13 +356,15 @@ static BOOL oot_compute_mesh_draw(const p_draw *command, bool foliage) {
         (g_oot_batch_compute && (g_enc || g_blit || g_nubd)))
         oot_batch_flush();
     const unsigned batch_slot = g_oot_batch_draws;
-    const NSUInteger output_bytes = (NSUInteger)1024 * mesh->vertices * mesh->stride;
+    const uint32_t batch_groups = MIN(1024u, (uint32_t)command->count * 32u);
+    const NSUInteger output_bytes = (NSUInteger)batch_groups * mesh->vertices * mesh->stride;
     if (staged_raster && g_oot_batch_vertices[batch_slot].length < output_bytes)
         g_oot_batch_vertices[batch_slot] =
             [g_dev newBufferWithLength:output_bytes options:MTLResourceStorageModePrivate];
-    if (staged_raster && !g_oot_batch_indices[batch_slot])
+    const NSUInteger index_bytes = (NSUInteger)batch_groups * 126u * 3u * sizeof(uint32_t);
+    if (staged_raster && g_oot_batch_indices[batch_slot].length < index_bytes)
         g_oot_batch_indices[batch_slot] =
-            [g_dev newBufferWithLength:1024u * 126u * 3u * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+            [g_dev newBufferWithLength:index_bytes options:MTLResourceStorageModePrivate];
     if (staged_raster) {
         if (!g_oot_batch_vertices[batch_slot] || !g_oot_batch_indices[batch_slot]) {
             g_oot_batch_vertices[batch_slot] = g_oot_batch_indices[batch_slot] = nil;
@@ -521,6 +525,7 @@ static BOOL oot_compute_mesh_draw(const p_draw *command, bool foliage) {
         up_flush();
         res_commit();
         gpu_tag(completed);
+        oot_sample_command_commit(completed, "foliage-count-readback");
         [completed commit];
         const uint64_t wait_started = oot_compat_begin();
         [completed waitUntilCompleted];
@@ -533,7 +538,7 @@ static BOOL oot_compute_mesh_draw(const p_draw *command, bool foliage) {
                      (unsigned long long)frame, mesh->key,
                      (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - wait_started) / 1e6);
         }
-        g_cb = replay_cb();
+        legacy_set_replay_command(replay_cb());
         if (completed.error) {
             log_encoder_errors(completed.error, g_fence + 1);
             MDIE("[RED] Ocarina foliage task compute failed: %s",
@@ -615,7 +620,12 @@ static BOOL oot_compute_mesh_draw(const p_draw *command, bool foliage) {
         g_oot_mesh_raster_vertices = *vertex_buffer;
         p_draw triangles = {.prim = 4, .count = 3, .instances = 1};
         g_pso_dirty = 1;
+        g_oot_scene_prefix_mesh = !start && !foliage && raster->sh[1] &&
+            !memcmp(task->key, "a5288d0a6c4971fd", 16) &&
+            !memcmp(mesh->key, "3439aaa071d868ae", 16) &&
+            !memcmp(raster->sh[1]->key, "bd09ab5fc4fd7680", 16);
         draw(&triangles, NULL);
+        g_oot_scene_prefix_mesh = false;
         g_oot_mesh_raster_vertices = nil;
         g_geo_program = nil;
         g_geo_index_buffer = g_geo_argument_buffer = nil;

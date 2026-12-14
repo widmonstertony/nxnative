@@ -327,3 +327,8 @@ using the stored settings loaded all 697 shader map entries without
 temporary path overrides. The compatibility installer now updates the
 standard per-game overrides after verifying a container rename. Custom
 paths, the original game image and save fingerprints were preserved.
+
+Gamebox 60.172 on the A10X iPad running iPadOS 17.7.11 entered the offline
+Roadsters Reborn race. The primary view, mirror, car and steering HUD drew.
+Accelerating and steering advanced the car down the road. The HUD showed
+20–24 fps while driving. This gameplay check covers the offline race.

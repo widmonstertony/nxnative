@@ -81,6 +81,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         if (![bs isKindOfClass:[NSArray class]]) FAIL("missing bindings");
         if (bs.count > NVN_REFL_MAXB) FAIL("%lu bindings, over the limit %d", (unsigned long)bs.count, NVN_REFL_MAXB);
         o->route_b = 1; o->abi = 0;   // spirv-cross set 0 → [[buffer(0)]]
+        o->chain_v2 = [j[@"chain"] isEqualToString:@"00210975976c"] ? 1 : 0;
         for (NSDictionary *b in bs) {
             NSString *k = b[@"kind"]; nvn_rbind *r = &o->b[o->nb];
             id rg = b[@"reg"]; int reg = [rg isKindOfClass:[NSNumber class]] ? [rg intValue] : -1, aid = [b[@"arg_id"] intValue];
@@ -138,7 +139,11 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_C1]) r->kind = NVN_RB_C1;
             else if ([k isEqualToString:@DMSH_KIND_DRVCB]) r->kind = [b[@"bank"] intValue] == DMSH_PUSH_BANK ? NVN_RB_PUSH : [b[@"bank"] intValue] == 2 ? NVN_RB_DRV2 : NVN_RB_DRV0;
             else if ([k isEqualToString:@DMSH_KIND_BORDER]) { if (o->border) FAIL("two border colour blocks"); r->kind = NVN_RB_BORDER; o->border = (uint8_t)(o->nb + 1); }
+            else if ([k isEqualToString:@DMSH_KIND_CBSIZE]) r->kind = NVN_RB_CBSIZE;
+            else if ([k isEqualToString:@DMSH_KIND_SBLEN]) { if (o->sblen) FAIL("two storage length tables"); r->kind = NVN_RB_SBLEN; o->sblen = (uint8_t)(o->nb + 1); }
             else FAIL("B binding kind %s not implemented (%s)", k.UTF8String, [b[@"msl_name"] UTF8String]);
+            id sbx = b[@"sbx"];
+            if ([sbx isKindOfClass:[NSNumber class]]) { int x = [sbx intValue]; if (x < 0 || x >= 32) FAIL("B binding %s: invalid sbx %d", nm.UTF8String, x); r->sbx = (uint8_t)(x + 1); }
             r->border_mask = [b[@"border_mask"] boolValue]; r->border_mask_sampler = [b[@"border_mask_sampler"] boolValue];
             if (r->border_mask && ((r->kind != NVN_RB_TEX && r->kind != NVN_RB_TEXU) || r->n || ![ty isEqual:@"texture2d<float>"])) FAIL("invalid border mask texture");
             if (r->border_mask_sampler && (!b[@"border_bit"] || r->n || ![ty isEqual:@"sampler"])) FAIL("invalid border mask sampler");
@@ -217,6 +222,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         }
         NSArray *tg = j[@"threadgroup_size"];
         if ([tg isKindOfClass:[NSArray class]] && tg.count == 3) for (int i = 0; i < 3; i++) o->tg[i] = (uint16_t)[tg[i] intValue];
+        o->mesh_spill = [j[@"mesh_spill"] boolValue] ? 1 : 0;
         for (NSDictionary *u in j[@"first_store"]) { if (o->nfirst >= 4) FAIL("more than 4 first-invocation stores");
             int reg = [u[@"reg"] intValue]; if (reg < 0 || reg >= 16) FAIL("first-invocation store to storage slot %d", reg);
             o->first[o->nfirst].reg = (uint8_t)reg; o->first[o->nfirst].word = (uint16_t)[u[@"word"] intValue]; o->first[o->nfirst++].value = (uint32_t)[u[@"value"] unsignedIntValue]; }

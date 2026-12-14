@@ -75,7 +75,8 @@ static void oot_profile_texture_type(oot_declared_texture_types *types, id<MTLTe
 }
 static void oot_declare_pages(id<MTLCommandEncoder> encoder, OotDescriptorPlan *plan,
         bool compute, MTLRenderStages stages, bool heap_sample, const char *shader, bool mesh,
-        bool bc4_sample_only) {
+        bool bc4_sample_only, int argument, bool material_checked, bool material_ready,
+        bool shadow_checked, bool shadow_ready) {
     bool dedup = legacy_use_dedup_on();
     bool regular_only = false;
     // The new read-only BC4 roots are heap-only for shader libraries whose
@@ -175,9 +176,10 @@ static void oot_declare_pages(id<MTLCommandEncoder> encoder, OotDescriptorPlan *
         plan->epoch = epoch;
     }
     if (profile && types.explicit_entries)
-        MLOG("Ocarina descriptor declarations %.16s: mesh-raster=%u compute=%u stages=%#x explicit=%u views=%u full-views=%u buffer=%u writable=%u standalone=%u",
+        MLOG("Ocarina descriptor declarations %.16s: mesh-raster=%u compute=%u stages=%#x explicit=%u views=%u full-views=%u buffer=%u writable=%u standalone=%u arg=%d material=%u/%u shadow=%u/%u",
              shader, mesh, compute, (unsigned)stages, types.explicit_entries, types.views,
-             types.full_views, types.raw_buffers, types.writable, types.independent);
+             types.full_views, types.raw_buffers, types.writable, types.independent, argument,
+             material_ready, material_checked, shadow_ready, shadow_checked);
     oot_compat_end(OOT_RESOURCE_DECLARATIONS, started);
 }
 typedef NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, id<MTLTexture>> *> OotPageEdits;
@@ -1547,9 +1549,12 @@ static legacy_delta_result legacy_try_texture_patch(legacy_pool_snapshot *slot, 
     NSMutableArray<id<MTLTexture>> *lookup = [NSMutableArray arrayWithCapacity:1];
     NSMutableIndexSet *storage_pending = nil;
     legacy_delta_result failure = LEGACY_DELTA_ALLOCATION;
+    enum { owner_retries = 7, owner_retry_lookups = 96 };
+    NSUInteger extra_owner_lookups = 0;
     // Resolving a changed registration can itself create a texture and
-    // publish one more serial revision. Visit those IDs before publishing
-    // the new snapshot, and retain the full walk for unknown mutations.
+    // publish another owner revision. Follow the journal to a fixed point
+    // when those changes affect a small number of descriptors. Unknown
+    // revisions and larger changes still use the complete scan.
     for (unsigned round = 0; ; ++round) {
         for (NSUInteger entry = affected.firstIndex; entry != NSNotFound; entry = [affected indexGreaterThanIndex:entry]) {
             int index = (int)entry;
@@ -1604,12 +1609,19 @@ static legacy_delta_result legacy_try_texture_patch(legacy_pool_snapshot *slot, 
                 goto reject;
         }
         if (next_owner != ser) {
-            if (round >= 2 || !oot_patch_owner_rounds_enabled()) {
+            if (round >= owner_retries || !oot_patch_owner_rounds_enabled()) {
                 failure = LEGACY_DELTA_OWNER_ROUNDS;
                 goto reject;
             }
             failure = legacy_collect_owner_ids(ser, next_owner, base, count, affected, false);
             if (failure != LEGACY_DELTA_OK) goto reject;
+            if (round >= 2) {
+                if (affected.count > owner_retry_lookups - extra_owner_lookups) {
+                    failure = LEGACY_DELTA_OWNER_ROUNDS;
+                    goto reject;
+                }
+                extra_owner_lookups += affected.count;
+            }
         }
         dirty = next_dirty;
         ser = next_owner;
@@ -1633,6 +1645,12 @@ static legacy_delta_result legacy_try_texture_patch(legacy_pool_snapshot *slot, 
     slot->dirty = dirty;
     slot->pool_epoch = pool_epoch;
     if (storage_pending) slot->storage_pending = storage_pending;
+    if (extra_owner_lookups) {
+        static unsigned extended;
+        if (++extended <= 12 || extended % 240 == 0)
+            MLOG("Ocarina descriptor owner journal converged after %lu additional lookups (%u snapshots)",
+                 (unsigned long)extra_owner_lookups, extended);
+    }
     static unsigned reported[2];
     if (reported[patched_ownership]++ < 24)
         MLOG("Ocarina %s dense GPU texture descriptor table (%d IDs; %lu affected, owner changes %d)",
@@ -1755,8 +1773,10 @@ static const legacy_pool_snapshot *legacy_pool_table(bool sampler, int dtt, int 
     id<MTLBuffer> table = [g_dev newBufferWithLength:table_bytes options:MTLResourceStorageModeShared];
     if (!table || !table.contents) MDIE("Cannot allocate NVN descriptor pool table (%d entries)", n);
     uint8_t *bytes = table.contents;
-    *(uint32_t *)bytes = (uint32_t)n;
-    ((uint32_t *)bytes)[1] = (uint32_t)base;
+    ((uint32_t *)bytes)[0] = (uint32_t)n;
+    ((uint32_t *)bytes)[1] = 0;
+    ((uint32_t *)bytes)[2] = (uint32_t)n;
+    ((uint32_t *)bytes)[3] = (uint32_t)base;
     uint64_t *ids = (uint64_t *)(bytes + DMSH_POOL_HEAD);
     id<MTLTexture> dummy_texture = sampler ? nil : (dtt == MTLTextureTypeTextureBuffer ? dummy_tbuf(dpf) : dummy_tex(dtt, dpf));
     uint64_t dummy = sampler ? dummy_samp_rid() : legacy_texture_rid(dummy_texture);

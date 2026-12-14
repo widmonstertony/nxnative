@@ -29,6 +29,12 @@ static int oot_raw_reflection(NvShader *sh) {
     if (!oot_raw_game()) return 0;
     const unsigned maps = sh->raw_map_count, logs = sh->raw_log_count, writable = sh->raw_write_count;
     if (!maps && !logs) return 0;
+    if (sh->rf.chain_v2) {
+        if (!g_legacy_direct_arguments || maps != 1 || logs || writable || !sh->ae || !g_commit_blocks)
+            MDIE("[RED] Ocarina v2 raw ABI incompatible: shader=%s map=%u write=%u log=%u",
+                 sh->key, maps, writable, logs);
+        return 1;
+    }
     // Do not let a producer use a table built for a different ABI.
     if (!g_legacy_direct_arguments ||
         (strcmp(TONTON_SHADER_CHAIN, "e862bcbf1314") && !oot_raw_dynamic_chain()) ||
@@ -689,4 +695,148 @@ static uint64_t oot_raw_log_bind(id<MTLCommandEncoder> enc, int stage, int metal
         g_oot_material_raw_pass = g_stat_pass;
     }
     return legacy_buffer_gpu(buf) + off;
+}
+
+// 00210975976c v2 raw global memory pool table: 8192 entries x 32 bytes, 4 GiB boundary
+// splitting with 32-bit span at +28 and 2 MiB chunk lookup hints at +24 (matches upstream nvn_mtl.m).
+static id<MTLBuffer> g_oot_raw_v2_map;
+static uint64_t g_oot_raw_v2_map_gpu, g_oot_raw_v2_gen;
+static NSArray<id<MTLResource>> *g_oot_raw_v2_pools;
+static NSData *g_oot_raw_v2_pool_vector;
+
+static void oot_raw_map_snapshot_v2(void) {
+    uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
+    if (g_oot_raw_v2_map && g_oot_raw_v2_gen == gen) return;
+    const size_t cap = DMSH_GMEM_MAP_ENTRIES_V2;
+    id<MTLBuffer> map = [g_dev newBufferWithLength:cap * DMSH_GMEM_MAP_ENTRY
+                                          options:MTLResourceStorageModeShared];
+    const uint64_t gpu = map ? legacy_buffer_gpu(map) : 0;
+    if (!gpu) MDIE("[RED] Ocarina v2 raw map allocation failed");
+    uint8_t *t = (uint8_t *)map.contents;
+    memset(t, 0, map.length);
+    for (size_t k = 1; k < cap; ++k) memset(t + k * DMSH_GMEM_MAP_ENTRY, 0xff, 8);
+
+    NSMutableArray<id<MTLResource>> *pools = [NSMutableArray array];
+    NSHashTable<id<MTLResource>> *declared = oot_shared_pool_buffers_on() ?
+        [NSHashTable hashTableWithOptions:NSPointerFunctionsStrongMemory |
+                                          NSPointerFunctionsObjectPointerPersonality] : nil;
+    size_t n = 1, over = 0;
+    uint64_t end = 0;
+    pthread_mutex_lock(&g_mu);
+    gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);
+    pidx_sort();
+    for (int i = 0; i < g_npool; ++i) {
+        const int index = g_pidx[i];
+        const pool_ent *p = &g_pools[index];
+        if (!oot_address_meets(p->lo, p->hi)) continue;
+        pool_require_buffer(index);
+        uint64_t lo = MAX((uint64_t)p->lo, end), hi = p->hi;
+        if (lo >= hi) continue;
+        const uint64_t delta = p->gpu - p->base;
+        bool added = false;
+        while (lo < hi) {
+            if (n == cap) { ++over; break; }
+            uint64_t sub_hi = hi;
+            uint64_t next4g = ((lo >> 32) + 1) << 32;
+            if (next4g > lo && next4g < sub_hi) sub_hi = next4g;
+            if (sub_hi - lo > UINT32_MAX) sub_hi = lo + (1ull << 31);
+            uint8_t *entry = t + n++ * DMSH_GMEM_MAP_ENTRY;
+            uint64_t e[3] = {lo, sub_hi, delta};
+            memcpy(entry, e, sizeof e);
+            uint32_t span = (uint32_t)(sub_hi - lo);
+            memcpy(entry + 28, &span, sizeof span);
+            lo = sub_hi;
+            added = true;
+        }
+        if (lo > end) end = lo;
+        if (added && (!p->shared_buffer || ![declared containsObject:p->buf])) {
+            if (p->shared_buffer) [declared addObject:p->buf];
+            [pools addObject:p->buf];
+        }
+    }
+    int registered = g_npool;
+    pthread_mutex_unlock(&g_mu);
+
+    // 2 MiB chunk direct hints at offset +24 (exact upstream nvn_mtl.m layout).
+    for (size_t k = 1; k < n; ++k) {
+        const uint64_t *e = (const uint64_t *)(t + k * DMSH_GMEM_MAP_ENTRY);
+        if (e[1] <= e[0]) continue;
+        uint64_t c0 = e[0] >> DMSH_GMEM_HINT_SHIFT, c1 = (e[1] - 1) >> DMSH_GMEM_HINT_SHIFT;
+        if (k > 1) {
+            uint64_t prev_end;
+            memcpy(&prev_end, t + (k - 1) * DMSH_GMEM_MAP_ENTRY + 8, sizeof prev_end);
+            if (prev_end > (c0 << DMSH_GMEM_HINT_SHIFT)) c0++;
+        }
+        if (k + 1 < n) {
+            uint64_t next_lo;
+            memcpy(&next_lo, t + (k + 1) * DMSH_GMEM_MAP_ENTRY, sizeof next_lo);
+            if (next_lo < ((c1 + 1) << DMSH_GMEM_HINT_SHIFT)) { if (c1 == 0) continue; c1--; }
+        }
+        for (uint64_t c = c0; c <= c1 && c < (1ull << (32 - 13)); ++c) {
+            uint32_t hint = (uint32_t)((c << 13) | (unsigned)k);
+            memcpy(t + (size_t)(c % cap) * DMSH_GMEM_MAP_ENTRY + 24, &hint, sizeof hint);
+        }
+    }
+    if (over) MLOG("[RED] Ocarina v2 raw map overflowed (%zu pools dropped)", over);
+    NSMutableData *vector = [NSMutableData dataWithLength:pools.count * sizeof(id<MTLResource>)];
+    if (pools.count) {
+        id<MTLResource> __unsafe_unretained *objects = (id<MTLResource> __unsafe_unretained *)vector.mutableBytes;
+        [pools getObjects:objects range:NSMakeRange(0, pools.count)];
+    }
+    g_oot_raw_v2_map = map;
+    g_oot_raw_v2_map_gpu = gpu;
+    g_oot_raw_v2_pools = pools;
+    g_oot_raw_v2_pool_vector = vector;
+    g_oot_raw_v2_gen = gen;
+    static int reports;
+    if (reports++ < 4)
+        MLOG("Ocarina v2 raw map: %zu ranges / %d registered pools, %lu buffers, 8192+2MiB-hints (gen %llu)",
+             n - 1, registered, (unsigned long)pools.count, (unsigned long long)gen);
+}
+
+static uint64_t oot_raw_map_bind_v2(id<MTLCommandEncoder> enc, int stage, int metal_vertex, int writes) {
+    oot_raw_map_snapshot_v2();
+    id<MTLResource> __unsafe_unretained map = g_oot_raw_v2_map;
+    static struct {
+        uint64_t encoder_epoch, map_generation;
+        unsigned read_lanes, write_lanes;
+    } declared;
+    enum { compute_lane, vertex_lane, fragment_lane, object_lane, mesh_lane };
+    unsigned lane_index = stage == 5 || stage == 2 || metal_vertex == -1 ? compute_lane :
+                          stage == 3 ? object_lane : stage == 4 ? mesh_lane :
+                          metal_vertex ? vertex_lane : fragment_lane;
+    unsigned lane = 1u << lane_index;
+    if (declared.encoder_epoch != g_legacy_use.epoch || declared.map_generation != g_oot_raw_v2_gen) {
+        declared.encoder_epoch = g_legacy_use.epoch;
+        declared.map_generation = g_oot_raw_v2_gen;
+        declared.read_lanes = declared.write_lanes = 0;
+    }
+    const bool dedup = oot_raw_map_dedup_on();
+    bool first_read = !dedup || !(declared.read_lanes & lane);
+    bool first_write = writes && (!dedup || !(declared.write_lanes & lane));
+    if (!first_read && !first_write) return g_oot_raw_v2_map_gpu;
+    if (first_read) {
+        legacy_hold_descriptor_table(g_oot_raw_v2_map, g_oot_raw_v2_pools, nil);
+        if (!writes && (lane_index == vertex_lane || lane_index == fragment_lane)) {
+            [(id<MTLRenderCommandEncoder>)enc useResource:map usage:MTLResourceUsageRead
+                                                   stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        } else {
+            oot_raw_use(enc, &map, 1, MTLResourceUsageRead, stage, metal_vertex);
+        }
+    }
+    const id<MTLResource> __unsafe_unretained *resources =
+        (const id<MTLResource> __unsafe_unretained *)g_oot_raw_v2_pool_vector.bytes;
+    if (!writes && (lane_index == vertex_lane || lane_index == fragment_lane)) {
+        if (g_oot_raw_v2_pools.count)
+            [(id<MTLRenderCommandEncoder>)enc useResources:resources count:g_oot_raw_v2_pools.count
+                                                     usage:MTLResourceUsageRead
+                                                    stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        declared.read_lanes |= (1u << vertex_lane) | (1u << fragment_lane);
+    } else {
+        oot_raw_use(enc, resources, g_oot_raw_v2_pools.count,
+            MTLResourceUsageRead | (writes ? MTLResourceUsageWrite : 0), stage, metal_vertex);
+        declared.read_lanes |= lane;
+        if (writes) declared.write_lanes |= lane;
+    }
+    return g_oot_raw_v2_map_gpu;
 }

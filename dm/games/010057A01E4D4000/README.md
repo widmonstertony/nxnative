@@ -21,3 +21,18 @@ The prologue rendered at 1920×1080 with a 16.67 ms median frame time in steady 
 
 - Later story routes, other languages, the base build and on-device iOS gameplay await testing.
 - The unsigned iOS IPA built and passed archive validation with `--romfs separate`. It requires a one-time transfer of the 22.8 GiB game image.
+
+
+## Classic iPad renderer
+
+On A10X with iPadOS 17.7.11, Gamebox 60.174 reached the Chinese
+prologue and accepted A to advance. The room background drew, while
+dialogue glyphs appeared as fragments. Metal also rejected vertex
+`b35f6a66c7b17cb2` paired with fragment `aa45537d325b9af0` in a
+triangle pass. The retained vertex source writes location 1 and omits
+location 0. The installed fragment AIR uses location 0.xy as the
+coordinates for both texture sampling instructions. Default-output
+padding compiles but supplies a fixed (0, 0) sample, so this pair is
+excluded from the padding candidate. The retained BNSH variation
+pairs this vertex with fragment `374e99cec49307c1`. The runtime pair's
+origin and its relationship to the broken dialogue remain open.

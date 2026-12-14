@@ -1,4 +1,4 @@
-enum { oot_batch_draw_limit = 4, oot_batch_event_limit = 24 };
+enum { oot_batch_draw_limit = 8, oot_batch_event_limit = 48 };
 typedef enum { oot_batch_draw, oot_batch_report, oot_batch_reset } oot_batch_event_kind;
 typedef struct {
     oot_batch_event_kind kind;
@@ -107,6 +107,7 @@ static bool oot_batch_input_shader(NvShader *shader, bool fragment) {
         if (binding->rw) return false;
         switch(binding->kind) {
         case NVN_RB_CBUF: case NVN_RB_C1: case NVN_RB_SUPPORT: case NVN_RB_DRV0:
+        case NVN_RB_CBSIZE: case NVN_RB_SBLEN:
             break;
         case NVN_RB_SBUFP:
             break;
@@ -140,8 +141,8 @@ static bool oot_batch_scalar_attachment_alias(NvShader *fragment) {
         if (binding->kind != NVN_RB_TEX || binding->reg >= NTEX) continue;
         const unsigned tid = S.tex[1][binding->reg] & 0xfffff;
         if (tid && tid < (unsigned)g_ntreg && g_treg[tid].ok &&
-            (oot_batch_attachment_may_alias(&g_treg[tid].t, R.rt.depth) ||
-             oot_batch_attachment_may_alias(&g_treg[tid].t, R.rt.color[0]))) {
+            ((R.rt.depth && oot_batch_attachment_may_alias(&g_treg[tid].t, R.rt.depth)) ||
+             (R.rt.n && R.rt.color[0] && oot_batch_attachment_may_alias(&g_treg[tid].t, R.rt.color[0])))) {
             alias = true;
             break;
         }
@@ -184,8 +185,8 @@ static bool oot_batch_candidate(const p_draw *command, NvProg *program) {
     if (!enabled || g_oot_batch_flushing || passdump() || tbdr_on() ||
         !command || command->prim != DM_PRIM_MESH_TASKS || command->ind ||
         command->count <= 0 || command->count > 32 || command->first < 0 ||
-        !g_vis_on || !R.has_rt || R.rt.n != 1 || !R.rt.color[0] || !R.rt.depth ||
-        R.clear_c[0] || R.clear_d || R.clear_s || slice_target_count() > 1 ||
+        !R.has_rt || R.rt.n > 1 || (R.rt.n && !R.rt.color[0]) || !R.rt.depth ||
+        (R.rt.n && R.clear_c[0]) || R.clear_d || R.clear_s || slice_target_count() > 1 ||
         S.tf_on || S.rast_discard || !S.ds.dt || S.ds.st || !program || g_geo_program)
         return false;
     NvShader *task = program->sh[3], *mesh = program->sh[4], *fragment = program->sh[1];
@@ -193,12 +194,16 @@ static bool oot_batch_candidate(const p_draw *command, NvProg *program) {
         return false;
     const bool depth = S.ds.dw && !(S.chmask.mask & 15) &&
         (!strncmp(mesh->key, "d4171cf9adf0504b", 16) || !strncmp(mesh->key, "e8c667282ba7bd9b", 16)) &&
-        !strncmp(fragment->key, "80d2f2ff9f9882b8", 16);
+        (!strncmp(fragment->key, "80d2f2ff9f9882b8", 16) || !strncmp(fragment->key, "ea1bf96b72e72476", 16));
     const bool color = !S.ds.dw && (S.chmask.mask & 15) && !(S.color.blend_en & 1) &&
-        !strncmp(mesh->key, "3439aaa071d868ae", 16) &&
+        (!strncmp(mesh->key, "3439aaa071d868ae", 16) || !strncmp(mesh->key, "65d281ec666939bc", 16) ||
+         !strncmp(mesh->key, "faff48966ce047d8", 16) || !strncmp(mesh->key, "f81c2abf8d1249a9", 16) ||
+         !strncmp(mesh->key, "e842ebc3779d1d1a", 16)) &&
         (!strncmp(fragment->key, "bd09ab5fc4fd7680", 16) ||
-         !strncmp(fragment->key, "7b0a886903a664b2", 16));
-    return (depth || color) && oot_batch_private_attachment(R.rt.color[0]) &&
+         !strncmp(fragment->key, "7b0a886903a664b2", 16) ||
+         !strncmp(fragment->key, "18c83d4babb62666", 16) ||
+         !strncmp(fragment->key, "c7134b77a6f0dac5", 16));
+    return (depth || color) && (!R.rt.n || oot_batch_private_attachment(R.rt.color[0])) &&
         oot_batch_private_attachment(R.rt.depth) &&
         oot_batch_input_shader(task, false) && oot_batch_input_shader(mesh, false) &&
         oot_batch_input_shader(fragment, true) && !oot_batch_scalar_attachment_alias(fragment);

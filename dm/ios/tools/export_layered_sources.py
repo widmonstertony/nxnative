@@ -89,8 +89,10 @@ def lower(source, meta):
         raise ValueError("Writable resources or occupied compatibility buffer slot")
     stage = meta.get("stage")
     if stage == "vs":
-        if meta.get("vertex_inputs") or "point_size" in source:
-            raise ValueError("Vertex inputs or point-size output require a separate proof")
+        if "point_size" in source:
+            raise ValueError("Point-size output requires a separate proof")
+        # Keep stage inputs for position and varyings. The layer proof below
+        # rejects any dependency on those inputs or on the vertex ID.
         entries = {meta.get("entry"), meta.get("entry_z")} - {None}
         found = set()
         for kind, name, start, signature_end, opening, end in reversed(functions(source)):

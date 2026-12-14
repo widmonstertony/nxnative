@@ -966,6 +966,12 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) on an iPhone 17 (A19, 8 GB, iOS 27.2.1) at the launcher's 30 fps cap with dynamic resolution, from the owner's save; a sysdiagnose spindump showed the main thread in `nvnSyncWait` 5 of 8 samples. In Kakariko Village about 2,600 overflow buffers per 300 frames (about 9 a frame) and 1,700-5,000 residency commits per 300 frames became 51-89 commits; 8-12 fps → 25-26 fps, frame p50 62-118 → 37 ms, GPU 25-45 → 20 ms. In Hyrule Field 10-12 → 29.5 fps, frame p50 69-78 → 33 ms. The build with the fix is the owner's local build on main `547c5db6` with PRs #1971, #2270 and #2241; a Mac never ran dry of the ring.
 - **Check:** `make -C dm/gfx/tests GAME=<id> t_wait_event`: 24 counting submissions in flight, none complete, each take a distinct ring buffer, and once they complete the next one reuses one without growing the ring (the case fails with a ring of 8).
 
+The Ocarina Metal 3 renderer uses the same separation for its visibility
+buffers. The pool grows on demand, bounded by two times the in-flight
+submission limit. A slot can be reused after both the GPU writer and any
+pending CPU query report finish. Completed values are folded into the
+running counter before reuse. See the [iPadOS 16.1 device trace](../../dm/games/0400486024DEC000/README.md#merged-runtime-on-m2-ipados-161).
+
 ### The alias flush on every encoder's end barrier
 
 - **Symptom:** CPU-visible Metal memory (`footprint`'s `IOAccelerator (graphics)`) of several hundred MB in thousands of 32-48 KB regions, most of it the main submission's command allocators: `DM_NVN_ALLOCPROF=1`'s `command allocator usage` shows 8 of 36-80 MB each, a few MB each in light scenes. On some builds, frames with many render passes were slow while the GPU was not the limit.

@@ -69,11 +69,12 @@ def host_sections(path):
     return sections
 
 
-def verify_reference_mod0(reference, module, text, writable, text_end):
+def verify_reference_mod0(reference, module, text, writable, text_end, split_image=False):
     offset, length = text
     w_offset, w_length = writable
     split = (text_end + 0x3fff) & ~0x3fff
-    if not 0 < split <= length or w_length > length - split:
+    valid_text = length == split if split_image else split + w_length <= length
+    if not split or not valid_text:
         raise ValueError(f'{module}: reference guest section does not match the declared layout')
     # The loader uses a module-relative pointer. Its readonly view of the
     # data range aliases the writable source, not the hole in __TEXT.
@@ -97,15 +98,25 @@ def reference_assembly(reference, namespace, modules, output, text_ends):
     sections = host_sections(reference)
     lines, flags, proof = [], ['-Wl,-segprot,__TEXT,rwx,rx'], []
     for module in modules:
-        for old, new in [(('__TEXT', '__dm'+namespace+module+'img'), ('__TEXT', '__dm'+module+'img')),
-                         (('__DM'+namespace+module+'W', '__img'), ('__DM'+module+'W', '__img'))]:
+        old_text = '__dm' + namespace + module
+        new_text = '__dm' + module
+        old_writable = ('__DM' + namespace + module + 'W', '__img')
+        new_writable = ('__DM' + module + 'W', '__img')
+        split_image = ('__TEXT', old_text + 'x0') in sections
+        if split_image:
+            if ('__TEXT', old_text + 'img') in sections:
+                raise ValueError(f'{module}: ambiguous reference guest layout')
+            suffixes = ('x0', 'x1', 'x2') if ('__TEXT', old_text + 'x2') in sections else ('x0', 'x1')
+        else:
+            suffixes = ('img',)
+        text_sections = [(('__TEXT', old_text + suffix), ('__TEXT', new_text + suffix)) for suffix in suffixes]
+        for old, new in [*text_sections, (old_writable, new_writable)]:
             if old not in sections or any(len(s) > 16 for s in new):
                 raise ValueError(f'missing or unsupported reference module {old}')
             offset, length = sections[old]
             if not length or length % 0x4000:
                 raise ValueError('reference guest section must have complete 16K pages')
-            # .incbin the original signed bytes, including its original holes
-            # and padding. Do not regenerate code from a mutable build folder.
+            # Keep the original signed bytes, including holes and padding.
             source = str(reference)
             if any(c in source for c in '\n\r"\\'):
                 raise ValueError('reference path is unsafe for assembly')
@@ -123,8 +134,8 @@ def reference_assembly(reference, namespace, modules, output, text_ends):
                     left -= len(block)
             proof.append(dict(module=module, segment=old[0], section=old[1],
                               bytes=length, sha256=digest.hexdigest()))
-        verify_reference_mod0(reference, module, sections['__TEXT', '__dm'+namespace+module+'img'],
-                              sections['__DM'+namespace+module+'W', '__img'], text_ends[module])
+        verify_reference_mod0(reference, module, sections[text_sections[0][0]], sections[old_writable],
+                              text_ends[module], split_image)
         flags.append(f'-Wl,-segprot,__DM{module}W,rw,rw')
     output.write_text('\n'.join(lines)+'\n')
     return flags, proof

@@ -61,3 +61,8 @@ pixel to the attachment then verifies a load/store pass preserves it. The
 classic suite passed 299 checks on macOS and the renderer compiled for iOS
 16.1. Packaging for the deployed shader chain and the A10X scene retest are
 still open.
+
+On the A10X iPad running iPadOS 17.7.11 and Gamebox 60.172, the
+training arena loaded and attack input registered damage. The arena
+and health bars drew at 43–48 fps. Both fighters were invisible, so
+the arena does not yet pass gameplay validation.

@@ -134,6 +134,8 @@ static void oot_replay_sample_maybe(void) {
     last_frame = frame;
     const char *option = getenv("DM_NVN_OOT_REPLAY_CPU_PROFILE");
     if (!option || (strcmp(option, "1") && strcmp(option, "2"))) return;
+    const char *after = getenv("DM_NVN_OOT_REPLAY_CPU_PROFILE_FRAME");
+    if (after && frame < strtoull(after, NULL, 10)) return;
 
     oot_replay_profile *profile = malloc(sizeof(*profile));
     if (!profile) return;

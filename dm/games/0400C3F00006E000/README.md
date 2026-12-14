@@ -403,6 +403,12 @@ also compiled the 11 remaining mesh shaders with per-primitive user
 outputs. The old iPad still needs the runtime draw path to dispatch these
 compute libraries. It has no verified race.
 
+Gamebox 60.172 on the A10X iPad running iPadOS 17.7.11 completed game
+initialization and then returned to the Home Screen. The same launch
+logged a GPU address fault, compute pipeline compilation failures for
+`air.simd_ballot.i64` and `air.simd_shuffle.f32`, and the missing sparse
+terrain path for GPUs older than Apple6. A race remains unverified.
+
 ### M2 60.105 retained iPadOS 16.1 build (November 14)
 
 The in-place build reused the signed classic cartridge and its
@@ -418,3 +424,12 @@ averaged 46–50 FPS, with GPU medians around 17 ms at thermal state 0.
 The opening was visibly slower, and the race was not a stable 60 FPS.
 The learned warm manifest was disabled only for this diagnostic run;
 the shipped settings were restored. Air was not updated with this build.
+
+### M2 60.504 offline Time Trial
+
+Gamebox 60.504 on iPadOS 16.1 reached a solo Time Trial in Boo Cinema.
+The first visit incurred pipeline compilation pauses. After it loaded,
+the kart accelerated and turned, and its position changed on the map.
+The in-race HUD sampled 53–55 fps. These samples cover active driving
+on this course. The installed game-image fingerprint matched after the
+program update.

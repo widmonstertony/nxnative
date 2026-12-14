@@ -6145,6 +6145,8 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
     }
     NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
     uint64_t slots[NVN_REFL_MAXARG] = {0};
+    nvn_legacy_storage_binding storage[NVN_LEGACY_STORAGE_SLOTS];
+    if (!g_legacy_direct_arguments) memset(storage, 0, sizeof storage);
     #define USE(r, u) do { legacy_use_resource(en, (id<MTLResource>)(r), (u), nvn_stage == 5); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
     // DM_NVN_PASSDUMP: on the first new encode per pass per stage, records the shader key (K) and the actual source of each binding (B: UBO address / length / first 4 floats, texture ID and serial, or 「哑」(dummy))
     static uint64_t bl_pass[6]; static int bl_all = -1; if (bl_all < 0) bl_all = getenv("DM_NVN_PASSDUMP_ALL") != NULL;   // Record on every new encode (otherwise only the first time per pass per stage)
@@ -6315,7 +6317,19 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         } else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) {   // B: storage buffers / compute-stage uniforms are device pointers; the address is taken by NVN slot
             const p_bind_buf *u = reg < 16 ? (b->kind == NVN_RB_UBOP ? &S.ubo[nvn_stage][reg] : &S.ssbo[nvn_stage][reg]) : NULL;
             void *mb; uint64_t mo, gpu;
-            if (u && u->addr && mtl_gpu_addr(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu)) { use_rec("buf", u->addr, u->size, 0, NULL); slots[aid] = gpu; USE((__bridge id<MTLBuffer>)mb, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead); if (nvn_stage == 5 && b->kind == NVN_RB_SBUFP) pend_add(u->addr, u->size ? u->size : ((__bridge id<MTLBuffer>)mb).length - mo); }
+            if (u && u->addr && mtl_gpu_addr(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu)) {
+                id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)mb;
+                use_rec("buf", u->addr, u->size, 0, NULL);
+                slots[aid] = gpu;
+                USE(buffer, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead);
+                if (b->kind == NVN_RB_SBUFP) {
+                    // Tier 1 accepts the pool view and offset directly. The
+                    // synthetic address is unnecessary once the view is known.
+                    if (!g_legacy_direct_arguments && (!b->n || b->n == 1))
+                        storage[reg] = (nvn_legacy_storage_binding){buffer, mo};
+                    if (nvn_stage == 5) pend_add(u->addr, u->size ? u->size : buffer.length - mo);
+                }
+            }
             else { slots[aid] = dummy_buf_gpu(); USE(dummy_buf(), MTLResourceUsageRead); }
             if (bl) PD("B %llu st%d sbufp reg%d %s addr=%#llx size=%llu %s", g_stat_pass, nvn_stage, reg, u && u->addr ? "实" : "哑", u ? (unsigned long long)u->addr : 0ull, u ? (unsigned long long)u->size : 0ull, b->rw ? "rw" : "ro");
         } else if (b->kind == NVN_RB_C1) {      // B: the shader's own constant segment, built when the shader is fetched
@@ -6405,7 +6419,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         memcpy((uint8_t *)ab.contents + off, slots, arg_len);
     } else {
         char failure[256];
-        if (!nvn_argument_encode(sh->ae, ab, off, &sh->rf, slots, NVN_REFL_MAXARG, failure, sizeof failure)) {
+        if (!nvn_argument_encode(sh->ae, ab, off, &sh->rf, slots, NVN_REFL_MAXARG, storage, failure, sizeof failure)) {
             MLOG("[RED] Shader %s stage %d private argument encoding failed: %s", sh->key, nvn_stage, failure);
             return 0;
         }
@@ -8932,7 +8946,10 @@ static void dispatch(const p_dispatch *dp) {
     if (enc_label_on()) ce.label = [NSString stringWithFormat:@"compute %.16s %dx%dx%d", cs->key, dp->x, dp->y, dp->z];
     if (!min_cs) enc_c_pso(ce, ps);
     g_dispatch_dim[0] = (uint32_t)dp->x; g_dispatch_dim[1] = (uint32_t)dp->y; g_dispatch_dim[2] = (uint32_t)dp->z;   // read back by the driver segment c0 (encode_args_)
-    encode_args(ce, cs, 5, 0);
+    if (!encode_args(ce, cs, 5, 0)) {
+        enc_c_end(ce);
+        return;
+    }
     if (min_cs) {
         id<MTLFunction> fn = min_reduction_function(cs) ?: cs->fn;
         ps = compute_pipeline(cs, fn);
@@ -11007,8 +11024,7 @@ void mtl_wait_state_dump(void) {
 }
 void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_alloc_waits; *grown = g_alloc_grown; *n = g_alloc_n; }   // Main submit allocator pool: how many times it waited, how many times it grew, how many exist now
 
-// Live pass metadata is bounded and lock-free. Pixel / raw-texture control
-// captures remain inert until their implementations are ported.
+// Live pass metadata is bounded and lock-free.
 void dm_gfx_passdump_next(long n) {
     if (n <= 0) { atomic_store_explicit(&g_passdump_live, 0, memory_order_release); return; }
     uint64_t start = atomic_load(&g_cur_frame) + 1, count = n > 16 ? 16 : (uint64_t)n;
@@ -11019,5 +11035,58 @@ void dm_gfx_passdump_next(long n) {
 }
 void dm_gfx_texdump_next(const char *path) { (void)path; }
 void dm_gfx_texlist(int target) { (void)target; }
-void dm_gfx_texraw(uint64_t serial, const char *path) { (void)serial; (void)path; }
+void dm_gfx_texraw(uint64_t serial, const char *path) {
+    if (!serial || !path || !*path) return;
+    @autoreleasepool {
+        // Retain the resolved view already used by a draw. Resolving its
+        // descriptor here could upload from the control thread or replace
+        // the contents we are trying to measure.
+        id<MTLTexture> texture = nil;
+        pthread_mutex_lock(&g_rmu);
+        for (int i = 0; i < g_ntreg; ++i) {
+            if (!g_treg[i].ok || g_treg[i].t.serial != serial || !g_treg[i].view) continue;
+            id<MTLTexture> view = (__bridge id<MTLTexture>)g_treg[i].view;
+            if (view.textureType == MTLTextureType2D ||
+                (view.textureType == MTLTextureType2DArray && view.arrayLength == 1)) {
+                texture = view;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_rmu);
+        const size_t bytes = mtl_pf_bytes(texture.pixelFormat);
+        const NSUInteger width = texture.width, height = texture.height;
+        if (!texture || !bytes || !width || !height || width > 16384 || height > 16384 ||
+            texture.storageMode == MTLStorageModeMemoryless || texture.sampleCount != 1) {
+            MLOG("[texraw] serial %llu has no resolved single-sample 2D color view", (unsigned long long)serial);
+            return;
+        }
+        const NSUInteger row = (width * bytes + 255u) & ~(NSUInteger)255u;
+        const NSUInteger size = row * height;
+        if (size > (64u << 20)) return;
+        mtl_finish_gpu();
+        id<MTLBuffer> result = [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> command = q_cb();
+        id<MTLBlitCommandEncoder> encoder = result && command ? [command blitCommandEncoder] : nil;
+        if (!encoder) return;
+        memset(result.contents, 0, size);
+        [encoder copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                      sourceSize:MTLSizeMake(width, height, 1) toBuffer:result destinationOffset:0
+              destinationBytesPerRow:row destinationBytesPerImage:size];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        if (command.status != MTLCommandBufferStatusCompleted) {
+            MLOG("[texraw] copy failed for serial %llu", (unsigned long long)serial);
+            return;
+        }
+        FILE *output = fopen(path, "wbx");
+        if (!output) return;
+        const bool wrote = fprintf(output, "%lu %lu %lu %lu\n", (unsigned long)width,
+                                  (unsigned long)height, (unsigned long)texture.pixelFormat,
+                                  (unsigned long)row) > 0 && fwrite(result.contents, 1, size, output) == size;
+        if (!fclose(output) && wrote)
+            MLOG("[texraw] saved serial %llu (%lux%lu)", (unsigned long long)serial,
+                 (unsigned long)width, (unsigned long)height);
+    }
+}
 #pragma clang attribute pop

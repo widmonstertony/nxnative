@@ -1059,6 +1059,13 @@
 - **Fix:** select the resource chain from the signed manifest only for `tonton-independent-host-v1`. The shell validates the title, module tables and minimum OS, then checks the entry points and the engine's declared chain against that same signed image before starting it. Old shared-host cartridges keep their existing path. This avoids rebuilding a compatible independent cartridge when the shell alone is updated. A change to the game's own engine or shader contract still needs a matching build. Code lives in the signed app bundle; game data and saves remain separate.
 - **Check:** the iOS framework tests check both manifest routes, symbol ownership and rejection of a mismatched chain. The library starts one game engine per app process; the tests do not imply that a running game can be unloaded to start another in the same process.
 
+### An independent engine build rejects a retained split cartridge
+
+- **Symptom:** The reference builder reports `missing or unsupported reference module ('__TEXT', '__dmmainimg')` for a signed cartridge that the library can start.
+- **Cause:** A module with a front patch may store its original code in `__dm<module>x0` and its patch in `__dm<module>x1`, with an optional back-patch section. The contiguous layout uses `__dm<module>img`.
+- **Fix:** Preserve the original layout and every signed guest section when rebuilding the host. Verify the original code boundary, the `MOD0` marker and each section's digest.
+- **Found on:** [Fate/hollow ataraxia REMASTERED](../../dm/games/010070E022546000/README.md#a10x-application-build).
+
 ## RomFS images
 
 

@@ -60,6 +60,27 @@ class ReferenceFramework(unittest.TestCase):
         self.assertIn('__TEXT,__dmmainimg', asm.read_text())
         self.assertIn('-Wl,-segprot,__DMmainW,rw,rw', flags)
 
+    def test_retains_both_executable_sections_of_a_split_image(self):
+        data = host('')
+        first = 32 + 72
+        data[first:first + 16] = b'__dmmainx0'.ljust(16, b'\0')
+        struct.pack_into('<Q', data, first + 40, 0x4000)
+        asm = self.root / 'embed.S'
+        self.path.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, 'missing or unsupported.*mainx1'):
+            fw.reference_assembly(self.path, '', ['main'], asm, self.text_ends)
+        extra = 32 + 2 * 152
+        data[extra:extra + 152] = data[32:184]
+        data[extra + 72:extra + 88] = b'__dmmainx1'.ljust(16, b'\0')
+        struct.pack_into('<QQI', data, extra + 72 + 32, 0x8000, 0x4000, 0x8000)
+        struct.pack_into('<II', data, 16, 3, 3 * 152)
+        data[0x8000:0xC000] = bytes([7]) * 0x4000
+        self.path.write_bytes(data)
+        _, proof = fw.reference_assembly(self.path, '', ['main'], asm, self.text_ends)
+        self.assertEqual([record['section'] for record in proof], ['__dmmainx0', '__dmmainx1', '__img'])
+        self.assertEqual(proof[1]['sha256'], hashlib.sha256(data[0x8000:0xC000]).hexdigest())
+        self.assertIn('__TEXT,__dmmainx1', asm.read_text())
+
     def test_wrong_namespace_rejected(self):
         for ns in ['06', '../', '5']:
             with self.assertRaises(ValueError):

@@ -960,6 +960,787 @@ view from the 10:29 save averaged 26.36 fps over 484 frames, with a
 43.86 ms 95th percentile and no GPU error in that window. A full circuit
 at stable 30 fps remains open.
 
+In the device-only 60.500 package, the launch glue required the
+diagnostic controller and its isolated save directory even from the
+ordinary library. After a fresh app launch, the library displayed
+`The protected M2 test save is missing.` in the game log and returned to
+the shelf before starting the guest. The checked-in framework builder
+uses the standard launch glue, so rebuilding the same renderer removes
+this dependency from ordinary game launches. The 60.501 in-place update
+transferred a 3,882,068-byte program delta and left the installed game
+images intact. On the M2 iPad with iPadOS 16.1, an ordinary library
+launch reached the title. A separate input-controlled launch loaded the
+existing 10:29 save and exercised movement at the treehouse and ladder.
+
+The 60.501 treehouse HUD showed 21–22 fps. In that replay, queue 1 node
+31 took 9.71–10.85 ms on the CPU, while node 22 took 1.16–1.43 ms.
+After restoring the previous session's renderer settings, four ladder
+samples measured 6.44–11.04 ms on node 31. Argument encoding accounted
+for 3.46–5.53 ms, including 2.09–2.86 ms for resource residency. The
+queue ordinal depends on the frame's command stream. Stable 30 fps at
+540p remains open.
+
+Build 60.502 retained all 3,401 raw address ranges in the first village
+snapshot and reduced the number of Metal buffers declared per encoder from
+891 to 764. Small ordinary pools still qualify under the original per-pool
+limit. The larger shared buffer wraps only contiguous, existing guest pages
+from one verified mapping. A separate local test checked dirty ranges,
+overlapping queries and slot reuse with the page journal disabled.
+
+The M2 iPad running iPadOS 16.1 loaded the same 10:29 save through the game
+library. The renderer logged 960×540 scene attachments. Warm treehouse
+samples averaged 23.9–24.0 fps. At the ladder, three slow receipts still
+waited 22.18–24.20 ms for publication and 11.82–12.78 ms for GPU completion.
+Queue 1 node 3 accounted for 5.75–7.44 ms of CPU time in those captures.
+Node 22 took 0.77–0.82 ms in the two captures that recorded it. After
+forwarding exact GPU event writes in Metal queue order, two 300-frame
+windows beside the tree averaged 30.0 fps. Their frame-time 95th percentile
+was 42.07–43.20 ms. Stable 30 fps on the full village route remains open.
+
+Build 60.503 measured 26.6–26.7 fps at the treehouse after warm-up,
+with 19–26 dropped frames per 300. It also loaded the existing 10:30
+Kokiri Forest save near Saria. Dialogue accepted input, and the heavy
+look down the road fell to 20.0 fps over 300 frames while the iPad reported
+thermal state 2. The alternate vertex and fragment declaration did not
+match the sampled draws and was removed. The following build ports the
+upstream constant-buffer bank allocation to the iPadOS 16.1 renderer.
+Every shader that needs an exclusive 64 KiB region keeps that byte range
+and its zero padding within a shared Metal buffer.
+
+Build 60.504 loaded the existing 10:29 save. Warm treehouse windows
+averaged 25.5–26.0 fps, with 39–51 dropped frames per 300 and a
+46.61–47.20 ms 95th percentile. The comparative 60.503 windows averaged
+26.6–26.7 fps. The candidate bank allocation was removed from the local
+renderer. At 960×540 after loading the 10:30 save, the main road's HUD
+reported 25 fps during movement. Three slow queue 1 node 22 samples
+without a draw dump took 14.23–18.60 ms CPU for 731–814 draws. Argument
+encoding took 4.82–7.44 ms, including 2.21–4.05 ms for residency, and
+the receipt still waited 22.73–24.79 ms for publication. A recorded
+frame's pass 64 was compute and its pass 112 loaded both attachments.
+Those frame-specific ordinals do not identify the earlier faulting passes.
+
+A fresh 60.504 library launch of the existing 10:30 save reached Saria
+with all draw diagnostics disabled. Several fragment programs declared
+about 5,800 indirect textures on an encoder, and the exact binding for
+`27a4ab655dce8200` admitted none of its first 4,096 attempts. At the same
+camera, enabling the existing exact material residency path and write
+journal admitted 512 of the next complete 512-attempt block. Two frame
+windows with the path active had medians of 45.99–46.49 ms, compared with
+47.76–47.91 ms before and 48.27–48.47 ms after restoring the controls.
+Submit medians fell from 32.94–33.27 ms to 30.96–31.03 ms. Several large
+descriptor passes still fell back to broad declarations, and GPU p50
+was 38.60–38.64 ms in the active windows. The local candidate enables
+the verified residency path by default for `70fa6008c58d`, with the
+original range, completion, alias and shader identity checks. Stable
+30 fps remains open.
+
+A same-process 60.504 comparison on iPadOS 16.1 and the same village
+camera compared exact materials alone, exact materials with light-table
+projection, and exact materials alone again. Each phase recorded two
+300-frame windows. Light-table projection used 15 depth texture IDs
+from 98,368 light bytes. Submit medians fell from 32.04–32.12 ms to
+29.93–30.13 ms and returned to 31.86–31.87 ms. The frame medians were
+46.42–46.48, 46.02–46.22, and 46.33–46.34 ms respectively. This saves
+CPU submission time on this camera, while the change in frame time is
+under half a millisecond.
+
+The next local iPadOS 16.1 build covers five dense fragment programs
+verified against their installed AIR and reflection. Each material
+handle chooses its own row or row zero. The renderer now checks only
+the selected words, keeps an independently proven pool exact when a
+second pool fails its writer check, and keeps full residency for any
+unproven pool. The compatible framework build passed. Build 60.507
+installed as a 3,883,979-byte program update with the ROMFS fingerprints
+matching. On the 16.1 M2 iPad it loaded the existing 10:30 Kokiri Forest
+slot and ran at 960×540 through a circuit from Saria, across the creek,
+around the treehouse path and back to Saria. Controls, foliage and water
+worked, and the log contained no Metal command-buffer error. The HUD
+varied from 20 to 27 fps on this route. Near the end, three 300-frame
+windows had medians of 40.02–40.12 ms and 95th percentiles of
+52.57–52.94 ms. The tested launch included light-table projection.
+
+Three creek captures spent 0.77–0.88 ms in queue 1 node 22. In three
+later creek captures, node 3 instead used 9.01–13.67 ms CPU and
+registered 19,271–44,306 resources across 13–16 passes. The guest
+waited 24.06–29.08 ms for a submitted receipt to publish and another
+8.67–9.23 ms after publication. A separate replay thread capture traced
+the Metal resource list work to both the explicit descriptor lists and
+the raw address map. At the return camera, the remaining broad fragment
+`8c9918f14dc7b061` declared 6,160 textures. Its checked AIR reads just
+one selected material index. The local renderer extends the same
+row-selection proof to this library and expands slow capture to cover
+the varying scene submission ordinals. Stable 30 fps remains open.
+
+The village trace accumulated about 297,000 indirect-conversion batches
+and 261,000 render-encoder splits. Of the first 128 tagged conversions,
+all were meshes and 123 used the no-task grid. The combined 60.510 build
+uses the existing completed-writer checks to read a no-task grid's two
+words on the CPU when the same replay can prove the read. That draws
+with the existing object/mesh companion and avoids opening a compute
+encoder for the record. Pending, aliased or unmapped inputs keep the
+GPU conversion. A dedicated mesh conversion entry uses the same
+bounds and removes the unused 2,560-byte driver constant block from
+mesh conversion. The production kernels compiled for iPadOS 16.1
+and passed 21 dispatches on the Mac covering zero, overflow, grid
+boundaries and ordinary indexed base-instance behavior.
+
+60.510 ran the existing 10:30 Kokiri slot at 960×540 on the iPadOS 16.1
+M2. The three installed game images matched their previous fingerprints.
+At Saria, 20,308 of the first 20,480 eligible grids used the completed
+record. A live A/B in the same process measured 600 frames per arm. The
+two windows' median frame time went from 45.37–45.65 to 42.12–42.43 ms,
+and p95 went from 57.31–57.36 to 53.64–53.79 ms. Submit medians went from
+28.52–28.70 to 27.79–27.88 ms. The 33.33 ms frame budget remains open.
+Four captured queue 1 node 22 samples were 0.28–0.33 ms. Its node 31
+took 8.62–9.93 ms CPU and declared 20,725–20,832 resources; two heavy
+node 3 samples took 8.28 and 10.60 ms. A sampled scene submission at
+frame 4560 had seven intermediate commits and 15.01 ms of GPU passes.
+The renderer's 96-draw cut policy reopened the 540p attachments within
+that submission. The descriptor trace still showed a full declaration of
+5,818 textures for `8c9918f14dc7b061` on a fallback encoder, despite the
+exact selector admitting over 98% of its attempts.
+Suppressing only cuts inside that scene encoder increased median frame
+time from 43.36 to 44.89 ms and p95 from 55.75 to 56.94 ms. Delaying
+optional cuts while the GPU was busy moved the median from 43.41 to
+42.94 ms and p95 from 55.33 to 55.77 ms. Both live comparisons used
+600 frames per arm and restored the 96-draw policy. The 540p attachment
+reloads are measurable, but removing them in this way loses CPU/GPU
+overlap and does not recover the frame budget.
+
+60.512 applied those completed-writer checks to eight village vertex
+programs and seven additional fragment programs. The verified vertex
+entries and non-point variants index words 4 and 6 in a selected
+material row. The fragment entries read at most three IDs from two rows,
+with index zero also admitted where a guarded storage read can return
+zero. The AIR index expressions passed 4,720 row cases over 59 functions.
+The update matched all three installed ROMFS fingerprints. At Saria in
+the original 10:30 slot, 960×540 at 24 fps, four 300-frame windows ending
+at frames 4500–5400 recorded 40.78–41.34 ms median and 45.06–46.38 ms
+p95. Queue 1 node 31 used 2,271–2,348 registrations and 5.66–7.11 ms of
+CPU over four captures. One node 3 sample still declared 30,963
+resources and took 10.74 ms CPU, with zero completed CPU material reads.
+60.513 compared cross-job descriptor checkpoints on and off in the same
+process, 600 frames per arm, at the same save and the device's original
+material plan 3. Median frame time was 41.20 ms with the cross-job check
+off and 41.41 ms with it on. The respective p95 values were 44.69 and
+44.67 ms. The change was removed from the candidate source. Four later
+receipt samples with the check off measured node 22 at 0.24–0.29 ms CPU
+and node 31 at 8.08–8.99 ms CPU. Node 31 declared 19,515–20,051 resources
+with material plan 3. Of its CPU work, argument encoding used
+4.60–5.26 ms, including 2.07–2.36 ms for texture declarations. None of
+those node 22 or node 31 samples spent time in the indirect mesh, foliage
+depth or foliage color readback waits. Compared with the plan 4 samples,
+the plan 3 numbers include broad declarations for the shadow table.
+
+A synchronized 60.513 capture correlated counter intervals and queue
+receipts by submission ID. The two node 31 submissions used 14.98 and
+14.78 ms of render and compute pass time across nine and eight Metal
+command buffers. From the preceding present's GPU completion through the
+last node receipt, the 43.91 and 44.87 ms intervals contained 31.71 and
+31.64 ms of sampled GPU pass activity, counting overlapping timestamps
+once. The last observed gap before node 31 was 2.07 and 2.20 ms.
+The unmeasured portions can contain work outside the sampled encoders.
+The first node 31 command buffer was committed 2.85 and 2.77 ms after
+the replay worker became ready. The preceding submission still had
+about 0.9 ms of sampled GPU work at that time. The first command buffer
+held both the early scene passes and the first 96 draws of the long
+scene pass. Once its GPU work started, the following buffers were
+already available and each of their first seven hand-offs was under
+0.04 ms.
+
+The longest render pass was outside node 31. The 128×128 reflection
+probe pass drew 193 times and used 2.94–3.00 ms, of which 2.67–2.73 ms
+was fragment time. The pass dump identified the probe color target
+4313 and depth target 25984. In the same probe update, the preceding
+single-draw passes used 0.50–1.05 ms each. The largest node 31 pass was
+foliage color geometry compute `eb021183bf9b0092` at 2.21–2.30 ms,
+followed by its 0.77–0.78 ms raster pass. A separate seven-draw 540p
+pass cost about 1.19 ms, including 1.01 ms of vertex work. It began
+with `1e85a147a97f7ebd` and `e2f868a2799ed178`.
+The existing depth-seed eligibility check rejected the probe passes
+while they were accumulating samples for an occlusion counter. The
+test left draw execution unchanged and restored all runtime flags.
+
+Submitting the already ended scene passes ahead of the long render
+pass moved the first node 31 commit to 0.77–0.88 ms after the worker
+was ready in three captures. The existing split path kept the same
+guest fence, queries and arena. In a same-process off/on/off comparison
+at the same save and with 600 frames per arm, averages of the two
+300-frame medians were 42.71, 41.44 and 42.84 ms. The corresponding
+p95 averages were 47.74, 46.57 and 48.25 ms. The next local framework
+enables the early prefix by default for the eligible scene passes.
+It targets iPadOS 16.1 and preserves all six guest sections and twelve
+guest tables. The frame budget and final on-device circuit remain open.
+
+The same trace found the remaining synchronous foliage depth readback
+in queue 1 node 12. In a second comparison with early submission active,
+eight node 12 samples waited 1.68–1.87 ms in the control and all eight
+recorded zero wait with the checked GPU-resident indirect path for both
+foliage stages. The frame median averaged 41.43 and 41.64 ms over two
+300-frame windows per arm. The p95 averaged 46.87 and 47.22 ms.
+That option was restored to off.
+
+The iPadOS 16.1 device installed 60.514 from a 3,887,521-byte renderer
+delta and loaded the original 10:30 save. All three ROMFS fingerprints
+and the save digest matched. The default early scene commit executed
+and the scene rendered at 960×540. In a 600-frame-per-arm off/depth/off
+comparison, median frame time averaged 40.01, 41.72 and 40.10 ms, with
+p95 averages of 43.74, 46.40 and 43.82 ms. The depth-only option removed
+the node 12 wait in all eight samples. Node 31 then waited 5.63–6.80 ms
+for the color record in all eight matching samples. Seven of fourteen
+control samples had a color wait. Removing the normal depth checkpoint
+made that wait more frequent. The depth-only option was disabled on
+the device and removed from the candidate.
+
+60.514 also compared GPU-resident records for both stages against the
+default, with 600 frames per arm. Median frame time averaged 40.21 and
+40.25 ms, and p95 averaged 44.81 and 45.34 ms. Four synchronized samples
+showed a reduction in node 31 color wait from 5.23 ms median to zero.
+The median GPU span of the node's counted passes fell from 17.19 to
+15.74 ms, with summed pass durations remaining about 14.9 ms. The CPU
+wait spans overlapping GPU work, limiting the improvement to physical
+completion. The alternative ordered-record path also removed both
+waits in most captured nodes, but measured 40.79 ms median and 46.47 ms
+p95 against the restored 40.89 and 45.72 ms. Both experiments restored
+the default. Sustained 30 fps still requires shortening the GPU work
+or overlapping more of the remaining submission time.
+
+In matched captures on 60.514, node 31's last 540p scene segment did
+0.55–0.57 ms of vertex work and 0.14–0.15 ms of fragment work before
+the foliage color stage. On one control frame, the next Metal command
+buffer started 2.68 ms after the previous one ended, and was committed
+2.36 ms after that end. The paired GPU indirect path brought the same
+handoff to 0.03 ms in one capture. Across the two 300-frame windows in
+each arm, the whole-frame GPU span p50 averaged 35.22 ms in the control
+and 36.10 ms on the paired path. The shorter handoff did not reduce
+the whole frame's GPU span. Between the end of the preceding present
+and this part of the frame, the replay receipt accounts for additional
+commands absent from the physical-commit log. That log previously
+filtered out completed buffers whose GPU timestamp preceded the CPU
+commit timestamp, and stage sampling omitted replay blits entirely.
+
+At the same position and without relaunching the game, the reflection
+copy option measured 40.69, 40.77 and 40.74 ms median over 600 frames
+per arm (off/on/off). The respective p95 values were 44.84, 45.16 and
+45.09 ms. The option was restored to off. The run did not emit the
+incremental copy counter, so it does not establish how many copies used
+the incremental path. The local profiler now samples replay blits and
+retains successful physical commits regardless of timestamp ordering.
+This provides coverage for work between the render and compute samples.
+
+At the same village position in 60.514, forwarding exact GPU event writes
+released over 7,200 queue waits in the active arm. Over 600 frames per
+arm, median frame time was 41.40, 41.87 and 41.84 ms (off/on/off). The
+corresponding p95 values were 48.27, 45.28 and 46.00 ms. Whole-frame GPU
+medians averaged 35.81, 36.53 and 36.55 ms. The setting was restored.
+The local iPadOS 16.1 build now samples replay receipts, GPU
+passes and physical commits every 241 frames so both phases of the
+alternating reflection update enter the trace.
+
+Build 60.515 installed from a 3,887,795-byte renderer delta. The M2 stayed
+on iPadOS 16.1, the three ROMFS file identities matched, and the original
+10:30 save digest matched before and after installation. At the original
+Kokiri village position, the 960×540 capture recorded 2,570 Metal passes
+including copies. Over the five 300-frame windows ending at 6000–7200,
+the frame medians were 39.61–40.02 ms and p95 was 43.62–50.45 ms.
+
+The seven joined samples of queue 1 node 31 used 14.77–15.86 ms of GPU
+pass activity, with about 0.09 ms of sampled copies. Six had neither a
+foliage color readback nor any physical segment gap above 0.20 ms. The
+remaining sample waited 5.68 ms for the color record and had a 2.71 ms
+segment gap. Its color geometry pass still took 2.22 ms. Queue 1 node 3
+varied between 0.17 ms and 5.91 ms across the same capture. Its biggest
+128×128 reflection pass took 4.98 ms for 185 draws, including 4.82 ms of
+fragment work. The six phase samples with no color wait put the next
+performance work in the scene and reflection render passes.
+
+A controller input moved Link past Saria in the running village. The
+paired screenshots show the movement and the sampled foliage colors.
+The original save digest still matched after the check. With the early
+scene prefix active, preserving one scene render encoder reduced GPU
+median from 35.80 to 34.13 ms but raised frame median from 40.80 to
+43.88 ms. Restoring the 96-draw segments brought the frame median back to
+41.22 ms. Each arm used two 300-frame windows in the same session.
+
+Queue 1 node 22 now uses 0.20–0.29 ms CPU in all seven sampled phases.
+Node 7 makes no draws and signals one event. It waited 1.31–5.29 ms
+during submission setup in six of those phases, exactly eight physical
+submissions after node 3. Setup returned 0.24–0.77 ms after the last
+sampled node 3 GPU pass. The single phase with the short reflection
+update had no setup wait. The iOS 16 renderer eagerly took one of eight
+allocator slots per physical submission, including these event-only
+pieces. Requesting the same ring only when an encoder needed it reduced
+the submit/present median from 28.70 to 27.09 ms, with the frame median
+unchanged at about 41 ms. The restored arm measured 28.86 ms for
+submit/present and a 41.30 ms frame median.
+
+The local compatibility renderer now has a separate, demand-sized
+visibility ring, sized for the two submission windows that can keep
+query draws and reports alive. Color and depth replay ordering are
+preserved. On a Mac Metal buffer fixture, nineteen in-flight draws
+acquire distinct storage, completed counts accumulate across slot reuse,
+and an outstanding report keeps its source slots until the report fence.
+
+60.516 installed on the M2 from a 3,888,602-byte signed renderer delta.
+The three ROMFS identities and the original 10:30 save digest matched.
+Link moved past Saria at 960×540 and the paired images showed the
+surrounding foliage as expected. In the five 300-frame village windows
+ending at frames 3900–5100, frame p50 was 39.48–40.16 ms, p95 was
+43.49–44.85 ms and GPU p50 was 34.42–34.99 ms. The submit/present
+median was 24.74–25.14 ms. Eleven of twelve queue 1 node 7 samples
+began encoding within 0.022 ms of preparation; the remaining sample
+took 5.99 ms. That sample overlapped the preceding reflection work and
+returned 0.26 ms after node 3's final GPU segment. A matched allocator
+trace is needed to attribute the residual wait. Node 31 still used
+14.91 ms median of counted GPU time. The slowest 185-draw reflection
+pass used 5.27 ms, with 5.12 ms between the fragment timestamps.
+Stable 30 fps and the final route on this renderer remain open.
+
+The 60.516 follow-up pass dump found base reflection faces on alternating
+targets 4313 and 4314. In the traced side-face update on target 4314,
+the reflection passes contained no sample-count report or reset. The
+first later counter operation in the nearby trace was a reset. The
+compatibility scheduler now records the first sample-count operation
+in each immutable continuation, so the renderer can prove a reset on
+the same logical queue before omitting an unused count. An earlier
+report in the current command stream still keeps counting enabled.
+The local buffer fixture also found that queue switches must retain
+folded sample totals and fold out counts held by a parked queue before
+reusing its storage. That case now passes on Mac Metal. The 60.516
+session returned to its previous allocator mode before device
+validation of the combined changes.
+
+60.517 used the original 10:30 village save on iPadOS 16.1 at 960×540.
+It omitted more than 240,000 unobservable reflection sample counts
+during the captured session. Across the six 300-frame windows ending
+at 3000–4500, the frame median was 39.42–39.96 ms and p95 was
+43.02–45.04 ms. All ten sampled node 7 setup intervals were at most
+0.016 ms. The 185-draw reflection pass still took 5.28 ms at its peak,
+and node 31's sampled GPU work had a 14.86 ms median. Omitting those
+counts did not shorten the heaviest reflection pass.
+
+The player walked from Saria along the main road, swam across the creek,
+and moved and turned near the treehouse. Water, foliage and input
+responded on this route and the save digest matched afterward. The
+lighter views briefly held 30 fps. Along the treehouse side, the five
+300-frame windows ending at 20100–21300 had medians of 32.66–33.40 ms
+and p95 values of 33.62–47.67 ms. A full route at a sustained 30 fps
+remains open.
+
+The depth-seed audit can now reach the reflection draws with proven
+unobservable queries. It stopped after 0–16 eligible draws in the
+sample because the next material used a pool binding without an
+attachment-alias proof. The audit did not issue a depth prepass and
+restored the diagnostic settings.
+
+Near the treehouse, ten 60.517 slow receipts stalled the replay worker
+for 5.86–8.74 ms at queue 5 node 5. Its event was pending on the earlier
+queue 1 node 3 command buffer. Node 22 used 0.116–0.141 ms CPU in these
+captures. Replaying exact event waits in Metal queue order brought the
+two 300-frame p95s from 47.12–48.35 ms to 35.28–37.22 ms. Both active
+windows reported zero on-screen drops, against seven per baseline
+window. The restored p95s were 41.05–43.80 ms. The local queue candidate
+gives runnable queues precedence and forwards an exact pending wait
+when the replay worker would otherwise sleep.
+
+At the same 30 fps cap, the independent 60.517 engine was still running
+the guest's original fixed division at `main+0x6e6cc4`. The retained
+framework included the state page for render scale, and the host logged
+whole-vsync steps, but the guest never consumed a host step. The retained
+framework builder now checks the v131072 ratio function and installs the
+existing upstream ratio body against its 60 Hz state page. The 80-byte
+guest text change uses the same build ID, state page and render scale.
+Seven native ARM64 checks covered disabled and startup fallback, 30 fps
+and late-frame steps, both guest base rates and unit selection.
+60.518 installed from a 3,888,716-byte signed delta. The iPad stayed on
+16.1, the existing 10:30 village save opened at 960×540, and the save
+digest and three game-image identities matched. On the first 1,800-frame
+window spanning loading, the game clock advanced 65.82 seconds in 69.85
+wall seconds. In the next 1,800 frames entirely in the village, including
+movement and camera input, it advanced 64.25 seconds in 64.28 wall
+seconds. The application stayed live during the route segment, and the
+camera and walking responded. Heavy views still missed the 30 fps frame
+budget.
+
+60.519 retained the corrected game clock and exercised the idle-only
+queue path on the same iPad and save. During two warm 1,800-frame
+windows, the game clock advanced 75.27 and 74.63 seconds in 75.27 and
+74.65 wall seconds. A walk through the main path, creek approach and
+treehouse side remained controllable. In one moving window the ratio
+fell to 0.987 as frames ran long. The original save digest matched.
+In the stationary start, three windows ending at frames 2400–3000 had
+frame p50 of 39.94–40.31 ms and p95 of 43.14–43.95 ms, with 21–35 drops
+per 300 presented frames. Four slow receipts spent 22.07–22.50 ms waiting
+for publication and 6.32–6.68 ms in the following fence wait. Node 22
+itself took 0.23–0.28 ms CPU, and node 31 took 8.56–9.45 ms CPU.
+A stage-scoped render ordering trial at the same position reduced
+GPU p50 from 36.44 to 35.95 ms, relative to 36.20 ms after restoring
+the control. Frame p95 rose from 45.82 to 47.48 ms versus 45.62 ms
+after restoration. A later matched trial near the treehouse compared
+idle-only forwarding, the control, and idle-only again. Frame p50 was
+39.59, 40.76, and 39.80 ms, with p95 at 52.73, 52.38, and 51.24 ms.
+Both options were restored to the normal settings. Stable 30 fps is
+still open.
+
+60.520 tested a depth seed for independently verified opaque runs in
+the reflection pass. The proof identified runs of 83 eligible draws
+and 60 of 63 eligible draws. The control, depth seed, and restored runs
+each covered 600 frames at the same village position. Frame p50 was
+43.33, 46.03, and 44.34 ms, while GPU p50 was 37.28, 38.65, and 37.70 ms.
+The added geometry cost more than the saved fragment work. The trial
+settings were reset and its source changes were removed. The game
+clock in the installed build advanced 77.28 seconds over 77.34 wall
+seconds in a later sample. The original save digest still matched.
+At the same position, the exact MetalFX spatial replacement ran with
+the 960×540 input and 1280×720 output. Over 600 frames per arm, the
+control, replacement, and restored frame p50s were 43.41, 42.72, and
+43.42 ms. The p95s were 47.70, 47.13, and 47.17 ms. The GPU p50s were
+37.64, 37.02, and 37.71 ms. The replacement was disabled after the
+comparison. The main scene still exceeded the 30 fps budget.
+With both trial paths off, a later movement check covered the village
+road, creek bank, and treehouse side with camera input. The moving
+window advanced 76.42 game seconds over 76.98 wall seconds. Screens
+along the route showed 22–26 fps. The original save digest and the
+running process matched at the end of the check.
+
+Twelve queue receipts from the 60.520 treehouse view measured node 31
+at 14.45 ms median CPU time, including 4.66 ms for resource declarations
+and 37,882 declared uses. Node 22 was 0.45 ms median. In six matched
+GPU captures, node 31 used 15.38 ms median of sampled GPU work. Three
+color readbacks took 4.04–4.81 ms on the CPU and delayed the next
+geometry pass by 1.51–1.67 ms. The other three had no color readback.
+At the same view, the broad texture path declared about 5,800 textures
+per encoder for several fragment programs. The local renderer now
+matches the library and reflection of seven additional programs whose
+ordinary and integer-output entries use the known storage-3 material
+rows. It also applies the row-selection proof to two more existing
+entries. A failed proof retains the normal texture declarations.
+60.521 installed from a 3,889,296-byte program delta on iPadOS 16.1.
+The original 10:30 save and all three ROMFS identities matched. Every
+new proof ran during the village check, including 1,014 of 1,024
+attempts for `489886478ebd2d3b`, 5,086 of 5,120 for `a1c546f8e6814bda`
+and 2,048 of 2,048 for `b80b9104de0a3073`. The later creek-side sample
+had a median of 211 node-31 draws, 13,656 resource uses and 5.65 ms CPU
+time. The preceding heavy view had 864 median draws, so these receipt
+totals describe different workloads. The window ending at frame 4500
+had 33.15 ms frame p50, 46.11 ms p95, and five on-screen drops. The
+30 fps full-village target remains open.
+
+Seven slow receipts at the creek-side view put the replay worker's
+largest gap at queue 5 node 5, pending the event written by queue 1
+node 3. These gaps were 5.88–8.17 ms. Three of the seven node 3
+receipts also spent 7.98–9.49 ms preparing descriptor tables. At the
+same view, ordinary handling, same-queue forwarding, and restoration
+gave frame p95 of 46.70, 39.56, and 47.13 ms over 600 frames per arm.
+The two forwarding windows recorded no on-screen drops, while the
+control and restored windows recorded 8/16 and 10/10 respectively.
+The experimental switch was restored after the comparison. The local
+candidate limits forwarding to exact signals after a densely drawn
+128×128 cube-face pass. The GPU completion callback publishes the
+guest event. The final warm game
+clock on 60.521 advanced 64.18 seconds in 64.17 wall seconds and the
+original save digest matched.
+
+60.522 installed from a 3,889,752-byte program delta and loaded the
+same slot. Its reflection policy forwarded the identified queue 5
+node 5 wait in all eight initial activation reports. At the village
+entrance the 600-frame windows measured p95 of 43.86, 46.82, and
+46.89 ms in the control, forwarding, and restored arms. The first
+control started before thermal state 2. At thermal state 2 the GPU
+p50 was 37.25 ms in both the active and restored arms. The village
+entrance still exceeds the 30 fps budget with the scoped wait removed.
+At a second creek-side view on 60.522, the corresponding p95 values
+were 44.56, 45.27, and 45.05 ms. A separate run at that same position
+with all exact same-queue waits forwarded reached 42.62 ms p95, with
+44.78 ms after restoring the control. The diagnostic options were
+restored. The final clock advanced 65.78 game seconds in 65.75 wall
+seconds. No GPU faults appeared in the movement and comparison logs.
+
+Six joined 60.522 captures at the creek-side rock measured queue 1
+node 31 at 6.10 ms median CPU and 10.78 ms of sampled GPU work. The
+197-draw cube face in node 3 took 5.49 ms, including 5.32 ms of fragment
+work. Three physical captures measured 2.55, 2.18, and 1.14 ms of GPU
+idle time before node 31. The commits arrived 2.26, 1.91, and 1.05 ms
+after the previous measured buffer ended. At those positions the three
+prefix render passes contained 20 to 22 draws, so the early submission
+check for exactly 49 draws did not fire.
+
+60.523 installed with the original save digest and all three ROMFS
+identities matching. Its descriptor patch walks the exact owner journal
+for up to five additional retry rounds when they require at most 96
+additional lookups in total. Dirty-write retries retain the earlier
+bound. The pass dump also identifies barriers and target binds that end
+a render encoder. The 60.524 candidate keeps the checked early-submit
+guards and uses the 540p boundary opened by the known village mesh,
+independently of the number of preceding draws. Its iPadOS 16.1 build
+and signature were verified locally.
+
+60.524 installed as a program-only delta. The original save digest and
+all three ROMFS identities matched again. At the road checkpoint,
+five joined captures committed the prefix 0.57–0.94 ms after node 31
+became runnable. Each prefix contained 34–38 draws. The observed GPU
+gaps before that node were 0.01–0.26 ms. This checkpoint had more draws
+than the earlier creek captures. Node 31 still took 15.07 ms median GPU
+time, and one 185-draw reflection pass took 5.68 ms. The heavy road
+windows measured 41.48–46.97 ms frame medians and 35.01–37.36 ms GPU
+medians. The warm game clock advanced 77.77 seconds in 77.86 wall
+seconds. The controller circuit went from Saria down the road, across
+the creek, past the treehouse, and back to Saria, where her dialogue
+opened. The process stayed live and the save digest still matched.
+Visible frame rates were 22–28 fps during the circuit.
+Two road frames also recorded 107 fragment/texture barriers that ended
+an active render encoder. Only four led immediately to the same observed
+attachment set. Eighteen identical target rebinds ended an encoder, and
+ten were followed by the same attachment set.
+At the return to Saria, the 600-frame exact queue event forwarding
+comparison measured frame p95 of 49.11 ms active and 49.08 ms after
+restoring the regular path. The GPU medians were 36.02 and 35.51 ms.
+The ordinary queue path was restored and the current save was checked
+again after the circuit.
+
+60.526 added stage-counter samples for the 128×128 reflection face,
+with its color and depth stored across each diagnostic encoder boundary
+and the draw order preserved. On the same 10:30 village save on the
+M2, the unsplit 185-draw face spent 6.12 ms in the fragment stage.
+The separate background triangles measured 0.13–0.17 ms each. The
+heaviest 16-draw group measured 3.74 ms of fragment work. It contained
+the model variants `183428b7ad33a3e4`, `9e0fe6dcac81a741` and
+`d3bcaa28dad87c2b`. The heaviest group on
+the preceding face measured 2.71 ms and used four of the same model
+family's variants. Diagnostic encoder boundaries can change fragment
+work, so these split times locate the expensive groups.
+
+Five model variants each contain 253 equivalent 32-bit address-table
+search loops. The local 60.527 candidate caches the last selected
+row inside its original address range and keeps the existing loads
+and bounds checks. It selects each companion by the digests of its
+reflection, original library and replacement. The five libraries
+compile for iPadOS 16.1 with the original fragment entry interface.
+The GPU captures on 60.526 left the original 10:30 save digest
+unchanged. A warm clock sample in that session advanced 88.32 game
+seconds in 88.26 wall seconds.
+
+On 60.527, all five checked model replacements loaded in the same
+village view. Over 600 frames per arm, the median frame times were
+49.75 ms for the control, 47.85 ms with the cache, and 49.62 ms after
+restoring the ordinary path. GPU medians were 40.10, 38.61 and 40.28 ms.
+The cache was disabled after the comparison. The simulation advanced
+88.72 seconds in 95.73 wall seconds in the window covering these GPU
+captures. In three subsequent warm windows it advanced within 0.1%
+of wall time. The retained whole-vsync payback tops out at 50 ms per
+update, while some gameplay
+updates in this window exceeded that interval. The elapsed gameplay
+clock candidate uses the existing upstream microsecond branch with the
+same 100 ms bound, and retains the render cap and the movie clock.
+
+60.528 installed the elapsed clock on the M2 while retaining iPadOS
+16.1 and the game's 960×540 internal resolution. A direct read of the
+consumed microsecond counter during controller movement measured
+17.49 game seconds in 17.79 wall seconds. Longer in-village windows
+measured 80.83 in 80.83 seconds and 77.63 in 77.73 seconds. The player
+walked from Saria through the shop and village paths, swam across the
+creek, and returned to reopen Saria's dialogue. Movement, camera and
+dialogue controls responded, and water and foliage rendered throughout
+the circuit. The original save digest and the three game-image
+identities matched. Heavy village views still miss the 30 fps budget.
+
+After returning to Saria in 60.528, four samples put queue 1 node 22
+at 0.57–0.75 ms CPU and node 31 at 15.14 ms median CPU and 12.56 ms
+median sampled GPU time. Node 31 spent 3.23–7.48 ms declaring
+resources. Four fragment programs each made about 5,700 explicit
+texture declarations on their broad fallback. The existing exact
+material paths for `27a4ab655dce8200` and `09bdc3e13d9f2461` also
+reported successful CPU reads for roughly nine out of ten attempts.
+The installed material plan did not project the light tables for
+`e2f868a2799ed178` and `74a006f0005b2f7a`. The next candidate declares
+the digest-verified light textures through the ordinary descriptor
+buffer when the writer checks pass. The ordinary full declaration
+remains the fallback.
+
+In three of those four captures the first node-31 commit arrived
+5.41–5.71 ms after the node became runnable, leaving 5.03–5.24 ms
+between the measured end of node 29 and the next GPU start. The
+fourth capture committed at the existing mesh boundary in 1.04 ms.
+The three late captures already had three completed 960×540 render
+passes before compute `93b8cf2a4840b5f2`. The following local change
+uses that dispatch as an earlier boundary for those passes, with
+the original texture contents, draw order, and submission fence.
+
+60.529 installed from a 3,892,279-byte program delta. The installed
+game-image identities and original save digest matched. In the
+starting village view, the checked light records yielded 13–15
+distinct IDs. Seven node-31 receipts with 682–780 draws declared
+8,056–8,517 resources and spent 1.15–1.31 ms declaring residency.
+One 725-draw receipt declared 32,347 and spent 4.72 ms. The descriptor
+trace identified the remaining mixed material and light program's
+argument 43 at 5,795 declarations. Both entries of its installed
+library have the same sampling body and descriptor layout. The
+integer entry bitcasts the final color. The local candidate uses
+the existing light proof for both entries.
+
+At the 60.529 start view, four joined node-31 captures had 10.69 ms
+median CPU and 17.77 ms of GPU passes. The starting camera had more
+draws than the 60.528 return samples. Three warmed frame windows
+ending at 4,200–4,800 had frame p50 of 48.73–49.16 ms and GPU p50 of
+40.91–41.08 ms. The directly measured game clock advanced 16.93
+seconds during 17.26 wall seconds of the movement test. The save
+digest still matched. The GPU still exceeds the 30 fps budget in this view.
+The separately noted truncating reader at `main+0xa682ec` reaches
+the `mc_CountUpEnd` animation when its integer counter reaches the
+target. The literal was read from the original game mapping on the
+M2. The elapsed clock change targets the shared gameplay ratio.
+
+60.530 installed as a program-only delta and loaded the same slot.
+Five captured node-31 submissions committed their first segment
+0.44–0.48 ms after becoming runnable, compared with 0.72–0.93 ms at
+the 60.529 start view. Across ten 60.530 receipts, the median texture
+residency time was 0.09 ms and median resource-use count was 2,272.
+The remaining broad fallback still reached 26,751 uses in one sample.
+The five warmed windows ending at 4,800–6,000 had frame p50 of
+48.76–49.86 ms. Reported command-buffer GPU time p50 was 41.11–41.80
+ms. The frame rate at this view remained below 30 fps. The
+elapsed-time counter advanced 16.97 seconds over
+17.45 wall seconds during direct movement, with an unchanged save
+digest.
+
+The 60.515 and 60.530 captures have the same starting camera and
+about 697 draws per queue-1 node-31 receipt. The median sampled
+GPU activity in that node rose from 14.91 to 18.18 ms. The same
+foliage-color compute entry took 2.22 and 2.80 ms, the upscaler
+took 1.19 and 1.48 ms, and the ambient-light compute took 0.71 and
+0.85 ms. The 60.530 device reported thermal state 2 and 90% tiler
+and renderer utilization while playing. The versions were measured in
+separate sessions. A fixed-camera thermal comparison in one session
+can quantify the thermal contribution.
+
+On 60.530 the same running process stayed at one village camera
+while the game menu was open. It went from thermal state 2 to 0.
+Before pausing, four 300-frame windows had 41.67–42.28 ms frame
+p50, 32.61–32.80 ms GPU p50, and 60–69 missed on-screen intervals.
+After resuming, two complete windows at thermal 0 had 35.49–36.07 ms
+frame p50, 28.10–28.65 ms GPU p50, and four misses each. The next
+window reported thermal state 2 again. The elapsed-time counter had
+advanced 76.14 seconds over 76.13 wall seconds in the preceding warm
+gameplay window.
+
+60.531 tested the optional raw-address directory in ten checked Metal
+programs on the same iPadOS 16.1 device and 960×540 save. The original
+range table remains the fallback. The device loaded all ten companions
+and the village rendered. Four warmed 300-frame windows at the initial
+camera had frame p50 of 47.44–48.36 ms, p95 of 51.45–52.00 ms, and
+reported GPU p50 of 40.13–40.46 ms at thermal state 2. Five joined
+queue-1 node-31 samples had a median of 17.66 ms of sampled GPU work,
+compared with 18.18 ms in the preceding build. The sustained 30 fps
+target remains open. During a separate controller movement check the
+consumed game clock advanced 16.99 seconds over 17.28 wall seconds,
+and the original save digest and game-image identities matched. Warm
+gameplay windows subsequently measured 79.59 in 79.64 wall seconds
+and 80.10 in 80.10 wall seconds.
+
+At the same starting view, a projection-only check of the
+`d47c0bf264c40ee4` draw classified 25,793 of 33,279 triangles as
+fully clipped. Its measured vertex work was only 0.053–0.056 ms.
+The `b1f06157308e3b22` draw spent 0.552–0.558 ms in vertices,
+and the corresponding check classified 1,383 of 7,170 triangles
+as fully clipped. These counts came from captured geometry and
+camera data at the same angle. The separate Metal prototype did
+not enter the device renderer because the measured vertex costs
+do not justify another encoder for this work.
+
+The 60.531 snapshot-lock comparison kept the same village view and
+thermal state 2. The controller collected 600 presented frames per arm.
+Moving the command snapshots off the replay lock changed measured
+snapshot waits from approximately 1.0 ms/frame to zero. Frame p50
+was 44.68 ms in the control, 44.60 ms with parallel snapshots and
+44.61 ms after restoring the original route. The device used a
+three-image swapchain, so the next candidate can use the first
+present that replaces the reacquired image as the sync's exact
+completion target once the image's own read has finished.
+
+60.532 tested this exact successor sync on the same game process and
+original 10:30 Kokiri save. It took the candidate path at least 600
+times. The 300-frame window medians were 39.96 and 41.77 ms before,
+42.28 and 42.19 ms with the candidate, and 41.07 and 41.15 ms after
+switching it off. The first control window spanned the transition out
+of nominal thermal state. The later control and both candidate
+windows ended in thermal state 2. The candidate was disabled on the
+device and removed from the next build's source.
+
+Three matched normal-replay captures at 960×540 put queue 1 node 22
+at 0.31–0.35 ms of CPU encoding and 0.23 ms of GPU work. Node 31 had
+16.19–16.34 ms of measured GPU passes. Node 3's reflection work
+varied by frame and reached 5.45 ms in the captures. The present
+blit itself took 0.31–0.33 ms over the last twelve sampled tickets.
+The gameplay clock advanced 71.98 seconds in 71.97 wall seconds.
+The original save and three game-image fingerprints matched. The
+stable 30 fps target is still open.
+
+The 60.532 physical-commit log omitted final Metal buffers for 10, 14,
+and 11 of the 37 replay nodes in three sampled frames. The queued game
+thread advanced the renderer frame at present while the replay worker
+was still processing earlier jobs. That could also change the frame
+used to match the two foliage draws. The 60.533 build keeps the
+renderer frame under the replay worker's ownership in queued mode.
+The guest present counter is shared atomically with submission threads.
+In the complete neighboring segments that could already be joined,
+the node 31 foliage color readback blocked replay for 6.04 and 6.55 ms,
+with 1.97 and 2.06 ms between neighboring sampled GPU segments. The
+regular commit log did not include the command buffers committed by
+the mesh-readback paths themselves.
+
+On the M2, 60.533 attributed all 37 final command buffers to the
+correct frame in each of six joined village captures. All six had
+zero color readback wait in node 31. The same node still took a median
+of 15.92 ms of GPU work, and the hot 300-frame medians were 42.40–43.06 ms.
+Two heavy queue-1 node-3 receipts encoded 288 and 298 draws, spent
+4.44 and 5.06 ms on the CPU, and left 4.62 and 5.26 ms before the next
+GPU work in the matched timeline. Their 128×128 reflection faces
+accounted for 182 and 199 of those draws. The next candidate submits
+one segment from a long reflection face when the GPU has no earlier
+work and the visibility result is unused. It keeps the original
+attachments, draw order and guest fence.
+
+The same candidate opens a new descriptor-ownership epoch whenever
+an explicit mesh readback starts a new Metal command buffer. A host
+fixture reproduced the missing retain on a reused table after the
+old checkpoint path and verified that the next buffer now holds it.
+
+60.534 installed a 3,894,350-byte renderer delta on iPadOS 16.1.
+The same 960×540 village save produced six matched frames with all
+37 logical submissions identified. The four node-3 captures with at
+least 265 draws started their first split command 1.20–1.57 ms after
+the preceding buffer finished. Two similarly heavy 60.533 captures
+had gaps of 4.62 and 5.26 ms. The runs had different thermal states.
+Node 12's newly timed mesh-record readback had only 0.001–0.003 ms
+of GPU work and waited 1.54–2.26 ms from commit to GPU start. Node 22
+took 0.26–0.32 ms of CPU encoding. Node 31 still had 15.03 ms of
+GPU work at the median and zero color readback across all six captures.
+
+Six 300-frame village windows at nominal thermal state had frame p50
+of 38.49–38.97 ms, p95 of 42.67–44.82 ms, and 7–18 late on-screen
+intervals. During a controller movement check the game's consumed
+clock advanced 17.07 seconds in 17.14 wall seconds. A warm 69-second
+sample reported 1.000 of wall time. The controls moved the player
+away from Saria, and the original save digest matched after the check.
+Stable 30 fps at the starting village view is still open.
+
+The original address-fault attribution is recorded on the iOS 16/17
+compatibility branch at `117bfe2bc`. At 960×540, 60.235 isolated draw
+142345, which matched operation 3 of the original 1440×810 p64:
+task `a5288d0a6c4971fd`, mesh `3439aaa071d868ae`, fragment
+`bd09ab5fc4fd7680`, 12 groups from zero. In 60.236 the isolated depth
+clear of texture 21027 completed. Draw 151049, mesh `3500af98dd8372cb`
+with fragment `4757b5b373a5406e`, was the faulting operation from the
+old p112. The separate `066f5daf12e43c71` draw also faulted.
+
+In the 60.233 foreground RGB capture, the initial bright pixels came
+from the full-screen fragment `943d8c0ece545cc8` in pass 52250. Some
+survived the opaque pass because the native depth mesh and compute
+color mesh disagreed on coverage. Matching their replay paths restored
+the foliage cover. A subsequent sky marker showed another surviving
+sky-edge case; 60.237 restored early tests for the eligible opaque
+fragments and eliminated that bright foreground region before bloom.
+
 The TonTon compatibility framework builder includes the 60.500 renderer
 sources, texture layout, and iPadOS memory profile. For a local 1.1.1
 (v131072) framework using `b-70fa6008c58d`, run the builder with

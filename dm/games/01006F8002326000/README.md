@@ -4,6 +4,11 @@ Update 3.0.3 (v2228224) over the base game, with the Happy Home Paradise add-on 
 
 On the Mac: a new game through Tom Nook's counter (name entry on the game's own keyboard, birthday, look, hemisphere, island choice), the in-flight movie with its sound, the island's creation and the arrival (Timmy's welcome, the player at the dock under control); no red line but the ones below. 1.85 GB resident and 1.15 GB of Metal allocations at the dock.
 
+Gamebox 60.172 on the A10X iPad running iPadOS 17.7.11 drew the airport
+counter and both characters. The name and dialogue glyphs were missing or
+corrupted before and after a confirm input. The island arrival remains
+unverified on this device.
+
 ## 60 fps
 
 Park advances many systems once per rendered frame. On 3.0.3, model animation defaults to one animation frame per update (`main+0x374f700`), dialogue has its own rates (`main+0x1afcc1c` and following), and the autosave icon counts 60 updates (`main+0x2e0bbb8`). Player movement and other systems also use per-update amounts in RomFS. Forcing every present onto one refresh by itself changes the speed of these systems. tmouh's SpeedFix v1.4.6 rescales the code and parameter data for 60 updates a second, with timing measurements for movement, dialogue, fishing and other actions. [SpeedFix source](https://github.com/tmouh/acnh-60fps/tree/bf46149834d8aac38052af17ca5431a15714a2ea), [timing measurements](https://github.com/tmouh/acnh-60fps/blob/bf46149834d8aac38052af17ca5431a15714a2ea/docs/measured.md).

@@ -738,6 +738,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** a draw whose vertex shader writes the layer opens a layered pass (`g_rp_layered` in `draw`, `g_pass.layered` in `rp_begin_ex`): the pass gets every layer the attachments have from their attached one on (3D textures: depth planes), and it is split when the next draw's shader differs. `DM_NVN_PASSDUMP` prints `L … layered pass: n layers`.
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md): the 3D scene came out black once the opening reached Lumiose. The game builds its 32×32×32 colour grading LUT with `b29f08619f379a83`, one instance per depth plane, each writing its plane through `render_target_array_index`, and tone-maps the frame through that LUT.
 
+On older Metal GPUs, `export_layered_sources.py` can preserve vertex
+attributes used for position or varyings when the proof shows that the
+selected layer depends only on instance state and read-only uniforms.
+Attributes and vertex IDs in the layer expression still fail the proof.
+The 15 layered companions in the iPadOS 16.1 Emiya Family package compile
+through that path. A10X gameplay remains open.
+
 ### Passes into other layers of one texture level run as one layered pass
 
 - **Symptom:** a frame-time spike every few frames (the Metal HUD's frame-time line jumps by several ms at a regular interval) while the scene stands still; `DM_NVN_GPUPROF` over consecutive frames shows the slow frame with about 130 more render passes, each one draw into a 64x64 to 8x8 face of a cube or array level, and the next pass starting late.
@@ -3424,6 +3431,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** exact-library-hash-bound raster metadata identifies depth-writing fragments. Reject their invalid depth-less predictions before calling Metal, retaining all valid depth/stencil variants. A hash-bound supplemental dual-source entry preserves the original fragment arithmetic and argument layout while exposing the secondary blend ABI. Keep the original MRT entry for ordinary draws, split passes when switching modes, preserve clears on other logical targets and reject tile-fetch merging for dual-source draws. The pipeline-cache ABI advances to `pso8`. An unwritten secondary source uses the same zero convention as the modern renderer; blending remains enabled.
 - **Checks:** `t_legacy_pipeline` executes 135 GPU checks: all four SRC1 factors against explicit references, MRT/dual-source transitions in separate and shared submissions, preserved clears, and an invalid/valid/invalid depth-format sequence. The actual failing NFS fragment also passes that sequence. Export tests cover native-entry preservation and exact source/library identity. These M4 tests establish resource semantics, not A10X gameplay.
 - **Found on:** [Arceus](../../dm/games/01001F5010DFA000/README.md), [Pokken](../../dm/games/0100B3F000BE2000/README.md), and [Need for Speed](../../dm/games/010029B0118E8000/README.md). Game-specific delivery and remaining failures are recorded in those notes.
+
+### Rejected classic compute arguments still reached dispatch
+
+- **Symptom:** `private argument encoding failed: unregistered buffer token` precedes a host null dereference in classic Metal compute dispatch.
+- **Cause:** the classic compute replay ignored the encoder's failure and entered Metal with an incomplete argument buffer.
+- **Fix:** Tier 1 storage binding passes the resolved Metal buffer and byte offset to the argument encoder. Other argument kinds keep their existing lookup. The classic replay ends the compute encoder and returns when any binding fails.
+- **Check:** the classic border and argument test writes through a storage binding after its synthetic token cannot be resolved. Metal validation verifies the original buffer and the intended 256-byte offset. The device path remains unverified.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) on A10X. The origin of the rejected storage token remains open.
 
 The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 

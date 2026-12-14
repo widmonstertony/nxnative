@@ -21,6 +21,27 @@ On the Mac: the disclaimer, `TYPE-MOON PRESENTS`, the prologue's narration and i
 - **What it calls:** the GL functions Fate/hollow ataraxia REMASTERED needed are the ones here too, and the layer has them: `glValidateProgram` right after every `glLinkProgram`, `glLineWidth(1)`, `glClearTexImage` to clear a new texture, and the `EXT_framebuffer_object` names its loader asks for ([GL extension names of core functions](../../../docs/reference/rendering.md#gl-extension-names-of-core-functions)). No red line and no crash came from any of them.
 - **What it draws:** 39 draws a frame in the dialogue scene (two passes: the scene, then the UI), 10 pipelines by the resume question and 19 by the prologue's first scene; the frame is the 1920x1080 window surface, presented through the layer's bilinear pass.
 
+### Classic iPad renderer
+
+On the A10X iPad running iPadOS 17.7.11, Gamebox 60.172 reached a
+null call at guest `main+0x3ee158`. The guest's relocation identifies
+`g_nngllClearTexImage`. The classic OpenGL export table lacked the entry.
+The classic and modern backends now share the same clear implementation
+and use their existing ordered texture uploads.
+
+The 60.173 program-only update installed with the existing ROMFS intact.
+The independent classic renderer loaded all 61 table entries and reached
+another null call at guest `main+0x5fb92c`: `g_nngllValidateProgram`.
+The next build adds program validation using the classic backend's
+linked program and sampler slots, one-pixel line width, and the
+vertex texture-unit limit queried by the title. Build 60.174 reached the
+Chinese prologue and advanced dialogue at 56–60 fps. The 1920×1080 drawable still displayed its 1280×720 scene in
+the lower left. The title called `vi::SetLayerCrop(0, 360, 1280, 720)`;
+the compatibility OpenGL swap ignored it. Build 60.175 applies the
+VI rectangle in the GL surface's bottom-up coordinates before present.
+On the same A10X it displayed the full-width prologue at 60 fps and
+advanced the existing dialogue with A. The installed ROMFS matched.
+
 ## Shaders
 
 - **Current:** every shader is GLSL the game compiles at run time; no game file holds one, so the NSP script captures them on the Mac (`DM_GL_CAPTURE` at `<id>_build/extract/<version>/gl_capture` until every file in [`gl_capture.tsv`](gl_capture.tsv) is there) and `gl_shaders.py` translates them into `shader/gl/gl_shaders.metallib` and its table, which the host looks each shader up by (the hash of its text). 61 sources (8 vertex) translate with no failure.
