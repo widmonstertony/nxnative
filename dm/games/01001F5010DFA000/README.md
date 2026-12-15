@@ -39,7 +39,8 @@ Resolved ([GitHub issue #712](https://github.com/seedds/nxnative/issues/712)): r
 ## Frame rate
 
 - The game sets NVN present interval 2 at `main+0x2aa27a8` in 1.1.1. Its frame clock selects the 33.33 ms row of the duration table through `main+0x2783048`. The base 1.0.0 selects the same duration through `main+0x2746238`. Several systems advance by a fixed amount per update. The bait lifetime (`main+0x1cb9b6c`), dialogue printer (`main+0x2b315e8`) and demo timeline (`main+0x1458300`) all have such counters in 1.1.1. Native 60 fps needs corrections for these paths as well as the shorter clock step. [LZ&A Recomp timing research](https://github.com/MrWifi1143/LZA-Recomp/blob/LegendsA/runtime/hle/fps60.c)
-- `DM_FRAMEGEN=1` in a Mac window uses the shared NVN frame generator. The game draws and updates at 30 fps. The host inserts a picture between game frames on the 60 Hz display link. On an Apple M6 Mac mini (macOS 27.2.1, 2026-12-03), the display-link trace counted 2,400 presents in 2,400 refreshes at the language screen, compared with 300 presents in 599 refreshes in the stock run. Median game frame time was 33.33 ms in both runs. Generation cost 1.7–2.6 ms median GPU time per generated picture at 1280×720. Field gameplay and iOS with frame generation are unchecked. [Frame generation between held presents](../../../docs/reference/frame-rate.md#frame-generation-between-held-presents)
+- `DM_FRAMEGEN=1` in a Mac window uses the shared NVN frame generator. The game draws and updates at 30 fps. The host inserts a picture between game frames on the 60 Hz display link. On an Apple M6 Mac mini (macOS 27.2.1, 2026-12-03), the display-link trace counted 2,400 presents in 2,400 refreshes at the language screen, compared with 300 presents in 599 refreshes in the stock run. Median game frame time was 33.33 ms in both runs. Generation cost 1.7–2.6 ms median GPU time per generated picture at 1280×720. That run did not check field gameplay or iOS. [Frame generation between held presents](../../../docs/reference/frame-rate.md#frame-generation-between-held-presents)
+- Mac field check (M5 Max, v1.1.1): five rapid camera recenter actions in Jubilife Village at 1920×1080 with spatial MetalFX to 3472×1953. The first two complete confidence reports after switching to fullscreen recorded 6 and 4 held pairs per 300. A lower rejection threshold could stall the entire pan when an NPC crossed the foreground. Some window edges still shimmer on fast turns. These counters measure interpolation decisions, not distinct frames shown. Outdoor battles and iOS were not checked.
 
 ## Files and shaders
 
@@ -54,6 +55,7 @@ Resolved ([GitHub issue #712](https://github.com/seedds/nxnative/issues/712)): r
 
 ## Found on this game
 
+- [Pan interpolation across moving foreground edges](../../../docs/reference/frame-rate.md#pan-interpolation-across-moving-foreground-edges) covers the Mac recenter artifacts and partial-occlusion test.
 - [TonTon mouse capture lifecycle](../../../docs/reference/services.md#tonton-confines-the-mouse-in-touch-mode): click the game for mouse camera control. Window switches, Escape and F8 release it.
 
 General changes first needed here; each applies to every game:

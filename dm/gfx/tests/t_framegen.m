@@ -161,14 +161,14 @@ static void sb_pixel(float ox, int x, int y, uint8_t *px) {
     px[0] = (uint8_t)fminf(255, r * 255 + 0.5f); px[1] = (uint8_t)fminf(255, g * 255 + 0.5f); px[2] = (uint8_t)fminf(255, b * 255 + 0.5f); px[3] = 255;
 }
 static uint8_t *sb_image(float ox) { uint8_t *p = malloc((size_t)g_sw * g_sh * 4); for (int y = 0; y < g_sh; y++) for (int x = 0; x < g_sw; x++) sb_pixel(ox, x, y, p + 4 * ((size_t)y * g_sw + x)); return p; }
-static tex_t sb_tex(float ox, int i) {
-    uint8_t *p = sb_image(ox);
+static tex_t sb_upload(uint8_t *p, int i) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)g_sw height:(NSUInteger)g_sh mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead; id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
     [mt replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)g_sw, (NSUInteger)g_sh) mipmapLevel:0 withBytes:p bytesPerRow:(NSUInteger)g_sw * 4]; free(p);
     tex_t t = {.magic=MAGIC('T','E','X',0), .serial=95001+(uint64_t)i}; t.d.width = (uint32_t)g_sw; t.d.height = (uint32_t)g_sh; t.d.depth = t.d.levels = t.d.samples = 1;
     t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8; serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
 }
+static tex_t sb_tex(float ox, int i) { return sb_upload(sb_image(ox), i); }
 static uint8_t *sb_read(id<MTLTexture> t) {
     size_t nb = (size_t)g_sw * g_sh * 4;
     id<MTLBuffer> out = readback_buffer(nb);
@@ -181,7 +181,12 @@ static double sb_luma(const uint8_t *p, int x, int y) {
     size_t o = 4 * ((size_t)y * g_sw + x);
     return (0.299 * p[o] + 0.587 * p[o + 1] + 0.114 * p[o + 2]) / 255.0;
 }
-static int stab_case(void) {
+static int stab_case(int check_pan) {
+    if (check_pan) {
+        setenv("STAB_SIZE", "1920x1080", 1);
+        setenv("STAB_SHEAR", "1", 1);
+        setenv("STAB_SPEEDS", "24,144", 1);
+    }
     const char *se = getenv("STAB_SIZE"); if (se) sscanf(se, "%dx%d", &g_sw, &g_sh);
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
@@ -233,6 +238,44 @@ static int stab_case(void) {
         }
         free(last);
         for (int a = 1; a < ngpu; a++) { double x = gpus[a]; int b = a - 1; while (b >= 0 && gpus[b] > x) { gpus[b + 1] = gpus[b]; b--; } gpus[b + 1] = x; }
+        if (check_pan) {
+            CHECK("pan produced all midpoints", n == 11 && nf == 10);
+            CHECK("pan background tracks the midpoint", n && es / n < (run ? 0.009 : 0.0022));
+            CHECK("pan foreground edges", n && eo / n < (run ? 0.075 : 0.042) && ea / n < 0.023);
+            CHECK("pan still HUD", n && nf && eh / n < 0.001 && fl / nf < 0.001);
+            CHECK("pan interpolates instead of repeating", n && eheld / n < 0.04);
+            // A new foreground covers the left third of a pan. The rest
+            // must still advance to the midpoint, even at high camera speed.
+            float next = off + sp[run];
+            g_sb_obj = obj;
+            uint8_t *partial = sb_image(next), *incoming = sb_image(next + g_sw * 3);
+            for (int y = 0; y < g_sh; ++y) {
+                size_t o = (size_t)y * g_sw * 4;
+                memcpy(partial + o, incoming + o, (g_sw / 3) * 4);
+            }
+            free(incoming);
+            tex_t covered = sb_upload(partial, run * 100 + 16);
+            present_enqueue(&covered, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied();
+            int slot = last_slot();
+            uint8_t *out = g_snap[slot].gen_ok ? sb_read(g_snap[slot].gen) : NULL;
+            uint8_t *ideal = sb_image((off + next) * 0.5f);
+            double err = 0; long samples = 0;
+            if (out) for (int y = 100; y < g_sh - 180; ++y) for (int x = g_sw / 2; x < g_sw - 180; ++x) {
+                err += fabs(sb_luma(out, x, y) - sb_luma(ideal, x, y)); samples++;
+            }
+            printf("visible pan error with partial occlusion: %.4f\n", samples ? err / samples : 1.0);
+            CHECK("partial occlusion keeps the visible pan moving", samples && err / samples < 0.015);
+            free(out); free(ideal);
+            // Jump beyond the entire viewport. No intermediate view can be inferred.
+            g_sb_obj = obj;
+            uint8_t *before = sb_read(g_snap[slot].tex);
+            tex_t cut = sb_tex(next - g_sw * 3, run * 100 + 17);
+            present_enqueue(&cut, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied();
+            int k = last_slot();
+            uint8_t *mid = g_snap[k].gen_ok ? sb_read(g_snap[k].gen) : NULL;
+            CHECK("unmatchable cut holds one intact frame", mid && !memcmp(before, mid, (size_t)g_sw * g_sh * 4));
+            free(before); free(mid);
+        }
         double gpu_p50 = ngpu ? gpus[ngpu / 2] : 0;
         double psnr = mse_sum > 0 ? 10.0 * log10(1.0 / (mse_sum / n)) : 99.0;
         double sharp = sharp_i > 0 ? sharp_g / sharp_i : 0;
@@ -240,7 +283,9 @@ static int stab_case(void) {
                g_sw, g_sh, sb_shear() ? " shear" : "", sp[run], psnr, sharp, es / n, eh / n, nf ? fl / nf : 0, ep / n, eo / n, ea / n, 100 * eheld / n, gpu_p50);
         g_fg_warm = 0;
     }
-    mtl_drain(); return 0;
+    mtl_drain();
+    if (check_pan) printf("frame generation pan: %d checks, %d failed\n", checks, failed);
+    return failed != 0;
 }
 
 static int bench_case(void) {
@@ -265,7 +310,8 @@ static int bench_case(void) {
 
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
-    if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
+    if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case(0);
+    if (argc > 1 && !strcmp(argv[1], "pan")) return stab_case(1);
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();
     alarm(90); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);

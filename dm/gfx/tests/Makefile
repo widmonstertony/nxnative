@@ -566,6 +566,7 @@ t_framegen: $(OBJ_DIR)/t/t_framegen.m.o $(MTL_T_NOHLE_OBJ)
 check_t_framegen: t_framegen
 	MTL_DEBUG_LAYER=1 ./t_framegen
 	MTL_DEBUG_LAYER=1 ./t_framegen size
+	MTL_DEBUG_LAYER=1 ./t_framegen pan
 .PHONY: check_t_present_snap
 check_t_present_snap: t_present_snap
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend

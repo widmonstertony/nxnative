@@ -19,6 +19,9 @@ static int fg_on(void) {
         v = 0;
     } else if (v) {
         MLOG("frame generation (DM_FRAMEGEN=1): synthesizes a halfway frame between each two 30 fps presents on the display link");
+#if TARGET_OS_OSX
+        MLOG("frame generation: camera pan reprojection and occlusion checks enabled");
+#endif
     }
     return g_fg_mode = v;
 }
@@ -260,11 +263,30 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
     int top = 0;
     while (top + 1 < FGW_LEVELS && g_fgw_lw[top + 1] >= 12 && g_fgw_lh[top + 1] >= 8) top++;
     int r_top = (int)MIN(4, MAX((int)g_fgw_lw[top] / 4, 2));
+    // A fast camera recenter can move scenery many tiles behind the player.
+    // On Mac search further, then validate projected matches in the pick pass.
+    // A zero radius retains the original path on other platforms.
+    int pan_patch = 0;
+#if TARGET_OS_OSX
+    pan_patch = 3;
+    if (top >= 4) r_top = 6;
+#endif
     fgw_params *pp = g_fgw_params[k].contents;
-    for (int l = top; l >= 0; l--) {
-        pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = l == top ? 0.025f : 0.005f, .gx = 0, .gy = 0};
+    // This ring slot is free again. Sample its completed confidence pass
+    // without waiting on a GPU readback or changing the display cadence.
+    if (pan_patch && pp[6].patch && pp[6].coarse > 0) {
+        static unsigned count, rejected;
+        float n = (float)g_fgw_lw[0] * g_fgw_lh[0];
+        if (pp[6].coarse > 0.05f * n && pp[6].R > 0.45f * pp[6].coarse) rejected++;
+        if (++count == 300) {
+            MLOG("frame generation: %u of 300 textured pairs held for low motion confidence", rejected);
+            count = rejected = 0;
+        }
     }
-    pp[6] = (fgw_params){.R = 0, .coarse = 0, .patch = 0, .sub = 30, .lambda = 0.6f, .zbias = 1.2f, .gx = 0, .gy = 0};
+    for (int l = top; l >= 0; l--) {
+        pp[l] = (fgw_params){.R = l == top ? r_top : 1, .coarse = l != top, .patch = 1, .sub = l == 0, .lambda = 0.02f, .zbias = l == top ? 0.025f : (pan_patch ? 0.001f : 0.005f), .gx = 0, .gy = 0};
+    }
+    pp[6] = (fgw_params){.R = 0, .coarse = 0, .patch = pan_patch, .sub = 30, .lambda = 0.6f, .zbias = 1.2f, .gx = 0, .gy = 0};
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
     if (!timed && g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }

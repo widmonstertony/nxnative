@@ -1600,6 +1600,14 @@ running counter before reuse. See the [iPadOS 16.1 device trace](../../dm/games/
 - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_framegen` (pacing, halfway moving square, still HUD, drop pause, non-blocking allocator and snapshot ring, crops and downscaling, sRGB `RGBA8Unorm_sRGB` / `BGRA8Unorm_sRGB` 1:1 + `fg_scale` transfer-function and SDR/MetalFX/HDR presentation coverage, `RGB10A2Unorm → RGBA8Unorm_sRGB` transition, unsupported-format `[RED]` logging, 5-level periodic tilted stairs under rotation (#3904), plus `stab` synthetic quality/sharpness/HUD and `bench` sustained GPU benchmarks: 4.85 ms p50 at 1920×1080 and 5.12 ms p50 at 2560×1440 on an Apple M4 Pro).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game); sRGB swapchain support on [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md#found-on-this-game) ([issue #3622](https://github.com/seedds/nxnative/issues/3622)).
 
+### Pan interpolation across moving foreground edges
+
+- **Symptom:** rapid camera motion fragments rooflines, trees and character outlines on alternating frames. Rejecting an entire pair when only part of the view changes makes the pan stutter.
+- **Cause:** the flow field lives in the newer picture. Sampling at the output pixel misses the matching vector by half its displacement. Parallax exposes different surfaces in the two images, and repeated textures can produce a low matching error for the wrong surface.
+- **Fix:** the Mac NVN frame generator tests candidate vectors at projected positions with five RGB samples each. It also estimates the background along the pan, preserves a slower foreground and uses earlier history to check disocclusions. A partial occlusion leaves visible regions moving. Hold the previous picture for one tick only when textured blocks cover over 5% of the image and over 45% of those blocks still disagree. Game timing, display mode and the opt-in setting are unchanged.
+- **Check:** `make -C dm/gfx/tests GAME=01001F5010DFA000 check_t_framegen` includes a 1080p pan with parallax, static HUD, moving foreground, partial occlusion and abrupt cuts. The rotating staircase case checks for accidental holds on repeated textures.
+- **Found on:** [Pokémon Legends: Arceus](../../dm/games/01001F5010DFA000/README.md#found-on-this-game)
+
 ### Acquire-wait telemetry measures elapsed pacing time
 
 - **Symptom:** `DM_NVN_TSV` and `DM_SLOWFRAME=1` report zero `@wait_ms` when acquire blocks on a display-link tick, or report the planned fallback delay instead of the elapsed wait.

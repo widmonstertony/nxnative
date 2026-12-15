@@ -132,6 +132,13 @@ kernel void fgw_conf(texture2d<float> cur [[texture(0)]], texture2d<float> prev 
     for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) a += fabs(fgw_px(cur, int2(g) + int2(x, y), lim) - m);
     a /= 25.0f;
     float rel = r / (a + 0.004f + 0.02f * m), u = smoothstep(p.lambda, p.zbias, rel);
+    // R and coarse are unused by the confidence pass. Count textured blocks
+    // that still disagree after motion compensation, including disocclusions.
+    if (p.patch > 0 && a > 0.010f) {
+        atomic_fetch_add_explicit((device atomic_int *)&p.coarse, 1, memory_order_relaxed);
+        if (rel > 0.52f && r > 0.012f)
+            atomic_fetch_add_explicit((device atomic_int *)&p.R, 1, memory_order_relaxed);
+    }
     if (p.sub > 0 && length(vf) >= 1.0f && a > 0.01f) {
         float r0 = fgw_sad(cur, prev, int2(g), int2(0), 2, lim) / 25.0f;
         if (r0 / (a + 0.004f + 0.02f * m) < float(p.sub) * 0.01f && r0 < 0.5f * r) u = 2.0f;
@@ -161,6 +168,61 @@ static float4 fgw_cr(texture2d<float> t, float2 uv) {
     return max(r, 0.0f);
 }
 
+// Motion vectors live in the newer picture. A midpoint at uv with motion v
+// must sample its vector at uv-v/2. During a pan that can be many tiles away.
+static float4 fgw_pan_pick(texture2d<float> a, texture2d<float> b, texture2d<float> mv,
+                           float2 uv, float2 camera, float2 px, float2 msz, float radius) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    constexpr sampler sn(filter::nearest, address::clamp_to_edge, coord::normalized);
+    float2 local = mv.sample(sn, uv).xy / msz;
+    float2 center = uv - 0.5f * camera;
+    float2 predicted = mv.sample(sn, center).xy / msz;
+    // Sample along the pan to avoid relying on a foreground occluder.
+    float2 axis = normalize(camera) * 0.025f;
+    float ax[9], ay[9];
+    for (int j = 0; j < 9; j++) {
+        float2 v = mv.sample(sn, center + float(j - 4) * axis).xy;
+        ax[j] = v.x; ay[j] = v.y;
+    }
+    float2 background = float2(fgw_med9(ax), fgw_med9(ay)) / msz;
+    float2 bestV = 0;
+    float best = 1e9f;
+    // Use a cross around the reprojection and around the foreground.
+    // Each candidate needs five RGB pairs, so avoid the diagonal taps.
+    const float2 crossOffset[4] = {float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1)};
+    float2 localMid = mv.sample(sn, uv - 0.5f * local).xy / msz;
+    float2 projected = uv - 0.5f * predicted;
+    for (int i = 0; i < 14; ++i) {
+        float2 v;
+        if (i == 0) v = 0;
+        else if (i == 1) v = local;
+        else if (i == 2) v = localMid;
+        else if (i == 3) v = predicted;
+        else if (i == 4) v = background;
+        else if (i == 5) v = mv.sample(sn, projected).xy / msz;
+        else if (i < 10) v = mv.sample(sn, projected + crossOffset[i - 6] / msz).xy / msz;
+        else v = mv.sample(sn, uv + crossOffset[i - 10] * 4.0f / msz).xy / msz;
+        float2 h = v * 0.5f;
+        float e = 0;
+        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+            if (x && y) continue;
+            float2 o = float2(x, y) * px * radius;
+            float3 diff = abs(a.sample(s, uv + h + o).rgb - b.sample(s, uv - h + o).rgb);
+            e += dot(diff, float3(0.3f, 0.5f, 0.2f));
+        }
+        // Prefer spatially consistent vectors over accidental matches on fences and foliage.
+        e = e / 5.0f + 0.004f * saturate(length((v - predicted) * msz) / 3.0f);
+        // Do not paint a matching distant background through a slower foreground.
+        if (length(v) < 0.7f * length(camera) && e < 0.025f) e *= 0.18f;
+        if (e < best) { best = e; bestV = v; }
+    }
+    if (length(local) < 0.55f * length(camera) && length(bestV) > 0.7f * length(camera)
+        && length(localMid) < 0.55f * length(camera))
+        return float4(0, 0, 0, 1);
+    if (best > 0.04f && length(background) > 0.006f) return float4(background, best, 2);
+    return float4(bestV, best, 1);
+}
+
 kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> mv [[texture(2)]],
                      texture2d<float, access::write> dst [[texture(3)]], constant FgwParams &q [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
@@ -169,6 +231,18 @@ kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[tex
     float2 msz = float2(mv.get_width(), mv.get_height()), uv = (float2(g) + 0.5f) / float2(dst.get_width(), dst.get_height());
     float2 px1 = 1.0f / float2(a.get_width(), a.get_height());
     float n = msz.x * msz.y;
+    float2 camera = float2(q.gx, q.gy) / (16.0f * n) / msz;
+    // Reserve a full-frame hold for widespread mismatch. A passing
+    // foreground can expose a third of the screen during a valid pan.
+    // Handle such occlusions locally in fgw_interp, keeping the rest moving.
+    if (q.patch > 0 && q.coarse > 0.05f * n && q.R > 0.45f * q.coarse) {
+        dst.write(float4(0, 0, 0, -1), g);
+        return;
+    }
+    if (q.patch > 0 && length(camera) > 0.006f) {
+        dst.write(fgw_pan_pick(a, b, mv, uv, camera, px1, msz, float(q.patch)), g);
+        return;
+    }
     float2 best_v = 0; float best = 1e9f;
     for (int i = 0; i < 11; i++) {
         float2 v = i == 0 ? float2(0) : i == 1 ? float2(q.gx, q.gy) / 16.0f / n / msz
@@ -187,14 +261,36 @@ kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[tex
 kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], texture2d<float> ms [[texture(2)]],
                        texture2d<float, access::write> dst [[texture(3)]], texture2d<float> p2 [[texture(4)]], uint2 g [[thread_position_in_grid]]) {
     if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
+    constexpr sampler sn(filter::nearest, address::clamp_to_edge, coord::normalized);
+    float2 dsz = float2(dst.get_width(), dst.get_height()), uv = (float2(g) + 0.5f) / dsz, px1 = 1.0f / dsz;
+    float4 tile = ms.sample(sn, uv);
+    if (tile.w < 0) { dst.write(a.read(g), g); return; }
     float4 cb0 = b.read(g);
     float3 da = fabs(cb0.rgb - a.read(g).rgb), db = fabs(a.read(g).rgb - p2.read(g).rgb);
     float3 dm = max(da, db);
     if (max(dm.x, max(dm.y, dm.z)) <= 2.5f / 255.0f) { dst.write(cb0, g); return; }
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-    constexpr sampler sn(filter::nearest, address::clamp_to_edge, coord::normalized);
-    float2 dsz = float2(dst.get_width(), dst.get_height()), uv = (float2(g) + 0.5f) / dsz, px1 = 1.0f / dsz;
     float2 msz = float2(ms.get_width(), ms.get_height()), p = uv * msz - 0.5f, b0 = (floor(p) + 0.5f) / msz;
+    if (tile.w > 0.5f) {
+        float2 h = 0.5f * tile.xy;
+        float4 newer = fgw_cr(b, uv - h);
+        float4 older = fgw_cr(a, uv + h);
+        float confidence = 1.0f - smoothstep(0.025f, 0.070f, ms.sample(s, uv).z);
+        float4 mid = mix(newer, older, 0.5f);
+        confidence *= 1.0f - smoothstep(0.10f, 0.30f, length(newer.rgb - older.rgb));
+        if (tile.w > 1.5f) {
+            float2 past = uv + 3.0f * h;
+            float3 prior = p2.sample(s, past).rgb;
+            bool known = all(abs(past - 0.5f) < 0.5f) && length(older.rgb - prior) < 0.055f;
+            if (known) { mid = older; confidence = 1; }
+            else if (length(older.rgb - newer.rgb) < 0.055f) confidence = 1;
+        }
+        // At the leading/trailing edge only one of the two samples exists.
+        if (any(abs(uv + h - 0.5f) > 0.5f)) { mid = newer; confidence = 1; }
+        if (any(abs(uv - h - 0.5f) > 0.5f)) { mid = older; confidence = 1; }
+        dst.write(mix(cb0, mid, confidence), g);
+        return;
+    }
     float best = 1e9f; float2 h = 0;
     for (int i = 0; i < 4; i++) {
         float2 hh = 0.5f * ms.sample(sn, b0 + float2(i & 1, i >> 1) / msz).xy; float e = 0;
