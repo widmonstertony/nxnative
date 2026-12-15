@@ -88,7 +88,7 @@ static void touchpad_text(NSString *label, NSRect rect, CGFloat size, NSTextAlig
 - (BOOL)isOpaque { return NO; }
 - (touchpad_control)control:(int)index {
     touchpad_control controls[TP_COUNT];
-    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, controls);
+    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, self.usesSwipe, controls);
     if (index == TP_LEFT && self.usesSwipe) {
         controls[index].x = self.leftOrigin.x;
         controls[index].y = self.leftOrigin.y;
@@ -101,7 +101,7 @@ static void touchpad_text(NSString *label, NSRect rect, CGFloat size, NSTextAlig
         if (row != TP_GUEST) return row;
     }
     touchpad_control controls[TP_COUNT];
-    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, controls);
+    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, self.usesSwipe, controls);
     int hit = touchpad_hit(controls, point.x, point.y, self.controlsEnabled && !self.settingsOpen);
     // Buttons and the gear keep priority. Neither fixed stick claims a
     // contact in the black bars when the two free-touch zones are enabled.
@@ -138,7 +138,7 @@ static void touchpad_text(NSString *label, NSRect rect, CGFloat size, NSTextAlig
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     touchpad_control controls[TP_COUNT];
-    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, controls);
+    touchpad_layout(NSWidth(self.bounds), NSHeight(self.bounds), self.swapAB, self.swapXY, self.usesSwipe, controls);
     for (int i = 0; i < (self.controlsEnabled ? TP_COUNT : 1); i++) {
         if (i == TP_RIGHT && self.usesSwipe) continue;
         touchpad_control c = controls[i];

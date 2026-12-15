@@ -35051,6 +35051,31 @@ static void present_completed(uint64_t ticket, int alloc_i, id<MTL4CommitFeedbac
     pthread_mutex_unlock(&g_pq_mu);
     if (retire) ext_retire(retire);
 }
+#if TARGET_OS_OSX && !TARGET_OS_SIMULATOR
+// Presentation feedback for both halves of a frame pair. Never feed the extra
+// drawable back into guest timing or the acquire fence.
+static void fg_display_sample(double t) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static double start, prev;
+    static int n, long_gap, dropped;
+    pthread_mutex_lock(&mu);
+    if (t <= 0) dropped++;
+    else if (!prev || t - prev > .25) {
+        start = prev = t;
+        n = long_gap = dropped = 0;
+    } else if (t > prev) {
+        if (t - prev > .021) long_gap++;
+        prev = t;
+        if (++n == 300) {
+            MLOG("frame generation: 300 display intervals %.2f fps, %d over 21 ms, %d unshown drawables",
+                 n / (t - start), long_gap, dropped);
+            start = t;
+            n = long_gap = dropped = 0;
+        }
+    }
+    pthread_mutex_unlock(&mu);
+}
+#endif
 static uint64_t g_fg_shown;   // frame generation: pictures shown after their generated frames (see g_fg_owe)
 static uint64_t g_present_alloc_wait_ns;   // present_now's waits for a present allocator (display link thread: slow-callback log)
 static int g_fg_owing;   // frame generation: present_now is showing a present's own picture after its generated frame (display link thread only)
@@ -35341,8 +35366,18 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     (void)period; [dr present];
 #else
     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
-    if (!g_fg_owing) [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
+    const int owed = g_fg_owing;
+#if TARGET_OS_OSX
+    const int measure_fg = target_ts > 0 && fg_on();
+#else
+    const int measure_fg = 0;
+#endif
+    if (!owed || measure_fg) [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
         CFTimeInterval tt = d.presentedTime;
+#if TARGET_OS_OSX
+        if (measure_fg) fg_display_sample(tt);
+#endif
+        if (owed) return;
         nvn_present_history_put(&g_present_history, pn, tt > 0 ? tt : NVN_PRESENT_UNTIMED);
         pres_seen(pn, tt);
     }];
@@ -35619,8 +35654,15 @@ static struct timespec link_deadline(uint64_t ns);
     pq_item *slot = &g_pq[(ticket - 1) % PQ]; pq_item it = *slot; slot->src = NULL; slot->gen_src = NULL; g_link_it_tin = it.t_in;
     const double pres_gpu = g_present_gpu_s;
     {   // Frame generation pauses while frames drop (FG_STEADY): a late present or one taken over dropped older presents shows its own picture until FG_STEADY consecutive presents arrive on time.
+        // With four ticks per game frame, a single late tick costs only half an output
+        // frame. Keep the interpolation pair together instead of dropping three midpoints.
+        // Check elapsed time too: a missing callback or a mode change can hide a longer gap.
         int behind = ticket > first, late = g_fg_starved; g_fg_starved = 0;
-        g_fg_steady = behind || late ? 0 : g_fg_steady + 1;
+        if (late && !behind && it.gen && it.gen_src && g_fg_steady >= FG_STEADY &&
+            rate == 120 && vp == 0 && tick_period <= 1.0 / 120 && fabs(it.period - 4 * tick_period) < 1e-6 &&
+            g_link_hold_until > 0 && tick == g_link_hold_tick + 1 &&
+            fabs(tick_time - g_link_hold_until - tick_period) <= .002) late = 0;
+        g_fg_steady = behind || late ? 0 : MIN(FG_STEADY, g_fg_steady + 1);
         if (it.gen && g_fg_steady < FG_STEADY) {
             it.gen = 0; if (it.gen_src) { CFRelease(it.gen_src); it.gen_src = NULL; }
             if (behind) g_fg_paused_behind++; else g_fg_paused_late++;

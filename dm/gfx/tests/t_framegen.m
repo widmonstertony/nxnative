@@ -104,7 +104,7 @@ static int last_slot(void) { return (int)((g_snap_next + (uint64_t)g_snap_n - 1)
 @end
 static double g_t = 100, g_tick_ms;
 static uint64_t tick(void) {
-    TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
+    TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1.0 / mtl_link_rate();
     uint64_t n = g_present_n; g_present_ser = 0;
     uint64_t t0 = now_ns();
     [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
@@ -377,6 +377,28 @@ int main(int argc, char **argv) { @autoreleasepool {
         late_show[i] = tick(); tick();
     }
     CHECK("late present pauses generated frames until three come in time", late_show[0] == late_own[0] && late_show[1] == late_own[1] && late_show[2] == late_own[2] && late_gen[3] && late_show[3] == late_gen[3]);
+
+    // On a 120 Hz link there is a spare tick between the synthesized and real pictures.
+    g_dm_present_link = 2;
+    for (int i = 0; i < 4; i++) {
+        tex_t t = frame(40 + i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied();
+        tick(); tick(); tick(); tick();
+    }
+    CHECK("link runs at 120 Hz", mtl_link_rate() == 120 && g_link_vperiod == 0);
+    for (int missed = 1; missed <= 2; missed++) {
+        for (int i = 0; i < missed; i++) tick();
+        tex_t t = frame(43 + missed); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied();
+        uint64_t real = g_snap[last_slot()].serial, mid = g_snap[last_slot()].gen_serial;
+        uint64_t first = tick(), gap = tick(), second = tick(); tick();
+        if (missed == 1) {
+            CHECK("120 Hz: one late tick preserves both pictures", mid && first == mid && !gap && second == real);
+        } else {
+            CHECK("120 Hz: a missed output frame still pauses synthesis", first == real && !gap && !second);
+        }
+    }
+    tick(); // Finish the four-tick hold before returning to a 60 Hz clock.
+    g_dm_present_link = 1;
+    steady(30, 4);
 
     tex_t b1 = frame(36), b2 = frame(37);
     present_enqueue(&b1, 1 / 30.0, NULL, 0, 0, NULL); copied(); uint64_t gen_b1 = g_snap[last_slot()].gen_ok ? g_snap[last_slot()].gen_serial : 0, own_b1 = g_snap[last_slot()].serial;

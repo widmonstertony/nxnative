@@ -11,13 +11,14 @@ typedef struct {
     const char *label;
 } touchpad_control;
 
-static inline void touchpad_layout(double width, double height, int swapAB, int swapXY, touchpad_control controls[TP_COUNT]) {
+static inline void touchpad_layout(double width, double height, int swapAB, int swapXY, int floating, touchpad_control controls[TP_COUNT]) {
     double u = fmin(1.6, fmin(width / 800, height / 450));
     double center = width / 2, top = height - 38 * u;
     controls[TP_GEAR] = (touchpad_control){center, top, 21 * u, 0, ""};
     controls[TP_LEFT] = (touchpad_control){84 * u, 88 * u, 52 * u, 0, "L"};
     controls[TP_RIGHT] = (touchpad_control){width - 212 * u, 84 * u, 48 * u, 0, "R"};
-    const double dpad = 211 * u, dy = 83 * u, face = width - 89 * u, fy = 92 * u;
+    // Reclaim the fixed stick gap only in floating mode. Leave the outer edge free for movement.
+    const double dpad = (floating ? 145 : 211) * u, dy = 83 * u, face = width - 89 * u, fy = 92 * u;
     // Touch bypasses the physical controller mapper. Move each label and its
     // guest button together so drawing and hit testing use the same layout.
     double a = swapAB ? 0 : 34*u, b = swapAB ? 34*u : 0;
@@ -36,7 +37,8 @@ static inline void touchpad_layout(double width, double height, int swapAB, int 
 }
 
 static inline int touchpad_hit(const touchpad_control controls[TP_COUNT], double x, double y, int enabled) {
-    for (int i = 0; i < (enabled ? TP_COUNT : 1); i++) {
+    // The hidden left stick's nominal circle can overlap a direction. Test buttons first.
+    for (int i = (enabled ? TP_COUNT : 1) - 1; i >= 0; i--) {
         touchpad_control c = controls[i];
         if (c.radius > 0 && hypot(x - c.x, y - c.y) <= c.radius) return i;
     }

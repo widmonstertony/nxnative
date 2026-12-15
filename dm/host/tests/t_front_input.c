@@ -2,6 +2,7 @@
 // opt-in pad-only background routing (DM_PAD_BACKGROUND=1), keyboard/mouse release on focus loss,
 // and button-up delivery on focus loss, minimize, deminiaturize, and in-app modal dialogs.
 #include "../front_mac_input.h"
+#include "../front_mac_touchpad_layout.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -214,6 +215,24 @@ int main(void) {
         CHECK(d.kbd_release == 1 && d.pad_release == 1 && d.gc_bg_changed == 1 && f.kbd_held == 0 && f.pad_held == 0, "bg modal open focused releases both");
         d = sim_sync(&f, 1, 0, 0);
         CHECK(d.pad_resume == 1 && d.gc_bg_changed == 1 && f.in.kbd_on == 1 && f.in.pad_on == 1 && f.gc_bg_prop == 1, "bg modal close focused resumes both");
+    }
+
+    // The floating pad must win even at the rim inside the old fixed stick.
+    const double sizes[][2] = {{640, 360}, {1280, 720}, {1736, 1088}, {1200, 450}};
+    for (int n = 0; n < 4; n++) {
+        double w = sizes[n][0], h = sizes[n][1], u = fmin(1.6, fmin(w / 800, h / 450));
+        touchpad_control fixed[TP_COUNT], floating[TP_COUNT];
+        touchpad_layout(w, h, 0, 0, 0, fixed);
+        touchpad_layout(w, h, 0, 0, 1, floating);
+        for (int i = TP_FIRST_BUTTON; i < TP_FIRST_BUTTON + 4; i++) {
+            touchpad_control c = floating[i];
+            CHECK(fabs(fixed[i].x - c.x - 66 * u) < .001 && fixed[i].y == c.y, "floating D-pad moved left");
+            CHECK(c.x - c.radius > 100 * u, "outer thumb area remains free");
+            CHECK(touchpad_hit(floating, c.x - .95 * c.radius, c.y, 1) == i, "left rim selects direction");
+            CHECK(touchpad_hit(floating, c.x, c.y, 0) == -1, "no invisible D-pad");
+            CHECK(touchpad_hit(fixed, fixed[i].x, fixed[i].y, 1) == i, "fixed layout preserved");
+        }
+        CHECK(touchpad_hit(floating, 70 * u, 88 * u, 1) == TP_LEFT, "left thumb can still start moving");
     }
 
     printf("front input policy: %d checks, %d failed\n", checks, fails);

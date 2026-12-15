@@ -479,7 +479,7 @@ $(B)/t_front_role: t_front_role.c ../front_role.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_role.c
 # Mac input focus routing policy (DM_PAD_BACKGROUND, issue #3206).
 run: $(B)/t_front_input
-$(B)/t_front_input: t_front_input.c ../front_mac_input.h | $(B)
+$(B)/t_front_input: t_front_input.c ../front_mac_input.h ../front_mac_touchpad_layout.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_input.c
 
 run: $(B)/t_input_map
