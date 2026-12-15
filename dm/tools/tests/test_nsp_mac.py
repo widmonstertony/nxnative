@@ -435,6 +435,18 @@ class Nvn(Base):
         with mock.patch.object(nsp, 'say', said.append): self.build(False)
         self.assertEqual(self.ran, []); self.assertNotIn(OLD, self.entries()); self.assertIn(NEW, self.entries())
 
+    def test_prune_shader_cache_keeps_explicit_shared_cache(self):
+        shared = self.tmp / 'shared.db'
+        key = f'shader/{OLD}/mac/k_b.metal'
+        store = nsp.shader_cache.Store(shared)
+        store.put(key, b'other game', 0)
+        store.close()
+        self.build(False)
+        self.assertEqual(nsp.prune_shader_cache(self.sh, CHAIN, shared), 0)
+        store = nsp.shader_cache.Store(shared)
+        self.addCleanup(store.close)
+        self.assertEqual(store.get(key), b'other game')
+
     def test_older_compile_caches_go_with_a_build(self):   # other chains' files and the one file from before generations, once this chain has its own; a failed build keeps them
         old = nsp.shader_cache.Store(self.sh / 'cache/cas.db'); old.put('metallib/ios/i.metallib', b'ios'); old.close()
         other = nsp.shader_cache.Store(self.sh / 'cache/cas-fedcba987654.db'); other.put('metallib/mac/m.metallib', b'mac'); other.close()

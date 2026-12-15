@@ -3768,9 +3768,11 @@ def prune_shader_cache(sh, chain, cas=None):
     hit does not rewrite it. No list (libraries from before the list): no entry goes. An entry newer than the list stays. Removals that fail are one [RED] line, as for the libraries.
     Logs the space of the sources and reflection: an entry's libraries are the Metal compiles'"""
     folder = sh / 'cache'
-    if cas is None:
-        shader_cache.drop_generations(folder, chain, say, remove=lambda p: retire(sh.parent, p))
-        cas = shader_cache.chain_file(folder, chain)
+    # A game's live list cannot identify unused shaders in an explicitly shared database.
+    managed = Path(shader_cache.chain_file(folder, chain))
+    if cas is not None and Path(cas) != managed: return 0
+    cas = managed
+    shader_cache.drop_generations(folder, chain, say, remove=lambda p: retire(sh.parent, p))
     used = shader_lib.view(folder / f'b-{chain}') / '_b_cas.txt'
     try: keep, since = set(used.read_text().split()), used.stat().st_mtime
     except OSError: return 0
