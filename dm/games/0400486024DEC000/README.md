@@ -1753,6 +1753,141 @@ sample reported 1.000 of wall time. The controls moved the player
 away from Saria, and the original save digest matched after the check.
 Stable 30 fps at the starting village view is still open.
 
+### M2 follow-up with the merged host (2026-12-14)
+
+The iPadOS 16.1 compatible framework uses the independent shelf lifecycle
+with the current touch overlay. Its button labels and input bits both use
+the launcher face mapping. The quit menu, prompt and status read the
+current language each session. The frame counter distinguishes game
+presents from generated display frames.
+
+On build 60.561, a 960×540 Kokiri circuit returned to Saria with controls
+working. One 1,800-frame window advanced the game 68.36 seconds in
+68.36 wall seconds. A second advanced 67.58 seconds in 71.10 wall seconds
+and included a long stall. The sustained 30 fps target remains open.
+
+Build 60.564 sampled six queue 1 receipts at the same save near the village
+entrance, with three corresponding GPU captures. Logical node 22 had a
+median 717 draws and 6.42 ms CPU time, including 2.64 ms in arguments,
+1.00 ms in tables and 0.05 ms in residency. Its GPU segments totalled
+14.15 ms at the median. Node 6 waited 2.76 ms at the depth checkpoint.
+No matching node 22 waited for the color record. The CPU and GPU intervals
+overlap. Frame 6507, physical submission 40924, included a 2.34 ms
+foliage dispatch after the 192- and 195-draw scene passes. The 300-frame
+window ending at frame 6300 measured 34.51 ms p50 and 38.68 ms p95.
+
+Build 60.566 on the M2 (iPadOS 16.1) returned to the shelf twice in
+the same process. Between exits the Continue menu listed the original
+10:10 Kokiri save again, and the player moved using the touch stick
+after loading it. The committed save tree had the same SHA-256 before
+and after both returns. The bottom A selected the save and the right B
+went back under the shelf's swapped face mapping.
+
+During the walk, a 1,800-frame window advanced 62.28 game seconds in
+62.45 wall seconds. Frame 3813 took 392.1 ms including 353.0 ms in
+nine pipeline builds. Two non-point vertex variants were unavailable
+in pass 298389. At the tree and sign, frames 8400–9600 held 25.1–25.2
+fps at thermal state 2, with GPU p50 33.22–33.29 ms. The game clock
+kept pace (71.40 seconds in 71.40 wall seconds) even at that cadence.
+
+Build 60.567 also releases the cached descriptor snapshots, asset heaps
+and foliage address maps before returning to the library. On 60.566,
+Metal allocations reached 10,989, 17,014 and 22,665 MiB across three
+loads. On 60.567 two successive exits in one process took the allocation
+counter from 10,279 to 227 MiB and from 11,167 to 392 MiB, respectively.
+Longer runs are still needed to measure residual growth.
+
+At the 10:10 save by Saria, the first two complete 300-frame windows
+after loading (frames 1201–1800, thermal state 0) measured as follows.
+Both runs used handheld mode, the MetalFX NDSR replacement, a 30 fps cap,
+no frame generation and no second MetalFX upscale at presentation.
+
+| Graphics tier | Scene | MetalFX output | Game fps | Frame p50 (ms) |
+| --- | --- | --- | --- | --- |
+| 2 | 960×540 | 1280×720 | 29.2, 28.9 | 33.92, 34.31 |
+| 1 | 1152×648 | 1536×864 | 27.5, 27.7 | 36.06, 36.03 |
+
+Tier 1 also allowed touch movement to the lamp. The original tier 2
+configuration was restored byte for byte. These stationary samples
+do not establish 30 fps on a full route.
+
+#### M2 on iPadOS 16.1, Kokiri at 1152×648 (60.568–60.571)
+
+Tier 1 renders 1152×648 and presents the 1536×864 MetalFX result.
+Keep frame generation off when measuring. Check actual presents and
+the thermal state as well as the on-screen counter. The classic replay
+worker now uses the upstream 120-frame CPU sampler (4c71083c9) on its
+own thread. The acquire thread supplies the period. DM_RT_FRAME=0 leaves
+the worker on its original QoS and DM_RT=0 disables both declarations.
+
+On 60.569 the first two running jumps started on frames 1404 and 1497.
+Frames 1407 and 1500 took 114.5 and 74.8 ms, including 80.5 and 50.6 ms
+building render pipelines. In the creek, frame 5076 spent 1087.4 of
+1137.8 ms building 12 pipelines. Frame 5514 instead took 309.8 ms with
+61.4 ms in submit/present and no new pipelines. The GPU interval can
+overlap CPU work. These samples do not explain the full guest-side delay.
+
+Classic prewarm already normalizes the serialized key. Live and predicted
+draws now call the same pso_key_norm at the end of pso_key_fill, following
+2ef0a17e1. Of 3258 local render rows, 3055 changed on parsing, including
+58 of the 62 rows added in the first 60.569 run. This measures key
+differences, not compiler invocations. Merged passes keep their logical
+attachment bits. Run t_oot_pso and t_oot_targets in dm/gfx/tests.
+
+The local device also has individually built 00210975976c overlay
+variants for the reported non-point vertex failures. Preserve the
+original point entry and use the companion only for non-point draws.
+The 69-row supplemental warmup file uses observed triangle shader pairs
+and attachment formats, matching upstream pairs to normalized 448-byte
+device templates. Never feed 504/512-byte modern keys to the classic
+renderer. Generated libraries, game inputs, traces and device-specific
+cache files stay outside the repository.
+
+On 60.570, 187 warmup rows referred to 36 generated mesh readers. The
+ordinary loader expected reflection JSON for each _bk key. The raster
+entry main0_kv is in the companion library. 60.571 resolves that entry
+directly and uses the same reader identity on replay. The mesh dispatch
+still checks the record layout and the compute ABI. For the same 5278
+rows, startup went from 187 failures to zero and prepared 3371 render
+pipelines instead of 3184. In the first 1200 frames 60.571 created six
+pipelines during play compared with 964 on 60.569. The local cache also
+grew between these runs, so this comparison combines the effects.
+
+The 60.571 circuit went from Saria to the creek, stone platforms, tree
+houses and back to Saria. The first two running jumps fell in a 300-frame
+window with a 47.4 ms maximum, the first swim in one with a 50.5 ms
+maximum. Near the steps, frame 5735 still took 1170.5 ms, with 1061.5 ms
+building nine pipelines. Three previously unseen non-point shaders
+failed during the circuit. At frame 6900 the previous 300 frames had a
+43.48 ms median, with 26.21 ms submit/present and 37.80 ms GPU medians
+and no pipeline builds. Across 18 complete 300-frame windows at thermal
+state 2 after loading, median throughput was 23.65 fps (20.1 to 30.1).
+
+After compiling the three remaining vertex companions with the observed
+fragment pairs and adding five more compatible seed rows, all 5304
+warmup records succeeded on relaunch. A touch-only check in the village
+with the same save had no render pipeline errors. The two windows ending
+at 1800 and 2100 measured 27.9 and 27.5 fps. Both runs returned to the
+library in the same process. The final circuit after the resource update again
+started and ended beside Saria and included the creek and repeated jumps
+at the tree-house steps. No pipelines failed. The only six new pipelines
+were created on loading frames 877 and 878. Across frames 1201–5700,
+including the first two running jumps, 4500 frame intervals averaged
+25.37 fps (p50 37.75 ms, p95 52.12 ms). All 15 complete windows reported
+thermal state 2. The 300-frame window ending at 1500 peaked at 51.93 ms.
+For comparison with the previous circuit, frames 1501–5700 averaged
+25.23 fps. Frame 3076 was the only frame over 80 ms on the route. Of
+186.56 ms, the guest spent 170.23 ms waiting for CPU-side publication
+of GPU fences and 4.96 ms waiting for the GPU. No new pipelines or
+shader libraries were built in that frame. These are cumulative waits
+within a frame and do not identify a single queue job.
+
+At frames 5401–5700, median GPU time reached 41.27 ms and median submit
+wall time was 32.07 ms. Those intervals can overlap. This part of the
+route averaged 20.39 fps. The final return released Metal allocations
+from 11495 to 579 MiB. Save hashes were identical before and after.
+Sustained 30 fps at 648p remains open.
+
 The original address-fault attribution is recorded on the iOS 16/17
 compatibility branch at `117bfe2bc`. At 960×540, 60.235 isolated draw
 142345, which matched operation 3 of the original 1440×810 p64:
