@@ -73,35 +73,47 @@ package enum PostBuildCleanup {
 
     /// Removes temporary build products in `workDir` while keeping incremental caches (`ExeFS`, `patched_*`, `shader`, PSO `.mtl4a` + `key.*`,
     /// Xcode `Intermediates.noindex`, `logs`, `profile` and `run`).
-    package nonisolated static func cleanWorkDirectory(_ workDir: String, removeExtractedRomFS: Bool = true, removeShellFramework: Bool = false) {
-        guard !workDir.isEmpty else { return }
+    @discardableResult
+    package nonisolated static func cleanWorkDirectory(_ workDir: String, removeExtractedRomFS: Bool = true,
+                                                       removeShellFramework: Bool = false, macOnly: Bool = false) -> Int {
+        guard !workDir.isEmpty else { return 0 }
         let fm = FileManager.default
-        for item in ["nsp", "nsp.partial", "ipa/build/ios/pkg/dd/Build/Products"] {
-            try? fm.removeItem(atPath: workDir + "/" + item)
+        var removed = 0
+        func safe(_ path: String) -> Bool {
+            !macOnly || URL(fileURLWithPath: path).resolvingSymlinksInPath().path == path
         }
+        func remove(_ path: String) {
+            guard safe(path), (try? fm.removeItem(atPath: path)) != nil else { return }
+            removed += 1
+        }
+        remove(workDir + "/nsp")
+        remove(workDir + "/nsp.partial")
+        if !macOnly { remove(workDir + "/ipa/build/ios/pkg/dd/Build/Products") }
         if removeExtractedRomFS {
             let extract = workDir + "/extract"
-            for entry in ((try? fm.contentsOfDirectory(atPath: extract)) ?? []) {
-                let versionDir = extract + "/" + entry
-                if entry.hasSuffix(".partial") {
-                    try? fm.removeItem(atPath: versionDir)
-                } else if entry.hasPrefix("v") {
-                    removeExtractedImageArtifacts(at: versionDir + "/RomFS.img", fm: fm)
-                    try? fm.removeItem(atPath: versionDir + "/RomFS")
+            if safe(extract) {
+                for entry in ((try? fm.contentsOfDirectory(atPath: extract)) ?? []) {
+                    let versionDir = extract + "/" + entry
+                    if macOnly && entry.range(of: #"^v[0-9]+(\.partial)?$"#, options: .regularExpression) == nil { continue }
+                    if entry.hasSuffix(".partial") {
+                        remove(versionDir)
+                    } else if entry.hasPrefix("v") {
+                        for item in ["RomFS.img", "RomFS.img.id", "RomFS.img.formats", "RomFS"] {
+                            remove(versionDir + "/" + item)
+                        }
+                    }
                 }
             }
-            for item in ["aoc", "aoc.partial", "aoc.key"] {
-                try? fm.removeItem(atPath: workDir + "/" + item)
-            }
+            for item in ["aoc", "aoc.partial", "aoc.key"] { remove(workDir + "/" + item) }
         }
-        for psoWork in [workDir + "/pso/mac-work", workDir + "/ipa/build/ios/pso/work"] {
+        let roots = macOnly ? ["/pso/mac-work"] : ["/pso/mac-work", "/ipa/build/ios/pso/work"]
+        for psoWork in roots.map({ workDir + $0 }) where safe(psoWork) {
             for entry in ((try? fm.contentsOfDirectory(atPath: psoWork)) ?? []) where entry.hasPrefix("batches.") {
-                try? fm.removeItem(atPath: psoWork + "/" + entry)
+                remove(psoWork + "/" + entry)
             }
         }
-        if removeShellFramework {
-            try? fm.removeItem(atPath: workDir + "/shell-framework")
-        }
+        if removeShellFramework && !macOnly { remove(workDir + "/shell-framework") }
+        return removed
     }
 
     /// Removes the `<work>/shell-framework` staging container once the shared shell has mirrored its framework, leaving `<shellRoot>/frameworks`

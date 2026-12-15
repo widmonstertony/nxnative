@@ -73,24 +73,40 @@ import XCTest
         return url.path
     }
 
-    func testFinishMacAppCleansWorkDirectoryAfterPlacingApp() async throws {
-        let id = "0100000000010000"
-        let store = makeStore()
-        defaults.set(false, forKey: MacPreflight.defaultsKey)
-        let out = temporary.appendingPathComponent("out")
+    private func macFixture(_ id: String, out: URL) throws -> MacAppOutput {
         let work = out.appendingPathComponent(id + "_build")
         let output = MacAppOutput(workDir: work, key: id, titleID: id, preferred: "")
         for (name, content) in [("game", ""), ("dmhost", "")] {
             let p = try write("Contents/MacOS/" + name, in: output.builderURL, content)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p)
         }
-        let info: [String: Any] = ["DMTitleID": id, "CFBundleExecutable": "game", "CFBundleName": "Odyssey"]
+        let info: [String: Any] = ["DMTitleID": id, "CFBundleExecutable": "game", "CFBundleName": "Odyssey",
+                                   "DMChain": "834363068ced", "DMPackageVersion": "v0", "CFBundleIdentifier": "test.game"]
         try PropertyListSerialization.data(fromPropertyList: info, format: .binary, options: 0)
             .write(to: output.builderURL.appendingPathComponent("Contents/Info.plist"))
         _ = try write("Contents/Resources/romfs.img", in: output.builderURL, "packed-image")
         _ = try write("Contents/Resources/romfs.img.id", in: output.builderURL, "{\"title\":\"\(id.lowercased())\"}\n")
 
         _ = try write("nsp/base.nsp", in: work)
+        return output
+    }
+
+    private let retired = "obsolete/2026-12-14 112841 build/shader/"
+
+    func testFinishMacAppCleansWorkDirectoryAfterPlacingApp() async throws {
+        let id = "0100000000010000"
+        let store = makeStore()
+        defaults.set(false, forKey: MacPreflight.defaultsKey)
+        let out = temporary.appendingPathComponent("out")
+        let output = try macFixture(id, out: out)
+        let work = output.workDirectoryURL
+        _ = try write("Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/b-834363068ced.img", in: output.builderURL)
+        let old = try [retired + "cache/b-fd1c390200f7.img", retired + "mac-b-fd1c390200f7.key",
+                       retired + "cache/b-000000000001.img.part"].map { try write($0, in: work) }
+        let keep = try ["shader/cache/b-834363068ced.img", "shader/cache/cas.zstd.db", "profile/config.json",
+                        "run/save", "backup.app/Contents/data", "obsolete/backup/shader/cache/b-fd1c390200f7.img",
+                        retired + "cache/b-834363068ced.img", retired + "cache/b-fd1c390200f7.img.backup",
+                        "ipa/build/ios/pso/work/batches.test/item"].map { try write($0, in: work) }
         _ = try write("extract/v0/RomFS.img", in: work)
         _ = try write("extract/v0/ExeFS/main", in: work)
         _ = try write("pso/mac-work/batches.applegpu_g15g/0/a.mtl4a", in: work)
@@ -100,6 +116,8 @@ import XCTest
         await store.finishMacApp(output).value
 
         XCTAssertTrue(store.done)
+        for path in old { XCTAssertFalse(fm.fileExists(atPath: path), path) }
+        for path in keep { XCTAssertTrue(fm.fileExists(atPath: path), path) }
         XCTAssertEqual(store.macAppPath, out.appendingPathComponent("Odyssey.app").path)
         XCTAssertFalse(fm.fileExists(atPath: work.appendingPathComponent("nsp").path))
         XCTAssertFalse(fm.fileExists(atPath: work.appendingPathComponent("extract/v0/RomFS.img").path))
@@ -110,6 +128,83 @@ import XCTest
             RomFSArchive.reusableImages(root: out.path, key: id),
             [out.appendingPathComponent("Odyssey.app/Contents/Resources/romfs.img").path]
         )
+    }
+
+    func testMacCleanupSkipsFateDisabledFailedAndStoppedBuilds() async throws {
+        for mode in ["0100B0701AA78000", "010070E022546000", "010023301E41C000", "disabled", "failed", "stopped", "missing"] {
+            let store = makeStore()
+            let id = mode.count == 16 ? mode : "0100000000010000"
+            let output = try macFixture(id, out: temporary.appendingPathComponent(mode))
+            let old = try write(retired + "cache/b-fd1c390200f7.img", in: output.workDirectoryURL)
+            _ = try write("shader/cache/b-834363068ced.img", in: output.workDirectoryURL)
+            _ = try write("Contents/Resources/msl/b-834363068ced.img", in: output.builderURL)
+            defaults.set(mode != "disabled", forKey: MacBuildCleanup.defaultsKey)
+            defaults.set(mode == "failed", forKey: MacPreflight.defaultsKey)
+            store.preflightSupported = { _ in true }
+            store.preflightApp = { _, end in end(CocoaError(.fileReadCorruptFile)) }
+            if mode == "missing" { try fm.removeItem(at: output.builderURL) }
+            store.running = true
+            store.stoppedByPlayer = mode == "stopped"
+            await store.finishMacApp(output).value
+            XCTAssertTrue(fm.fileExists(atPath: old), mode)
+            XCTAssertTrue(fm.fileExists(atPath: output.workDirectoryURL.appendingPathComponent("nsp/base.nsp").path), mode)
+        }
+    }
+
+    func testMacCleanupRequiresVerifiedChainAndDoesNotFollowLinks() throws {
+        let id = "0100000000010000"
+        let output = try macFixture(id, out: temporary.appendingPathComponent("out"))
+        let work = output.workDirectoryURL
+        let outside = try write("outside/RomFS.img")
+        let old = try write(retired + "cache/b-fd1c390200f7.img", in: work)
+        _ = try write("shader/cache/b-834363068ced.img", in: work)
+        try fm.createDirectory(at: work.appendingPathComponent("extract"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: work.appendingPathComponent("extract/v0"), withDestinationURL: temporary.appendingPathComponent("outside"))
+        let app = try output.finish()
+        func clean(_ source: String = "", config: String? = nil) -> Int {
+            MacBuildCleanup.run(app: app, workDir: work.path, expectedID: id, inputs: [source], configFile: config)
+        }
+        XCTAssertEqual(clean(work.path + "/nsp"), 0)
+        XCTAssertEqual(clean(config: try write("invalid.json")), 0)
+        XCTAssertEqual(clean(), 1)
+        XCTAssertTrue(fm.fileExists(atPath: old))
+        XCTAssertTrue(fm.fileExists(atPath: outside))
+        _ = try write("Contents/Resources/msl/b-834363068ced.img", in: app)
+        try fm.moveItem(at: work.appendingPathComponent("obsolete"), to: temporary.appendingPathComponent("other"))
+        try fm.createSymbolicLink(at: work.appendingPathComponent("obsolete"), withDestinationURL: temporary.appendingPathComponent("other"))
+        XCTAssertEqual(clean(), 0)
+        XCTAssertTrue(fm.fileExists(atPath: old))
+    }
+
+    func testMacCleanupChecksRegisteredVersionAndPreservesRebuildInputs() throws {
+        let id = "0100000000010000"
+        let out = temporary.appendingPathComponent("out")
+        let output = try macFixture(id, out: out)
+        let work = output.workDirectoryURL
+        let app = try output.finish()
+        let file = temporary.appendingPathComponent("local-mac-builds.json")
+        let source = try write("originals/base.nsp")
+        let cache = try write("extract/v0/RomFS.img", in: work)
+        func config(_ version: Int, _ path: String) throws -> Data {
+            let build = LocalMacBuild(sourceDirectory: path, workDirectory: work.path, outputDirectory: out.path,
+                                      version: version, name: "Odyssey", bundleID: "test.game", language: "zh-Hans",
+                                      icon: "", profileDirectories: [])
+            let bytes = try JSONEncoder().encode([id: build])
+            try bytes.write(to: file)
+            return bytes
+        }
+        func clean() -> Int {
+            MacBuildCleanup.run(app: app, workDir: work.path, expectedID: id, inputs: [source], configFile: file.path)
+        }
+        _ = try config(1, source)
+        XCTAssertEqual(clean(), 0)
+        _ = try config(0, cache)
+        XCTAssertEqual(clean(), 0)
+        let bytes = try config(0, source)
+        XCTAssertEqual(clean(), 2)
+        XCTAssertEqual(clean(), 0)
+        XCTAssertTrue(fm.fileExists(atPath: source))
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
     }
 
     func testFinishOneGameIPACleansWorkDirectoryOnlyWhenIPAExists() throws {

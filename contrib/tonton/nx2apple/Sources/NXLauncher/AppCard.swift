@@ -17,6 +17,7 @@ package struct AppCard: View {
     let uninstallPlan: () -> Uninstall.Plan
     let part: Part
     @AppStorage(LauncherAppearance.defaultsKey) private var appearance = LauncherAppearance.system.rawValue
+    @AppStorage(MacBuildCleanup.defaultsKey) private var cleanAfterMacInstall = true
     @EnvironmentObject var loc: Localizer
 
     package enum Part { case general, updates, maintenance }
@@ -93,6 +94,11 @@ package struct AppCard: View {
             CardRow(loc.t("settings.preflightAfterBuild"), detail: loc.t("settings.preflightAfterBuildNote")) {
                 Toggle("", isOn: preflightAfterBuild).toggleStyle(LauncherSwitchStyle()).labelsHidden()
                     .padTarget("set.preflightAfterBuild", scope: "main") { preflightAfterBuild.wrappedValue.toggle() }
+            }
+            CardDivider()
+            CardRow(loc.t("settings.macCleanup"), detail: loc.t("settings.macCleanupNote")) {
+                Toggle(loc.t("settings.macCleanup"), isOn: $cleanAfterMacInstall).toggleStyle(LauncherSwitchStyle()).labelsHidden()
+                    .padTarget("set.macCleanup", scope: "main") { cleanAfterMacInstall.toggle() }
             }
         }
     }

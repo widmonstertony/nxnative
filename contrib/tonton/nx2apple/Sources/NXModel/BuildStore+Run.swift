@@ -330,16 +330,22 @@ extension BuildStore {
         let generation = archiveGeneration
         return Task {
             do {
-                let app = try await Task.detached {
-                    let placed = try output.finish()
-                    PostBuildCleanup.cleanWorkDirectory(workDir, removeExtractedRomFS: true, removeShellFramework: true)
-                    return placed
-                }.value
+                let app = try await Task.detached { try output.finish() }.value
                 guard archiveGeneration == generation, !stopping else { return }
                 macAppPath = app.path
                 say("✓ " + shortPath(app.path))
                 await preflight(app)
                 guard archiveGeneration == generation else { return }
+                if !stopping, !stoppedByPlayer, !stages.contains(where: { $0.state == .failed }),
+                   defaults.object(forKey: MacBuildCleanup.defaultsKey) as? Bool ?? true {
+                    let title = gameTitleID
+                    let inputs = [gameFolder?.scriptInput ?? inputFolder, basePath, updatePath] + dlcPaths
+                    let removed = await Task.detached(priority: .utility) {
+                        MacBuildCleanup.run(app: app, workDir: workDir, expectedID: title, inputs: inputs)
+                    }.value
+                    guard archiveGeneration == generation else { return }
+                    if removed > 0 { say(String(format: t("msg.macCleanupDone"), removed)) }
+                }
                 done = true
                 doneNote = t("msg.macAppDone")
                 running = false
