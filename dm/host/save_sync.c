@@ -807,9 +807,12 @@ static void keep_start_copy_n(const char *save, int nfolders, const ss_meta *kno
 }
 
 // A DM_SAVE_SYNC value → <folder>/<title ID>/save.dmsync (user 0) or save_user<N>.dmsync (users 1..7); 0 when sync is off
+static int original_cloud_requested(const char *v, int user) {
+    return user == 0 && front_cloudkit_configured() && (!v || !*v || !strcmp(v, "cloudkit"));
+}
 static int cloud_path_user(const char *v, const char *title, int user, char *out, size_t n) {
     char dir[PATH_MAX], id[24], fname[32];
-    if (user == 0 && front_cloudkit_configured() && (!v || !*v || !strcmp(v, "cloudkit"))) {
+    if (original_cloud_requested(v, user)) {
         char account[33] = {0};
         upper_title(title, id, sizeof id);
         if (strlen(id) != 16 || strspn(id, "0123456789ABCDEF") != 16) return 0;
@@ -1363,7 +1366,7 @@ static int mount_once_user(const char *save, const char *title, int user, int al
     else if (got > 0 && rr == SS_READ_MALFORMED) { SRED("the cloud's save %s is damaged: playing on with this device's, which replaces it (the damaged file is kept)", cloud); got = 0; damaged = 1; }
     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
-    ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
+    ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE || is_ck(cloud), &both);
     // The player's choice, for the save it was made on (the cloud's may have changed between the check and this mount)
     const char *now = got > 0 && other.files ? other.hash : "none";
     if ((choice == CH_CLOUD || choice == CH_LOCAL) && got >= 0 && way != SS_KEEP) {
@@ -1500,6 +1503,18 @@ int save_sync_mount_user(const char *save, const char *title, int user, int allo
     return r;
 }
 
+// Flush can succeed trivially with an empty local save, even after the
+// initial fetch failed. Check that comparison before the launcher flushes.
+int save_sync_launch_state(const char *save) {
+    sync_slot_t *sl = &g_slots[0];
+    pthread_mutex_lock(&g_mu);
+    int compared = atomic_load(&sl->on) && !sl->failed && is_ck(sl->cloud) && !strcmp(sl->save, save);
+    pthread_mutex_unlock(&g_mu);
+    if (compared) return 1;
+    ss_meta mine;
+    return !ss_scan(save, &mine) && mine.files > 0 ? 0 : -1;
+}
+
 int save_sync_mount(const char *save, const char *title) { return save_sync_mount_user(save, title, 0, 1); }
 
 void save_sync_committed_user(int user) {
@@ -1584,7 +1599,10 @@ int save_sync_after_exit_user(const char *save, const char *title, int user) {  
     int ok = 0;
     pull_journal j;
     if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); goto out; }   // what is in place may be half the cloud's
-    if (!cloud_file_user(title, user, cloud, sizeof cloud)) { ok = 1; goto out; }
+    if (!cloud_file_user(title, user, cloud, sizeof cloud)) {
+        ok = !original_cloud_requested(getenv("DM_SAVE_SYNC"), user);
+        goto out;
+    }
     if (read_choice(chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); goto out; }
     ok = send_save_user(dd, title, cloud, user);
 out:

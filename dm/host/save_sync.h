@@ -77,6 +77,8 @@ const char *dm_save_title(void);          // the title ID the cloud file is name
 // 1 (SS_LOCK_BUSY): another process owns the save store (not mounted, not latched);
 // -1 (SS_LOCK_ERR): it may not be mounted (an interrupted pull could not be put back, or the store lock could not be opened). A second mount gets the first's answer
 int save_sync_mount(const char *save, const char *title);
+// TonTon original-container preflight, before flush: 1 compared, 0 offline with a local save, -1 unsafe to launch.
+int save_sync_launch_state(const char *save);
 int save_sync_mount_user(const char *save, const char *title, int user, int allow_choice);
 void save_sync_committed(void);           // a Commit went through (hle_fs.c, under its locks: it only wakes the sender)
 void save_sync_committed_user(int user);

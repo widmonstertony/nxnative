@@ -114,10 +114,9 @@ int front_cloudkit_fetch(const char *path, const char *local) {
             ![digest isKindOfClass:NSString.class]) return -1;
         ss_meta meta;
         if (ss_read(asset.fileURL.fileSystemRepresentation, NULL, &meta) || ![digest isEqualToString:@(meta.hash)]) return -1;
-        // The caller reserves a unique temporary path before starting fetch.
+        // fetch_timed supplies a fresh, absent .part path. Never unlink a pre-existing destination.
         NSFileManager *fm = NSFileManager.defaultManager;
         NSURL *dst = [NSURL fileURLWithPath:@(local)];
-        if (![fm removeItemAtURL:dst error:NULL]) return -1;
         return [fm copyItemAtURL:asset.fileURL toURL:dst error:NULL] ? 1 : -1;
     }
 }

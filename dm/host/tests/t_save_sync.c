@@ -216,16 +216,29 @@ static int exists(const char *p) { return !access(p, F_OK); }
 // A private database fixture exercises the native transport path without
 // touching a real iCloud account. Expected hashes model a concurrent writer.
 static const char *mock_db, *mock_account;
-static int mock_race;
+static int mock_race, mock_fetch_error;
 int front_cloudkit_configured(void) { return mock_db != NULL; }
 int front_cloudkit_account(char scope[33]) {
     if (!mock_account) return 0;
     memcpy(scope, mock_account, 33); return 1;
 }
+static int check_launch(const char *save, const char *title, int fail) {
+    pid_t pid = fork();
+    if (!pid) {
+        mock_fetch_error = fail;
+        if (save_sync_mount(save, title)) _exit(4);
+        _exit(1 + save_sync_launch_state(save));
+    }
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 5;
+    return WEXITSTATUS(status) - 1;
+}
 static void mock_path(char *dst, size_t n, const char *path) {
     snprintf(dst, n, "%s/%s", mock_db, path);
 }
 int front_cloudkit_fetch(const char *path, const char *local) {
+    // The Apple adapter copies directly to a new .part file.
+    if (mock_fetch_error || exists(local)) return -1;
     char src[PATH_MAX]; mock_path(src, sizeof src, path);
     return front_save_sync_fetch(src, local, NULL);
 }
@@ -673,6 +686,11 @@ int main(int argc, char **argv) {
     snprintf(data, sizeof data, "%s/game.dat", local); put(data, "initial"); set_mtime(data, 1700000000);
     unsetenv("DM_SAVE_SYNC"); mock_account = scope_a;
     CHECK(save_sync_after_exit(local, id) && cloud_has(cloudA, root, "game.dat", "initial"), "automatic sync uploads to the current account without a chosen folder");
+    CHECK(check_launch(peer, id, 1) == -1, "offline without a local save: do not launch into an empty game");
+    CHECK(check_launch(local, id, 1) == 0, "offline with progress: allow local play without upload");
+    CHECK(check_launch(peer, id, 0) == 1, "a subsequent successful fetch unblocks the launch");
+    snprintf(p, sizeof p, "%s/game.dat", peer);
+    CHECK(same(p, "initial"), "the empty device received the original save before launch");
     mock_account = scope_b;
     CHECK(save_sync_after_exit(local, id) && cloud_has(cloudB, root, "game.dat", "initial"), "a different account has separate sync state and a separate record");
     mock_account = scope_a; put(data, "unsent"); set_mtime(data, 1700000010);

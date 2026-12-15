@@ -5,6 +5,8 @@ import Darwin
 
 @_silgen_name("save_sync_mount")
 private func syncMount(_ save: UnsafePointer<CChar>, _ title: UnsafePointer<CChar>) -> Int32
+@_silgen_name("save_sync_launch_state")
+private func syncLaunchState(_ save: UnsafePointer<CChar>) -> Int32
 @_silgen_name("save_sync_flush")
 private func syncFlush(_ timeout: Int32) -> Int32
 @_silgen_name("save_sync_after_exit")
@@ -154,9 +156,10 @@ enum GameboxCloud {
     enum Preparation: Int32 {
         case compared = 20
         case deferred = 21
+        case unavailable = 22
     }
 
-    static func prepareForLaunch(_ process: Process) throws -> Bool {
+    static func prepareForLaunch(_ process: Process) throws -> Preparation {
         try process.run()
         process.waitUntilExit()
         guard process.terminationReason == .exit,
@@ -164,7 +167,7 @@ enum GameboxCloud {
             throw NSError(domain: "TonTonCloud", code: Int(process.terminationStatus),
                           userInfo: [NSLocalizedDescriptionKey: "Save preparation did not complete. Launch stopped."])
         }
-        return result == .compared
+        return result
     }
 
     @MainActor static func run(_ args: [String]) async {
@@ -198,6 +201,12 @@ enum GameboxCloud {
                     fputs("TonTon: save busy or recovery incomplete, launch stopped\n", stderr)
                     return
                 }
+                let readiness = syncLaunchState(save)
+                if readiness < 0 {
+                    fputs("TonTon: cloud comparison failed and no local save is available; launch stopped\n", stderr)
+                    exit(Preparation.unavailable.rawValue)
+                }
+                if readiness == 0 { exit(Preparation.deferred.rawValue) }
                 let result: Preparation = syncFlush(18_000) != 0 ? .compared : .deferred
                 exit(result.rawValue)
             }
@@ -213,7 +222,21 @@ enum GameboxCloud {
                 let preflight = Process()
                 preflight.executableURL = exe
                 preflight.arguments = ["--cloud-game", title, app.path, "prepare"]
-                compared = try prepareForLaunch(preflight)
+                switch try prepareForLaunch(preflight) {
+                case .compared: compared = true
+                case .deferred: break
+                case .unavailable:
+                    let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+                    _ = NSApplication.shared
+                    let alert = NSAlert()
+                    alert.messageText = chinese ? "暂未启动游戏" : "Game launch paused"
+                    alert.informativeText = chinese
+                        ? "无法核对 iCloud 备份，本机也没有可用的存档。为避免误开新游戏，请检查网络和 iCloud 后重试。"
+                        : "The iCloud backup could not be checked and no local save is available. Check your connection and iCloud, then try again."
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                    return
+                }
             }
             let configuration = NSWorkspace.OpenConfiguration()
             if args[3] == "1" { configuration.arguments = ["--no-launcher"] }
