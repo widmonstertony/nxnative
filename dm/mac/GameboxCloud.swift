@@ -170,6 +170,55 @@ enum GameboxCloud {
         return result
     }
 
+    // The child returns no receipt on a failed mount. Never flush an unverified store.
+    static func preparation(mount: () -> Int32, readiness: () -> Int32,
+                            flush: (Int32) -> Int32) -> Preparation? {
+        guard mount() == 0 else { return nil }
+        let state = readiness()
+        guard state >= 0 else { return .unavailable }
+        guard state > 0 else { return .deferred }
+        return flush(18_000) != 0 ? .compared : .deferred
+    }
+
+    /// The parent holds the session lock through the entire game and any final send.
+    /// Keep actual process status handling, environment selection and locking together.
+    struct Session {
+        let support: URL
+        let title: String
+        let overrides: [String: String]
+        let settings: [String: String]
+
+        var managed: Bool { usesOriginalBackups(overrides: overrides, settings: settings) }
+        var save: String { support.appendingPathComponent("save").path }
+
+        @MainActor func launch(activateExisting: () -> Bool, preflight: () throws -> Process,
+                               unavailable: () -> Void, play: ([String: String]) async throws -> Void,
+                               afterExit: (String, String) -> Void) async throws {
+            let lock = Darwin.open(support.appendingPathComponent(".tonton-cloud.lock").path,
+                                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard lock >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            defer { close(lock) }
+            guard flock(lock, LOCK_EX | LOCK_NB) == 0, !activateExisting() else { return }
+            var environment = overrides
+            var compared = false
+            if managed {
+                switch try prepareForLaunch(preflight()) {
+                case .compared: compared = true
+                case .deferred: break
+                case .unavailable: unavailable(); return
+                }
+                environment["DM_SAVE_SYNC"] = "0"
+            }
+            if environment["DM_SAVE"] == nil, settings["DM_SAVE"] == nil,
+               environment["DM_ROOT"] == nil, settings["DM_ROOT"] == nil {
+                environment["DM_SAVE"] = save
+            }
+            guard !activateExisting() else { return }
+            try await play(environment)
+            if compared { afterExit(save, title) }
+        }
+    }
+
     @MainActor static func run(_ args: [String]) async {
         guard enabled, args.count == 4, valid(args[1]), ["0", "1", "prepare"].contains(args[3]) else { return }
         let title = args[1]
@@ -189,75 +238,53 @@ enum GameboxCloud {
             let overrides = launchData.flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
             // Custom player saves and explicit folder transports retain their own location.
             // The managed path and the standalone launcher must agree on the save location.
-            let useCloud = usesOriginalBackups(overrides: overrides, settings: settings)
-            let save = support.appendingPathComponent("save").path
+            let session = Session(support: support, title: title, overrides: overrides, settings: settings)
+            let useCloud = session.managed
+            let save = session.save
             if useCloud {
                 unsetenv("DM_SAVE_SYNC")
                 setenv("DM_SAVE_SYNC_CHOICE", "ask", 1)
             }
             if args[3] == "prepare" {
                 guard useCloud else { return }
-                guard syncMount(save, title) == 0 else {
+                guard let receipt = preparation(mount: { syncMount(save, title) },
+                                                readiness: { syncLaunchState(save) },
+                                                flush: { syncFlush($0) }) else {
                     fputs("TonTon: save busy or recovery incomplete, launch stopped\n", stderr)
                     return
                 }
-                let readiness = syncLaunchState(save)
-                if readiness < 0 {
+                if receipt == .unavailable {
                     fputs("TonTon: cloud comparison failed and no local save is available; launch stopped\n", stderr)
-                    exit(Preparation.unavailable.rawValue)
                 }
-                if readiness == 0 { exit(Preparation.deferred.rawValue) }
-                let result: Preparation = syncFlush(18_000) != 0 ? .compared : .deferred
-                exit(result.rawValue)
+                exit(receipt.rawValue)
             }
-            let lock = Darwin.open(support.appendingPathComponent(".tonton-cloud.lock").path,
-                                   O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard lock >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-            defer { close(lock) }
-            guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { return }
-            if let game = running(id) { game.activate(); return }
-            var compared = false
-            if useCloud {
-                guard let exe = Bundle.main.executableURL else { return }
-                let preflight = Process()
-                preflight.executableURL = exe
-                preflight.arguments = ["--cloud-game", title, app.path, "prepare"]
-                switch try prepareForLaunch(preflight) {
-                case .compared: compared = true
-                case .deferred: break
-                case .unavailable:
-                    let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
-                    _ = NSApplication.shared
-                    let alert = NSAlert()
-                    alert.messageText = chinese ? "暂未启动游戏" : "Game launch paused"
-                    alert.informativeText = chinese
-                        ? "无法核对 iCloud 备份，本机也没有可用的存档。为避免误开新游戏，请检查网络和 iCloud 后重试。"
-                        : "The iCloud backup could not be checked and no local save is available. Check your connection and iCloud, then try again."
-                    NSApp.activate(ignoringOtherApps: true)
-                    alert.runModal()
-                    return
-                }
-            }
-            let configuration = NSWorkspace.OpenConfiguration()
-            if args[3] == "1" { configuration.arguments = ["--no-launcher"] }
-            var launchEnvironment: [String: String] = [:]
-            if let data = ProcessInfo.processInfo.environment["TONTON_GAME_ENV"]?.data(using: .utf8) {
-                launchEnvironment = (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
-            }
-            if useCloud {
-                launchEnvironment["DM_SAVE_SYNC"] = "0"
-            }
-            // Both transports use the existing local save. An explicit custom
-            // player/root remains authoritative. Never migrate saves on app moves.
-            if launchEnvironment["DM_SAVE"] == nil, settings["DM_SAVE"] == nil,
-               launchEnvironment["DM_ROOT"] == nil, settings["DM_ROOT"] == nil {
-                launchEnvironment["DM_SAVE"] = save
-            }
-            configuration.environment = launchEnvironment
-            if let game = running(id) { game.activate(); return }
-            let game = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
-            while !game.isTerminated { try await Task.sleep(for: .seconds(1)) }
-            if compared { _ = syncAfterExit(save, title) }
+            try await session.launch(activateExisting: {
+                guard let game = running(id) else { return false }
+                game.activate()
+                return true
+            }, preflight: {
+                guard let exe = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
+                let child = Process()
+                child.executableURL = exe
+                child.arguments = ["--cloud-game", title, app.path, "prepare"]
+                return child
+            }, unavailable: {
+                let chinese = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+                _ = NSApplication.shared
+                let alert = NSAlert()
+                alert.messageText = chinese ? "暂未启动游戏" : "Game launch paused"
+                alert.informativeText = chinese
+                    ? "无法核对 iCloud 备份，本机也没有可用的存档。为避免误开新游戏，请检查网络和 iCloud 后重试。"
+                    : "The iCloud backup could not be checked and no local save is available. Check your connection and iCloud, then try again."
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }, play: { environment in
+                let configuration = NSWorkspace.OpenConfiguration()
+                if args[3] == "1" { configuration.arguments = ["--no-launcher"] }
+                configuration.environment = environment
+                let game = try await NSWorkspace.shared.openApplication(at: app, configuration: configuration)
+                while !game.isTerminated { try await Task.sleep(for: .seconds(1)) }
+            }, afterExit: { _ = syncAfterExit($0, $1) })
         } catch {
             FileHandle.standardError.write(Data("TonTon: \(error.localizedDescription)\n".utf8))
         }
