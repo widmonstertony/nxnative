@@ -8,4 +8,9 @@ static inline UIEdgeInsets UIEdgeInsetsMake(CGFloat t, CGFloat l, CGFloat b, CGF
 static inline CGRect UIEdgeInsetsInsetRect(CGRect r, UIEdgeInsets i) {
     r.origin.x += i.left; r.origin.y += i.top; r.size.width -= i.left + i.right; r.size.height -= i.top + i.bottom; return r;
 }
+typedef NS_OPTIONS(NSUInteger, UIInterfaceOrientationMask) {
+    UIInterfaceOrientationMaskPortrait = 1u << 1,
+    UIInterfaceOrientationMaskPortraitUpsideDown = 1u << 2,
+    UIInterfaceOrientationMaskLandscape = (1u << 3) | (1u << 4),
+};
 @class UIView;
