@@ -607,7 +607,14 @@ HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification que
     void *event = get_event();
     void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
     if (!wait) die("nn::os::WaitSystemEvent missing");
-    do { wait(event); } while (!try_pop(&message));
+    do {
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
+        // The SDK wait has a native caller. Check the outer hook between
+        // waits, after both the event and queue locks have been released.
+        if (dm_guest_classic_is_gathering()) dm_guest_classic_at_wait((uintptr_t)__builtin_frame_address(0), 0);
+#endif
+        wait(event);
+    } while (!try_pop(&message));
     return message;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at

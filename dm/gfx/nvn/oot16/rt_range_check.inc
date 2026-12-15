@@ -50,7 +50,7 @@ static void rr_finish(int ranged) {
     NSArray *referencevis=@[refvis[0],refvis[1]];int refslot0=refslot[0],refslot1=refslot[1];vis_clear();free(g_vs);g_vs=oldvs;g_nvs=vsn;g_vscap=vscap;g_vis=oldvis;g_vis_n=visn;
     memcpy(&S,&ss,sizeof S);R=rs;g_exec_next=next;g_exec_cur=cur_op;g_vis_on=vis;g_vis_counting=counting;g_vis_cur=cur;g_vis_cur_pass=curpass;g_pso_dirty=g_dss_dirty=1;g_stat_pass=pass;g_stat_draw=draws;g_bw_load=load;g_bw_store=store;g_pass_full_rw=full;g_sd_dead_bytes=dead;g_sd_n_dead=ndead;g_sd_n_all=nall;
     uint64_t frame=g_rr_frame;unsigned vc=g_rr_s[1].indexed?g_rr_s[1].di.count:g_rr_s[1].dw.count;NSUInteger n=c.width*c.height;NSString *out=@(getenv("DM_NVN_RT_RANGE_CHECK"));
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb){unsigned long long diff[3]={0};
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> cb){unsigned long long diff[3]={0};
         unsigned long long av[2],rv[2];int as[2]={slot0,slot1},rs[2]={refslot0,refslot1};for(int k=0;k<2;k++){id<MTLBuffer> a=actualvis[k],r=referencevis[k];av[k]=((uint64_t *)a.contents)[as[k]];rv[k]=((uint64_t *)r.contents)[rs[k]];}if(use_before)av[0]-=*(uint64_t *)before.contents;const char *names[3]={"color","depth","stencil"};
         for(int k=0;k<3;k++){id<MTLBuffer> a=candidate[k],b=reference[k];size_t bp=k==2?1:4;for(NSUInteger j=0;j<n;j++)diff[k]+=memcmp((uint8_t *)a.contents+j*bp,(uint8_t *)b.contents+j*bp,bp)!=0;
             for(int m=0;m<2;m++){id<MTLBuffer> x=m?b:a;NSString *path=[NSString stringWithFormat:@"%@/F%llu_P%llu_%s_%s.raw",out,(unsigned long long)frame,(unsigned long long)pass,m?"reference":"candidate",names[k]];FILE *f=fopen(path.UTF8String,"wb");if(!f||fwrite(x.contents,1,n*bp,f)!=n*bp)MLOG("[RED] RT range check: writing raw file failed %s",path.UTF8String);if(f)fclose(f);}}
@@ -58,5 +58,5 @@ static void rr_finish(int ranged) {
         NSString *result=[out stringByAppendingPathComponent:@"CHECK_RESULTS.tsv"];FILE *rf=fopen(result.UTF8String,"a");if(rf){fprintf(rf,"%llu\t%llu\t%u\t%llu\t1\t%llu\t%llu\t%llu\t%llu\t%llu\t%lu\t%lu\n",(unsigned long long)frame,(unsigned long long)pass,vc,(unsigned long long)original_passes,(unsigned long long)original_bytes,(unsigned long long)candidate_bytes,diff[0],diff[1],diff[2],(unsigned long)n,(unsigned long)cb.status);fclose(rf);}else MLOG("[RED] RT range result: writing to disk failed");
         MLOG("%sRT range query F%llu P%llu original=%llu,%llu candidate=%llu,%llu",av[0]!=rv[0]||av[1]!=rv[1]?"[RED] ":"",(unsigned long long)frame,(unsigned long long)pass,rv[0],rv[1],av[0],av[1]);
         MLOG("%sRT range double render F%llu P%llu vc=%u original passes=%llu candidate passes=1 original model=%llu candidate model=%llu diff=%llu,%llu,%llu/%lu CB=%lu",diff[0]||diff[1]||diff[2]?"[RED] ":"",(unsigned long long)frame,(unsigned long long)pass,vc,(unsigned long long)original_passes,(unsigned long long)original_bytes,(unsigned long long)candidate_bytes,diff[0],diff[1],diff[2],(unsigned long)n,(unsigned long)cb.status);
-    }];g_rr_initial[0]=g_rr_initial[1]=nil;g_rr_checking=0;
+    })];g_rr_initial[0]=g_rr_initial[1]=nil;g_rr_checking=0;
 }

@@ -1,6 +1,8 @@
 #include <TargetConditionals.h>
 #if (TARGET_OS_IPHONE && !defined(DM_NVN_MODERN_RENDERER)) || defined(DM_NVN_LEGACY_RENDERER_TEST)
 #include "legacy/hle_nvn.c.inc"
+// Classic pacing has no window-change filter to reset.
+void dm_fstep_settle(void) {}
 #else
 // NVN interface layer: takes over the nvnBootstrapLoader imported by main; the NVN driver in sdk is not executed at all.
 // All 523 NVN names return counting thunks (nvn_thunks.S), and the thunks forward to the implementations here:

@@ -225,12 +225,17 @@ static id<MTLComputePipelineState> oot_wide_model_pipeline(bool no_varyings) {
 static void oot_init_mesh_reader(oot_mesh_companion *mesh, id<MTLLibrary> library, const char *key) {
     mesh->mesh = oot_companion_kernel(library, @"main0_k");
     mesh->mesh_z = oot_companion_kernel(library, @"main0_k_z");
-    NvShader *reader = [NvShader new];
-    reader->fn = [library newFunctionWithName:@"main0_kv"];
-    if (!reader->fn) MDIE("[RED] Missing Ocarina compute vertex reader: %s", key);
-    reader->nonpoint_fn = reader->fn;
-    reader->nonpoint_tried = 1;
-    snprintf(reader->key, sizeof reader->key, "%.16s_bk", key);
+    // The replay thread owns g_shcache. A pipeline claimed at startup
+    // contains this reader's identity. If replay wins, warm_claim will
+    // instead remap its private key to the reader registered here.
+    NSString *name = [NSString stringWithFormat:@"%.16s_bk", key];
+    NvShader *reader = g_shcache[name];
+    if (!reader) {
+        reader = oot_make_mesh_reader(name, library);
+        if (!reader) MDIE("[RED] Missing Ocarina compute vertex reader: %s", key);
+        if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+        g_shcache[name] = reader;
+    }
     mesh->reader = reader;
 
     NSString *path = [NSString stringWithFormat:@"%@/%.16s_bc.metallib", g_msl_dir, key];

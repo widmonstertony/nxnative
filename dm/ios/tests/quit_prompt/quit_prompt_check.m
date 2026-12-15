@@ -3,6 +3,7 @@
 // With QP_CAPTURE_DIR set it also draws the prompt over a phone screen to PNGs (quit-<screen>-<language>.png), for visual QA.
 #import <AppKit/AppKit.h>
 #import "quit_prompt.h"
+#import "DmQuitText.h"
 #include <stdio.h>
 
 static int g_fail;
@@ -114,6 +115,28 @@ int main(void) {
         };
         int ns = (int)(sizeof screens / sizeof *screens), nw = (int)(sizeof k_words / sizeof *k_words);
         check_states();
+        setenv("DM_LANG", "zh-Hans", 1);
+        unsetenv("DM_HOME_QUIT_TEXT");
+        NSArray *cn = dm_current_quit_words();
+        if (![dm_quit_menu_title(cn) isEqual:@"\u9000\u51FA\u6E38\u620F"] ||
+            ![cn[HQ_TEXT_QUIT] isEqual:@"\u9000\u51FA"] || ![cn[HQ_TEXT_CANCEL] isEqual:@"\u53D6\u6D88"]) FAIL("simplified Chinese");
+        setenv("DM_LANG", "zh_HK", 1);
+        if (![dm_quit_menu_title(dm_current_quit_words()) isEqual:@"\u9000\u51FA\u904A\u6232"]) FAIL("traditional Chinese");
+        setenv("DM_LANG", "en-US", 1);
+        if (![dm_quit_menu_title(dm_current_quit_words()) isEqual:@"Quit game"]) FAIL("English after Chinese");
+        NSArray *custom = dm_quit_words(@"zh", @"\\nCustom?\\n\\nLeave\n");
+        if (![dm_quit_menu_title(custom) isEqual:@"Custom"] || ![custom[HQ_TEXT_QUIT] isEqual:@"Leave"] ||
+            ![custom[HQ_TEXT_CANCEL] isEqual:cn[HQ_TEXT_CANCEL]]) FAIL("partial launcher overrides");
+        for (NSString *tag in @[@"zh-Hans", @"zh-Hant", @"en", @"ja", @"ko", @"de", @"fr", @"es", @"it", @"nl", @"pt", @"ru", @"pl", @"th", @"sv"]) {
+            setenv("DM_LANG", tag.UTF8String, 1);
+            if (![dm_shelf_status(DM_RETURNING) containsString:@"TonTon"] ||
+                !dm_shelf_status(DM_RETURN_RETRY).length || !dm_shelf_status(DM_RETURN_FAILED).length)
+                FAIL("shelf status %s", tag.UTF8String);
+            NSArray<NSString *> *w = dm_current_quit_words();
+            Words row = {tag.UTF8String, w[HQ_TEXT_TITLE].UTF8String, w[HQ_TEXT_NOTE].UTF8String,
+                         w[HQ_TEXT_QUIT].UTF8String, w[HQ_TEXT_CANCEL].UTF8String};
+            for (int i = 0; i < ns; i++) check_layout(&screens[i], &row);
+        }
         for (int i = 0; i < ns; i++) for (int j = 0; j < nw; j++) check_layout(&screens[i], &k_words[j]);
         // a label longer than any language's is made smaller, never wider than its pill
         qp_layout l = qp_layout_make(CGSizeMake(852, 393), @"Quit?", @"", @"Quit this game right now", @"Cancel", 1);

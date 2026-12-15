@@ -20,7 +20,7 @@ static int oot_fg_on(void) {
     int v = atomic_load_explicit(&g_oot_fg_mode, memory_order_relaxed);
     if (v >= 0) return v;
     const char *e = getenv("DM_FRAMEGEN");
-    v = (e && atoi(e) > 0) ? 1 : 0;
+    v = (e && (atoi(e) > 0 || !strcmp(e, "opticalflow"))) ? 1 : 0;
     atomic_store_explicit(&g_oot_fg_mode, v, memory_order_relaxed);
     if (v) MLOG("frame generation (DM_FRAMEGEN=1, classic Metal 3): synthesizes halfway 60 fps frames via fgwarp.metal");
     return v;
@@ -62,7 +62,7 @@ typedef struct {
 static oot_fg_slot g_oot_fg_ring[OOT_FG_RING];
 static uint64_t g_oot_fg_seq = 0;
 static double g_oot_fg_last_ts = 0;
-static uint64_t g_oot_fg_made = 0;
+static _Atomic uint64_t g_oot_fg_displayed;
 static _Atomic uint64_t g_oot_fg_slot_done[OOT_FG_RING];
 static uint64_t g_oot_fg_slot_submitted[OOT_FG_RING];
 static pthread_mutex_t g_oot_fg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -210,14 +210,17 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
     }
 
     oot_fg_slot *cur = &g_oot_fg_ring[k];
+    cur->seq = 0;   // A failed allocation or encoder must not become history.
     if (!cur->tex || cur->fmt != raw.pixelFormat || cur->w != cw || cur->h != ch) {
         cur->tex = oot_fgw_tex(raw.pixelFormat, cw, ch);
         cur->gen = oot_fgw_tex(raw.pixelFormat, cw, ch);
         for (int l = 0; l < OOT_FG_LEVELS; l++) cur->pyr[l] = oot_fgw_tex(MTLPixelFormatR16Float, g_oot_fgw_lw[l], g_oot_fgw_lh[l]);
         cur->fmt = raw.pixelFormat; cur->w = cw; cur->h = ch;
-        if (!cur->tex || !cur->gen || !cur->pyr[0]) return 0;
+        for (int l = 0; l < OOT_FG_LEVELS; l++) {
+            if (!cur->gen || !cur->pyr[l]) { cur->tex = nil; return 0; }
+        }
+        if (!cur->tex) return 0;
     }
-    cur->seq = seq;
 
     double now_ts = CACurrentMediaTime();
     double dt = g_oot_fg_last_ts > 0 ? (now_ts - g_oot_fg_last_ts) : 0;
@@ -225,7 +228,7 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
 
     oot_fg_slot *prev = &g_oot_fg_ring[pk];
     oot_fg_slot *prev2 = &g_oot_fg_ring[p2k];
-    int can_gen = (prev->seq + 1 == seq && prev->tex && prev->pyr[0] &&
+    int can_gen = (prev->seq && prev->seq + 1 == seq && prev->tex && prev->pyr[0] &&
                    prev->fmt == raw.pixelFormat && prev->w == cw && prev->h == ch &&
                    dt > 0.004 && dt < 0.120);
 
@@ -272,7 +275,7 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         oot_fgw_disp(ce, OOT_FGW_MEDIAN, g_oot_fgw_mv[0], g_oot_fgw_mvf, nil, nil, nil, nil, -1, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
         oot_fgw_disp(ce, OOT_FGW_CONF, cur->pyr[0], prev->pyr[0], g_oot_fgw_mvf, g_oot_fgw_conf, nil, cur->params, 6, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
         oot_fgw_disp(ce, OOT_FGW_PIN, g_oot_fgw_mvf, g_oot_fgw_conf, g_oot_fgw_mvp, nil, nil, nil, -1, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
-        id<MTLTexture> p2_tex = (prev2->seq + 2 == seq && prev2->tex && prev2->fmt == raw.pixelFormat && prev2->w == cw && prev2->h == ch) ? prev2->tex : prev->tex;
+        id<MTLTexture> p2_tex = (prev2->seq && prev2->seq + 2 == seq && prev2->tex && prev2->fmt == raw.pixelFormat && prev2->w == cw && prev2->h == ch) ? prev2->tex : prev->tex;
         oot_fgw_disp(ce, OOT_FGW_PICK, prev->tex, cur->tex, g_oot_fgw_mvp, g_oot_fgw_msel, nil, cur->params, 6, g_oot_fgw_msel.width, g_oot_fgw_msel.height);
         oot_fgw_disp(ce, OOT_FGW_INTERP, prev->tex, cur->tex, g_oot_fgw_msel, cur->gen, p2_tex, nil, -1, cw, ch);
         did_gen = 1;
@@ -286,18 +289,18 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         if (dr_gen && present_encode_m4(fcb, cur->gen, dr_gen.texture, NULL, 3 + k)) {
             presented = 1;
 #if !TARGET_OS_SIMULATOR
-            [dr_gen addPresentedHandler:^(id<MTLDrawable> d) {
-                if (d.presentedTime > 0) atomic_fetch_add(&g_displayed_n, 1);
-            }];
+            [dr_gen addPresentedHandler:classic_track_drawable(^(id<MTLDrawable> d) {
+                if (d.presentedTime > 0) atomic_fetch_add(&g_oot_fg_displayed, 1);
+            })];
 #endif
-            [fcb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+            [fcb addScheduledHandler:classic_track_command(^(id<MTLCommandBuffer> scheduled) {
                 (void)scheduled;
 #if TARGET_OS_SIMULATOR
                 [dr_gen present];
 #else
                 [dr_gen presentAfterMinimumDuration:half_p];
 #endif
-            }];
+            })];
         }
     }
 
@@ -305,18 +308,18 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
     uint64_t done_seq = seq;
     NSUInteger log_w = cw, log_h = ch;
     int log_gen = presented;
-    [fcb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+    [fcb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) {
         if (log_gen && c.GPUEndTime > c.GPUStartTime) oot_fg_gpu_note(c.GPUEndTime - c.GPUStartTime, log_w, log_h);
         pthread_mutex_lock(&g_oot_fg_mu);
         atomic_store_explicit(&g_oot_fg_slot_done[slot_idx], done_seq, memory_order_release);
         pthread_cond_broadcast(&g_oot_fg_cv);
         pthread_mutex_unlock(&g_oot_fg_mu);
-    }];
+    })];
     g_oot_fg_slot_submitted[k] = seq;
     [fcb commit];
+    cur->seq = seq;
 
     if (presented) {
-        g_oot_fg_made++;
         if (out_half_period) *out_half_period = half_p;
         return 1;
     }

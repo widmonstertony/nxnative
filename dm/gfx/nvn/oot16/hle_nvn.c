@@ -1407,7 +1407,15 @@ static int g_susp, g_inflight_api;
 __thread _Atomic int dm_host_work;   // see dm.h (defined here: the graphics unit tests compile this file but not hle_thread.c)
 static void gfx_enter(void) { pthread_mutex_lock(&g_susp_mu); while (g_susp) pthread_cond_wait(&g_susp_cv, &g_susp_mu); g_inflight_api++; pthread_mutex_unlock(&g_susp_mu); dm_host_work++; }
 static void gfx_leave(void) { dm_host_work--; pthread_mutex_lock(&g_susp_mu); g_inflight_api--; pthread_cond_broadcast(&g_susp_cv); pthread_mutex_unlock(&g_susp_mu); }
-void dm_gfx_enter(void) { gfx_enter(); }   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+static _Atomic int g_non_nvn_backend;
+#endif
+void dm_gfx_enter(void) {
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+    atomic_store(&g_non_nvn_backend, 1);
+#endif
+    gfx_enter();
+}   // the same gate for the Vulkan layer's submits and presents (dm/gfx/vk)
 void dm_gfx_leave(void) { gfx_leave(); }
 __attribute__((weak)) void dm_vk_drain(void) {}   // dm/gfx/vk/hle_vk.m: wait for the Vulkan layer's queue (the graphics unit tests do not link it)
 __attribute__((weak)) void dm_gl_drain(void) {}   // dm/gfx/gl/hle_gl.m: the same for the GL layer
@@ -1426,7 +1434,25 @@ void dm_gfx_suspend(int on) {
 // The first submission's prepare step (mtl_prepare: the prewarm and the pipeline prebuild) loads shaders and builds pipelines and submits no GPU work, so it runs under the lock but outside the
 // graphics gate: inside it, going to the background meanwhile (dm_gfx_suspend, on the main thread) waited for it, minutes on a first start. It stays host work for the guest scheduler. The lock
 // comes before the gate: a second submission waiting for it must not count as in flight, or the suspend waits for it while the first waits to enter the closed gate holding the lock
+static _Atomic uint64_t g_oot_replay_period_ns;
+static double declare_frame_cpu(const char *thread, uint64_t period_ns, uint64_t comp_ns);
 #include "nvn_oot_queue_legacy.inc"
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+int mtl_classic_gpu_stop(uint64_t timeout_ns);
+int dm_gfx_classic_can_stop_for_shell(void) { return !atomic_load(&g_non_nvn_backend); }
+int dm_gfx_classic_stop_for_shell(uint64_t timeout_ns) {
+    if (!dm_gfx_classic_can_stop_for_shell()) return 0;
+    uint64_t deadline = now_ns() + timeout_ns;
+    pthread_mutex_lock(&g_susp_mu);
+    int idle = !g_inflight_api;
+    if (idle) g_susp = 1;
+    pthread_mutex_unlock(&g_susp_mu);
+    if (!idle || !nq_retire(deadline)) return 0;
+    uint64_t now = now_ns();
+    if (now >= deadline || !mtl_classic_gpu_stop(deadline - now)) return 0;
+    return 1;
+}
+#endif
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     if (oot_queue_on()) {
         ((queue_t *)q)->submits++;
@@ -1813,16 +1839,25 @@ static void slow_emit(uint64_t f) {
 // DM_RT_COMP=<ms> fixes the declaration; default auto = every 120 frames take the larger of 1.25 × the p90 and 1.1 × the peak of this thread's per-frame CPU time and re-declare if it differs from the declared value by > 15% (capped at 0.9 × period).
 // DM_RT=0 leaves the acquire thread on the standard policy (its QoS only), for power A/B: the real-time declaration is how the performance controller learns the frame deadline, and it may hold the clock up for it
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: the present thread gets no time-constraint policy (QoS only)"); } return v; }
-static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
-    if (!rt_on()) return;
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+static double declare_frame_cpu(const char *thread, uint64_t period_ns, uint64_t comp_ns) {
+    mach_timebase_info_data_t tb;
+    if (!period_ns || mach_timebase_info(&tb) != KERN_SUCCESS || !tb.numer) return 0;
     if (comp_ns < 1000000ull) comp_ns = 1000000ull; if (comp_ns > period_ns * 9 / 10) comp_ns = period_ns * 9 / 10;
     thread_time_constraint_policy_data_t p = {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
         .constraint = (uint32_t)(period_ns * tb.denom / tb.numer), .preemptible = 1};
     kern_return_t kr = thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    if (kr == KERN_SUCCESS) { g_rt_comp_ms = comp_ns / 1e6; g_rt_period_ms = period_ns / 1e6; }
-    LOG("[nvn] present thread time-constraint policy (period %.3f ms, computation %.3f ms) %s", period_ns / 1e6, comp_ns / 1e6, kr == KERN_SUCCESS ? "set" : "failed to set");
+    LOG("[nvn] %s thread time-constraint policy (period %.3f ms, computation %.3f ms) %s", thread, period_ns / 1e6, comp_ns / 1e6, kr == KERN_SUCCESS ? "set" : "failed to set");
+    return kr == KERN_SUCCESS ? comp_ns / 1e6 : 0;
+}
+static void set_time_constraint_comp(uint64_t period_ns, uint64_t comp_ns) {
+    if (!rt_on()) return;
+    double ms = declare_frame_cpu("present", period_ns, comp_ns);
+    if (ms > 0) {
+        g_rt_comp_ms = ms;
+        g_rt_period_ms = period_ns / 1e6;
+        atomic_store_explicit(&g_oot_replay_period_ns, period_ns, memory_order_relaxed);
+    }
 }
 static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
 // The fixed value, or in auto mode the computation declared so far (auto's starting value of 2 ms only the first time): a reset to 2 ms at each period change under-declared the thread until the next p90

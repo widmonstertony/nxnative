@@ -1,3 +1,6 @@
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+#include "legacy/nvn_pipeline_cache.h"
+#else
 // Traditional Metal binary archives. No Metal 4 APIs or game-state serialization.
 #pragma once
 #include <stdint.h>
@@ -13,4 +16,6 @@ void nvn_cache_flush_async(void);
 id<MTLRenderPipelineState> nvn_cached_render(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, NSError **error);
 id<MTLRenderPipelineState> nvn_cached_render_specialized(id<MTLDevice> device, MTLRenderPipelineDescriptor *desc, int specialized, NSError **error);
 id<MTLComputePipelineState> nvn_cached_compute(id<MTLDevice> device, id<MTLFunction> function, NSError **error);
+#endif
+
 #endif

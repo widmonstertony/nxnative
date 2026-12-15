@@ -24,6 +24,7 @@ int front_screen_max_fps(void) { return atomic_load(&g_ios_screen_hz); }
 void mtl_framegen_counts(uint64_t *,uint64_t *,uint64_t *);
 int mtl_framegen_supported(void);
 #include "DmGraphicsCapabilities.h"
+#include "DmQuitText.h"
 
 UIView *dm_gamepad_view(CGRect frame);
 void dm_gamepad_set_active(int active);
@@ -246,11 +247,12 @@ static void launcher_done(void) { [g_root startGame]; }
 }
 - (void)confirmShelfReturn {
     if (self.presentedViewController || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
-    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"\u8FD4\u56DE\u6E38\u620F\u5323"
-        message:@"\u8BF7\u5148\u5728\u6E38\u620F\u91CC\u4FDD\u5B58\u8FDB\u5EA6\u3002" preferredStyle:UIAlertControllerStyleAlert];
-    [prompt addAction:[UIAlertAction actionWithTitle:@"\u53D6\u6D88" style:UIAlertActionStyleCancel handler:nil]];
+    NSArray *words = dm_current_quit_words();
+    UIAlertController *prompt = [UIAlertController alertControllerWithTitle:words[HQ_TEXT_TITLE]
+        message:words[HQ_TEXT_NOTE] preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addAction:[UIAlertAction actionWithTitle:words[HQ_TEXT_CANCEL] style:UIAlertActionStyleCancel handler:nil]];
     __weak DmRootVC *owner = self;
-    [prompt addAction:[UIAlertAction actionWithTitle:@"\u8FD4\u56DE\u5217\u8868" style:UIAlertActionStyleDefault
+    [prompt addAction:[UIAlertAction actionWithTitle:words[HQ_TEXT_QUIT] style:UIAlertActionStyleDefault
         handler:^(__unused UIAlertAction *action) {
             front_ios_classic_request_return(^(NSString *message, BOOL canRetry) {
                 DmRootVC *view = owner;
@@ -542,14 +544,15 @@ bool dm_setting_live(const char *env, const char *value) {
 }
 
 void *dm_quit_menu(void) {
-    UIAction *quit = [UIAction actionWithTitle:@"Quit game" image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *action) {
+    NSArray<NSString *> *words = dm_current_quit_words();
+    UIAction *quit = [UIAction actionWithTitle:dm_quit_menu_title(words) image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *action) {
         (void)action;
         UIViewController *vc = g_root;
         if (!vc) return;
         while (vc.presentedViewController) vc = vc.presentedViewController;
-        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Quit game?" message:nil preferredStyle:UIAlertControllerStyleAlert];
-        [prompt addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [prompt addAction:[UIAlertAction actionWithTitle:@"Quit" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *confirm) {
+        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:words[HQ_TEXT_TITLE] message:words[HQ_TEXT_NOTE] preferredStyle:UIAlertControllerStyleAlert];
+        [prompt addAction:[UIAlertAction actionWithTitle:words[HQ_TEXT_CANCEL] style:UIAlertActionStyleCancel handler:nil]];
+        [prompt addAction:[UIAlertAction actionWithTitle:words[HQ_TEXT_QUIT] style:UIAlertActionStyleDestructive handler:^(UIAlertAction *confirm) {
             (void)confirm;
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
             if (front_ios_classic_can_request_return()) front_ios_classic_request_return(^(NSString *status, BOOL finished) { (void)status; (void)finished; });

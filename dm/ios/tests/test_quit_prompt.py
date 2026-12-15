@@ -20,6 +20,16 @@ HERE = Path(__file__).resolve().parent
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang"), "needs clang and the Mac's Core Animation")
 class QuitPromptTests(unittest.TestCase):
+    def test_library_return_and_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "return_check"
+            subprocess.run(["clang", "-fobjc-arc", "-Wall", "-Werror", "-I", str(IOS / "Sources"),
+                            "-I", str(IOS / "LibraryApp/Sources"), "-I", str(IOS.parent / "host"),
+                            str(HERE / "quit_prompt/return_check.m"), "-framework", "Foundation",
+                            "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=10)
+            subprocess.run([str(exe), "refuse-gpu-fence"], check=True, timeout=10)
+
     def test_states_layout_and_hits(self):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "quit_prompt_check"

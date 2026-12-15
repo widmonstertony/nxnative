@@ -591,6 +591,7 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     [c connectPeripheral:p options:opts];
     NSUUID *id = p.identifier; __weak CBCentralManager *wc = c;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (!wc || wc != g_central) return;
         S2Session *t = g_sessions[id];
         if (t && t.peripheral.state != CBPeripheralStateConnected) { LOG("[sw2] connecting timed out"); [wc cancelPeripheralConnection:t.peripheral]; s2_session_closed(t); }
     });
@@ -653,3 +654,22 @@ int dm_switch2_start(const dm_switch2_front *front) {
     s2_central_start();   // the main queue: the pad callbacks run where the front end's do. On the Mac this Mac's address is read once Bluetooth is allowed (centralManagerDidUpdateState)
     return 1;
 }
+
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)
+// Main queue, before handing controller ownership back to the library.
+void dm_switch2_shelf_stop(void) {
+    if (!g_central) return;
+    g_central.delegate = nil;
+    if (g_central.isScanning) [g_central stopScan];
+    for (S2Session *session in g_sessions.allValues) {
+        session.peripheral.delegate = nil;
+        [g_central cancelPeripheralConnection:session.peripheral];
+        [session teardown];
+    }
+    [g_sessions removeAllObjects];
+    s2_rumble_timer();
+    g_sessions = nil;
+    g_delegate = nil;
+    g_central = nil;
+}
+#endif

@@ -6,9 +6,17 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../../games/0400486024DEC000/ios16_shelf.h"
+enum { TEST_MAIN = 0x10000000, TEST_SDK = 0x20000000 };
+static module_t test_main = {.base = (void *)TEST_MAIN, .text_end = 0x3000000,
+    .build_id = "e0f3ccfaf50065ae4ea01eb5aeb13b1a"};
+static module_t test_sdk = {.base = (void *)TEST_SDK, .text_end = 0x200000,
+    .build_id = "1643a838814f9c10c696f930ed681e7f"};
 enum { TEST_GUEST_BASE = 0x0eed000, TEST_GUEST_PC = TEST_GUEST_BASE + 4, TEST_PATCH = 0x4000, TEST_RETURN = 0x0bbe000 };
 module_t *module_of(const void *p) {
     static module_t m = {.base = (void *)TEST_GUEST_BASE, .text_end = 0x1000, .patch_off = TEST_PATCH, .patch_len = 0x1000, .size = TEST_PATCH + 0x1000};
+    if ((uintptr_t)p - TEST_MAIN < test_main.text_end) return &test_main;
+    if ((uintptr_t)p - TEST_SDK < test_sdk.text_end) return &test_sdk;
     return (uintptr_t)p - TEST_GUEST_BASE < m.size ? &m : NULL;
 }
 
@@ -316,6 +324,27 @@ static void *retire_worker(void *arg) {
     assert(!retire_stack_root(t)); // a plain guest PC isn't a registered gate return
     regs[30] = TEST_GUEST_BASE + TEST_PATCH + 8;
     assert(retire_stack_root(t));
+#if defined(__aarch64__)
+    // Build actual arm64 signed backtrace records for the guest and root.
+    for (int i = 1; i < 4; i += 2) {
+        register uintptr_t lr __asm__("x30") = frames[i];
+        __asm__("pacibsp" : "+r"(lr));
+        if (i == 3) frames[i] = lr;
+        else assert(retire_frame_pc(lr) == frames[i]);
+    }
+    assert(retire_stack_root(t));
+    frames[3] = TEST_RETURN;
+#endif
+    // Guest SP is 16-byte aligned but a frame pair can start at SP+8.
+    _Alignas(16) uint64_t odd[6] = {0, TEST_GUEST_PC, 0, 0, TEST_RETURN, 0};
+    odd[0] = (uintptr_t)&odd[3];
+    regs[99] = (uintptr_t)odd;
+    t->retirement_stack_top = (uintptr_t)(odd + 6);
+    assert(retire_stack_root(t));
+    odd[4] = 0x1234;
+    assert(!retire_stack_root(t));
+    regs[99] = (uintptr_t)frames;
+    t->retirement_stack_top = (uintptr_t)(frames + 4);
     frames[0] = (uintptr_t)frames; // cycle
     assert(!retire_stack_root(t));
     frames[0] = (uintptr_t)(frames + 4); // past stack
@@ -338,7 +367,30 @@ static void *retire_worker(void *arg) {
     return NULL;
 }
 
+static void check_network_wait_frames(void) {
+    uintptr_t poll = TEST_MAIN + 0x21f23c0, fiber = TEST_SDK + 0x16d440;
+    assert(oot_poll_fiber_root(poll, fiber, 0));
+    assert(!oot_poll_fiber_root(poll, fiber, 8));
+    assert(!oot_poll_fiber_root(poll + 4, fiber, 0));
+    assert(!oot_poll_fiber_root(poll, fiber + 4, 0));
+    _Alignas(16) uintptr_t record[48] = {0};
+    uintptr_t fp = (uintptr_t)record, top = fp + sizeof record;
+    record[10] = TEST_MAIN + 0x21f9488;
+    record[6] = TEST_MAIN + 0x21e3ec8;
+    assert(oot_timer_parent(fp, top, TEST_SDK + 0x171a48, TEST_MAIN + 0x21e70bc) == fp + 240);
+    assert(oot_timer_parent(fp, top, TEST_SDK + 0x171940, TEST_MAIN + 0x21e70d0) == fp + 112);
+    assert(!oot_timer_parent(fp, fp + 48, TEST_SDK + 0x171940, TEST_MAIN + 0x21e70d0));
+    assert(!oot_timer_parent(fp, top, TEST_SDK + 0x171940, TEST_MAIN + 0x21e70bc));
+    record[6] = 0x1234;
+    assert(!oot_timer_parent(fp, top, TEST_SDK + 0x171940, TEST_MAIN + 0x21e70d0));
+    test_main.build_id[0] = '0';
+    assert(!oot_poll_fiber_root(poll, fiber, 0));
+    assert(!oot_timer_parent(fp, top, TEST_SDK + 0x171a48, TEST_MAIN + 0x21e70bc));
+    test_main.build_id[0] = 'e';
+}
+
 static void retirement_boundaries(int managed) {
+    check_network_wait_frames();
     // The coordinator is a shell thread, excluded from the guest registry.
     assert(!pthread_key_create(&g_keythr, NULL));
     retire_test clean = {.t = new_thread()}, native = {.t = new_thread(), .native_frame = 1};

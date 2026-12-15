@@ -1187,7 +1187,9 @@ static void store_lock_atfork_child(void) {
     pthread_mutex_unlock(&g_store_lock_mu);
 }
 static void store_lock_init(void) {
+#if !defined(DM_CLASSIC_SHELF_LIFECYCLE)
     pthread_atfork(store_lock_atfork_prepare, store_lock_atfork_parent, store_lock_atfork_child);
+#endif
 }
 
 static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *token_out) {
@@ -1273,6 +1275,27 @@ void save_store_release(uint64_t token) {
     }
     pthread_mutex_unlock(&g_store_lock_mu);
     if (close_fd >= 0) close(close_fd);
+}
+
+// A shell restores this image's writable sections between launches. If we
+// only reset the table, its flock fds survive invisibly in the process and
+// the next launch cannot mount the same save. Never unlink a lock file.
+int save_store_release_for_shell(void) {
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; ++i) {
+        if (g_store_locks[i].temp_refs) {
+            pthread_mutex_unlock(&g_store_lock_mu);
+            return 0;
+        }
+    }
+    int ok = 1;
+    for (size_t i = 0; i < g_store_lock_n; ++i)
+        if (close(g_store_locks[i].fd)) ok = 0;
+    free(g_store_locks);
+    g_store_locks = NULL;
+    g_store_lock_n = g_store_lock_cap = 0;
+    pthread_mutex_unlock(&g_store_lock_mu);
+    return ok;
 }
 
 // ---------- the host: per-user mounts, the shared sender, flushes ----------

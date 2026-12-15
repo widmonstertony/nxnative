@@ -131,8 +131,13 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
         return _build_framework(engine, patched, work, title, modules, minimum, name, display_version,
                                 jobs, env, package_version, classic_shelf, shader_chain)
     if (title != OOT_TITLE or package_version != OOT_BUILD or set(modules) != OOT_MODULES.keys()
-            or minimum == '26.0' or classic_shelf):
+            or minimum == '26.0'):
         raise ValueError('The retained Ocarina chain requires v131072 and the iOS 16.1/17 independent host')
+    # The 16.1 presenter has a joinable worker. The 17 display-link owner
+    # has a different lifecycle and must not advertise that capability.
+    if classic_shelf and minimum != '16.1':
+        raise ValueError('Ocarina library return requires the iOS 16.1 presenter')
+    classic_shelf = minimum == '16.1'
     fixups = {module: (patched / f'{module}.fixups.tsv').read_text() for module in modules}
     for module, build_id in OOT_MODULES.items():
         if f'# BUILD_ID\t{build_id}' not in fixups[module].splitlines():

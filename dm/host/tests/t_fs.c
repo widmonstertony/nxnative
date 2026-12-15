@@ -916,6 +916,15 @@ int main(void) {
         CHECK(fcntl(file_fd, F_GETFD) == -1 && errno == EBADF && fcntl(dir_fd, F_GETFD) == -1 && errno == EBADF,
               "exit closes abandoned guest descriptors");
         CHECK(fcntl(shell, F_GETFD) != -1 && same(committed, "committed"), "exit retains the shell descriptor and prior committed save");
+        uint64_t token = 0;
+        CHECK(save_store_acquire_temp(first, &token) == SS_LOCK_OK && token, "temporary owner borrows the store");
+        CHECK(!save_store_release_for_shell(), "a pending temporary owner prevents a shelf reset");
+        save_store_release(token);
+        CHECK(save_store_release_for_shell(), "release persistent descriptors before resetting the framework");
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK && read_fs("save:/slot", buf, sizeof buf) && !strcmp(buf, "committed"),
+              "same process reopens the same committed save after shelf return");
+        dm_fs_teardown();
+        CHECK(save_store_release_for_shell(), "second shelf return releases the remounted store");
         setenv("DM_SAVE", second, 1);
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && read_fs("save:/slot", buf, sizeof buf) && !strcmp(buf, "next game"),
               "the next game can reuse the guest mount name with its own save");

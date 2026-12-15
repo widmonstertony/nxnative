@@ -12,7 +12,7 @@ static void legacy_geo_cpu_snapshot(void) {
     id<MTLCommandBuffer> cb=g_cb;if(!cb)MDIE("[RED] Geometry snapshot outside replay");
     uint64_t frame=atomic_load(&g_cur_frame);gpu_tag_begin(frame);
     NSArray<NvDeferredRelease*> *retire=defer_take_cut_batch();
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done){gpu_tag_done(frame,done.GPUStartTime,done.GPUEndTime);defer_release_batch(retire);}];
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> done){gpu_tag_done(frame,done.GPUStartTime,done.GPUEndTime);defer_release_batch(retire);})];
     res_commit();
     oot_sample_command_commit(cb, "geometry-snapshot");
     [cb commit];[cb waitUntilCompleted];

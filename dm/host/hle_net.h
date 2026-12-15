@@ -16,6 +16,22 @@ long dm_sk_sendto(int fd, const void *data, unsigned long size, int flags, const
 long dm_sk_read(int fd, void *data, unsigned long size);
 long dm_sk_write(int fd, const void *data, unsigned long size);
 int dm_sk_poll(void *fds, uint64_t count, int milliseconds);
+// The network dispatcher can loop entirely inside Poll without an SVC.
+// Check only the outer hook, after the descriptor mutex has been released.
+static inline __attribute__((always_inline)) int dm_sk_poll_hook(void *fds, uint64_t count, int ms) {
+    int result = dm_sk_poll(fds, count, ms);
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)
+    if (dm_guest_classic_is_gathering()) {
+        uintptr_t frame = dm_bigstack_guest_frame(__builtin_return_address(0));
+        if (frame) {
+            // x29 of the switching trampoline identifies its guest record.
+            uintptr_t saved = *(const uintptr_t *)__builtin_frame_address(0);
+            if (saved == frame) dm_guest_classic_at_wait(frame, 1);
+        }
+    }
+#endif
+    return result;
+}
 int dm_sk_select(int nfds, uint64_t *read, uint64_t *write, uint64_t *except, const int64_t *timeout);
 int dm_sk_listen(int fd, int backlog);   // offline: -1, ENETDOWN
 int dm_sk_accept(int fd, void *addr, unsigned *size);   // offline: -1, ENETDOWN

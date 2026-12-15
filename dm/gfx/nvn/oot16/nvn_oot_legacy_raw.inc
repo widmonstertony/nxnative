@@ -377,6 +377,7 @@ static OotFoliageCompleteMap *oot_foliage_complete_map(void) {
     return result;
 }
 
+static OotFoliageCompleteMap *g_oot_resident_map;
 static OotFoliageCompleteMap *oot_foliage_resident_map(uint64_t target) {
     // The slow path already admits an unseen base. Here the original
     // address map and the proven pointer must share a pool generation.
@@ -392,43 +393,43 @@ static OotFoliageCompleteMap *oot_foliage_resident_map(uint64_t target) {
     }
     if (low == 1 || table[low - 1].hi < target + 8) return nil;
 
-    static OotFoliageCompleteMap *resident;
-    if (resident && resident->table == g_oot_raw_map) return resident;
+    if (g_oot_resident_map && g_oot_resident_map->table == g_oot_raw_map) return g_oot_resident_map;
     enum { keep_available = 1536u << 20 };
     if ((uint64_t)os_proc_available_memory() < keep_available + oot_foliage_working_bytes(OOT_FOLIAGE_GPU_TASKS))
         return nil;
-    resident = [OotFoliageCompleteMap new];
-    resident->table = g_oot_raw_map;
-    resident->gpu = g_oot_raw_map_gpu;
-    resident->generation = g_oot_raw_gen;
-    resident->task_chunk = OOT_FOLIAGE_GPU_TASKS;
-    resident->resources = g_oot_raw_pools;
-    resident->vector = g_oot_raw_pool_vector;
-    return resident;
+    g_oot_resident_map = [OotFoliageCompleteMap new];
+    g_oot_resident_map->table = g_oot_raw_map;
+    g_oot_resident_map->gpu = g_oot_raw_map_gpu;
+    g_oot_resident_map->generation = g_oot_raw_gen;
+    g_oot_resident_map->task_chunk = OOT_FOLIAGE_GPU_TASKS;
+    g_oot_resident_map->resources = g_oot_raw_pools;
+    g_oot_resident_map->vector = g_oot_raw_pool_vector;
+    return g_oot_resident_map;
 }
 
 enum { OOT_FOLIAGE_COLOR_WINDOWS = 6 };
+
+static struct {
+    id<MTLBuffer> source;
+    OotFoliageCompleteMap *map;
+    oot_foliage_write_range bounds[OOT_FOLIAGE_COLOR_WINDOWS];
+    unsigned count;
+} g_oot_map_windows[4];
 
 static OotFoliageCompleteMap *oot_foliage_address_windows(OotFoliageCompleteMap *map,
         const oot_foliage_write_range *bounds, unsigned count) {
     if (!count || count > OOT_FOLIAGE_COLOR_WINDOWS || map->table != g_oot_raw_map ||
         !g_oot_raw_row_buffers || !g_oot_raw_rows) return nil;
-    static struct {
-        id<MTLBuffer> source;
-        OotFoliageCompleteMap *map;
-        oot_foliage_write_range bounds[OOT_FOLIAGE_COLOR_WINDOWS];
-        unsigned count;
-    } recent[4];
     static unsigned next;
-    for (unsigned i = 0; i < sizeof recent / sizeof *recent; ++i) {
-        if (!recent[i].source) continue;
-        if (recent[i].source != map->table) {
-            recent[i].source = nil;
-            recent[i].map = nil;
+    for (unsigned i = 0; i < sizeof g_oot_map_windows / sizeof *g_oot_map_windows; ++i) {
+        if (!g_oot_map_windows[i].source) continue;
+        if (g_oot_map_windows[i].source != map->table) {
+            g_oot_map_windows[i].source = nil;
+            g_oot_map_windows[i].map = nil;
             continue;
         }
-        if (recent[i].count == count && !memcmp(recent[i].bounds, bounds, count * sizeof *bounds))
-            return recent[i].map;
+        if (g_oot_map_windows[i].count == count && !memcmp(g_oot_map_windows[i].bounds, bounds, count * sizeof *bounds))
+            return g_oot_map_windows[i].map;
     }
 
     const oot_raw_range *rows = map->table.contents;
@@ -451,11 +452,11 @@ static OotFoliageCompleteMap *oot_foliage_address_windows(OotFoliageCompleteMap 
         [seen addObject:owner];
         [reachable addObject:owner];
     }
-    const unsigned slot = next++ % (sizeof recent / sizeof *recent);
-    recent[slot].source = map->table;
-    recent[slot].map = nil;
-    recent[slot].count = count;
-    memcpy(recent[slot].bounds, bounds, count * sizeof *bounds);
+    const unsigned slot = next++ % (sizeof g_oot_map_windows / sizeof *g_oot_map_windows);
+    g_oot_map_windows[slot].source = map->table;
+    g_oot_map_windows[slot].map = nil;
+    g_oot_map_windows[slot].count = count;
+    memcpy(g_oot_map_windows[slot].bounds, bounds, count * sizeof *bounds);
     if (!reachable.count || reachable.count >= map->resources.count) return nil;
     NSMutableData *vector = [NSMutableData dataWithLength:reachable.count * sizeof(id<MTLResource>)];
     if (!vector.mutableBytes) return nil;
@@ -469,7 +470,7 @@ static OotFoliageCompleteMap *oot_foliage_address_windows(OotFoliageCompleteMap 
     window->resources = reachable;
     window->all_owners = map->resources;
     window->vector = vector;
-    recent[slot].map = window;
+    g_oot_map_windows[slot].map = window;
 
     static unsigned reports;
     if (count == 1 && reports++ < 6)
@@ -643,7 +644,7 @@ static id<MTLBuffer> oot_foliage_raw_log(OotFoliageRawHistory *history, const ch
     for (unsigned i = 0; i < watched.used; ++i)
         watched.address[i] = g_oot_foliage_watches[i].address;
     atomic_fetch_add_explicit(&history->pending, 1, memory_order_acq_rel);
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> command) {
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> command) {
         const uint32_t *values = command.status == MTLCommandBufferStatusCompleted ? log.contents : NULL;
         const unsigned hits = oot_foliage_log_hits(values, map.contents, rows, watched);
         if (hits) atomic_fetch_or_explicit(&history->touched, hits, memory_order_release);
@@ -652,7 +653,7 @@ static id<MTLBuffer> oot_foliage_raw_log(OotFoliageRawHistory *history, const ch
         if (!oot_raw_log_free) oot_raw_log_free = [NSMutableArray array];
         if (oot_raw_log_free.count < 64) [oot_raw_log_free addObject:log];
         pthread_mutex_unlock(&oot_raw_log_free_lock);
-    }];
+    })];
     return log;
 }
 

@@ -1,3 +1,6 @@
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+#include "legacy/nvn_pipeline_cache.m.inc"
+#else
 #import <Foundation/Foundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <TargetConditionals.h>
@@ -196,3 +199,5 @@ void nvn_cache_flush(void) {
 void nvn_cache_flush_async(void) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvn_cache_flush(); });
 }
+
+#endif

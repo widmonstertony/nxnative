@@ -1,4 +1,9 @@
 #include "nvn_capture.h"
+#if __has_include("nvn_rt.h")
+#include "nvn_rt.h"
+#else
+#include "../nvn_rt.h"
+#endif
 #include "nvn_hmap.h"
 #include "nvn_oot_replay_operation_probe.h"
 
@@ -302,9 +307,19 @@ static void nq_cost_end(nq_cost c) {
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
 }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static pthread_t nq_thread;
+static int nq_running, nq_stop, nq_done;
+#endif
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    // The asynchronous replay worker has its own CPU budget. Sample it outside
+    // both locks, once per presented frame, as in upstream nvn_queue.inc.
+    const char *frame_rt = getenv("DM_RT_FRAME");
+    const bool declare_replay = oot_queue_on() && (!frame_rt || strcmp(frame_rt, "0"));
+    nvn_rt rt = {0};
+    uint64_t declared_period = 0;
     uint64_t frame=UINT64_MAX, option_frame=UINT64_MAX;
     nq_forward_policy forward_signals = NQ_FORWARD_OFF;
     unsigned forwarded = 0, joined = 0;
@@ -312,6 +327,16 @@ static void *nq_worker(void *unused) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
         for(;;) {
         scan_again:;
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+            // No guest submitter remains. Finish the active replay before
+            // acknowledging shutdown, even if a queue waits on a guest event.
+            if (nq_stop) {
+                nq_done = 1;
+                pthread_cond_broadcast(&nq_cv);
+                pthread_mutex_unlock(&nq_mu);
+                return NULL;
+            }
+#endif
             int mapped_event_wait=0, acquire_wait=0;
             nq_queue *idle_queue = NULL;
             uint64_t idle_producer = 0;
@@ -399,6 +424,20 @@ static void *nq_worker(void *unused) {
         pthread_mutex_unlock(&nq_mu);
         uint64_t fence=0, present=0;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
+            if (declare_replay) {
+                uint64_t f = dm_nvn_frame_count();
+                if (f != rt.frame) {
+                    uint64_t period = atomic_load_explicit(&g_oot_replay_period_ns, memory_order_relaxed);
+                    if (period) {
+                        double ms = nvn_rt_sample(&rt, f, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), period / 1e6);
+                        if (!ms && declared_period && period != declared_period) ms = rt.comp_ms;
+                        if (ms > 0) {
+                            double applied = declare_frame_cpu("queue replay", period, (uint64_t)(ms * 1e6));
+                            if (applied) { rt.comp_ms = applied; declared_period = period; }
+                        }
+                    }
+                }
+            }
             dm_host_mutex_lock(&g_sub_mu);
             const uint64_t locked_ns = trace || capture ? now_ns() : 0;
             if (capture) {
@@ -503,7 +542,57 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static void nq_start(void) {
+    if (pthread_create(&nq_thread, NULL, nq_worker, NULL)) die("NVN queue worker failed");
+    nq_running = 1;
+}
+static int nq_retire(uint64_t deadline) {
+    if (!nq_running) return 1;
+    pthread_mutex_lock(&nq_mu);
+    nq_stop = 1;
+    pthread_cond_broadcast(&nq_cv);
+    while (!nq_done) {
+        uint64_t now = now_ns();
+        if (now >= deadline) { pthread_mutex_unlock(&nq_mu); return 0; }
+        uint64_t left = deadline - now;
+        struct timespec ts = {left / NSEC_PER_SEC, left % NSEC_PER_SEC};
+        pthread_cond_timedwait_relative_np(&nq_cv, &nq_mu, &ts);
+    }
+    pthread_mutex_unlock(&nq_mu);
+    if (pthread_join(nq_thread, NULL)) return 0;
+    nq_running = 0;
+    return 1;
+}
+// Only after the last Metal callback. Pending event waits may refer to
+// guest memory and must not be replayed during teardown.
+void nq_release_stopped(void) {
+    while (nq_queues) {
+        nq_queue *q = nq_queues;
+        nq_queues = q->next;
+        while (q->first) {
+            nq_job *job = q->first;
+            q->first = job->next;
+            while (job->first) {
+                nq_node *n = job->first;
+                job->first = n->next;
+                if (n->receipt) nq_put(n->receipt);
+                free(n->extra_signals); free(n->bytes); free(n);
+            }
+            nq_put(job->receipt);
+            nq_job_free(job);
+        }
+        free(q);
+    }
+    while (nq_event_writes) {
+        nq_event_write *w = nq_event_writes;
+        nq_event_writes = w->next;
+        free(w);
+    }
+}
+#else
 static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+#endif
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; n->ordinal=++j->nodes; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
 static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { n->capacity=(n->length+length+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; }
 static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->last->closed) { op_hdr end={OP_END,8}; nq_bytes(j->last,&end,8); j->last->closed=1; } }

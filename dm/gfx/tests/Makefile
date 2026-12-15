@@ -307,6 +307,10 @@ t_counter_clock: $(OBJ_DIR)/t/t_counter_clock.m.o $(OBJ_DIR)/up2/host/hle_os.c.o
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 t_fstep: t_fstep.c ../nvn/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep.c
+t_oot_pso: t_oot_pso.c ../nvn/oot16/nvn_pso_skey.h ../nvn/oot16/nvn_pso_ds.h ../nvn/oot16/nvn_obj.h
+	clang -O1 -Wall -I../nvn/include -o $@ $<
+t_oot_targets: t_oot_targets.c ../nvn/oot16/nvn_oot_targets.h ../nvn/oot16/nvn_obj.h
+	clang -O1 -Wall -I../nvn/include -o $@ $<
 t_fstep_legacy: t_fstep_legacy.c t_fstep.c ../nvn/legacy/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep_legacy.c
 
