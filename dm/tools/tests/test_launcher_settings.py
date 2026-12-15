@@ -268,10 +268,10 @@ class LauncherSettingsTests(unittest.TestCase):
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
 
-    def test_4k_metalfx_is_mac_nvn_only_with_a_za_default(self):
+    def test_4k_metalfx_is_optional_on_mac_nvn_and_za_matches_display(self):
         rows = build('0100F43008C44000', 'nvn', 'mac')
         upscale = rows['DM_PRESENT_UPSCALE']
-        self.assertEqual(upscale['default'], 'metalfx4k')
+        self.assertEqual(upscale['default'], 'metalfx')
         self.assertIn(['metalfx4k', '4K MetalFX'], upscale['options'])
         self.assertEqual(rows['DM_FPS_TARGET']['default'], '60')
         self.assertNotIn('DM_FPS_TARGET', build('0100F43008C44000', 'nvn', 'ios'))

@@ -1453,7 +1453,7 @@
   "launch.opt.DM_PICTURE_FIT.fit": "适应",
   "launch.opt.DM_PRESENT_INTERVAL.display": "60 fps",
   "launch.opt.DM_PRESENT_INTERVAL.game": "30 fps",
-  "launch.opt.DM_PRESENT_UPSCALE.metalfx": "MetalFX",
+  "launch.opt.DM_PRESENT_UPSCALE.metalfx": "MetalFX（跟随屏幕和窗口）",
   "launch.opt.DM_PRESENT_UPSCALE.off": "标准",
   "launch.opt.DM_SCREEN_ASPECT.0": "16:9（Switch）",
   "launch.opt.DM_SCREEN_ASPECT.1.43": "iPhone Duo 屏幕（1.43:1）",

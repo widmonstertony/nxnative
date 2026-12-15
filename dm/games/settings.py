@@ -162,7 +162,7 @@ def build(gid, patched, control, other_programs=()):
         if not shown(cond, n): continue
         s = {'env': var, 'kind': kind, 'section': section, 'label': label, 'note': note, 'default': value(default, n), **m}
         if var == 'DM_VARIABLE_STEP' and platform == 'mac': s['default'] = g.get('mac_variable_step', s['default'])
-        if var == 'DM_PRESENT_UPSCALE' and platform == 'mac': s['default'] = g.get('mac_present_upscale', s['default'])
+        if var == 'DM_PRESENT_UPSCALE' and platform == 'mac' and os.environ.get('GFXAPI') == 'nvn': s['default'] = g.get('mac_present_upscale', s['default'])
         if var == 'DM_RENDER_SCALE' and base: s['base'] = base   # the render scale in pixels, for the console mode chosen
         if kind == 'choice':
             opts = [list(l) for l in langs] if values == 'languages' else [v.split('?', 1)[0].split('=', 1) for v in values.split(',') if offered(v, n)]

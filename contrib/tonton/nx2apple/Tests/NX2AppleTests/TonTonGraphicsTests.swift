@@ -58,20 +58,33 @@ final class TonTonGraphicsTests: IsolatedDefaultsTestCase {
 
     func testNativeFPSAndGenerationAreSeparate() throws {
         let selector = choice("DM_FPS_TARGET", ["30", "60"])
-        for title in [nfs, nier, "0100F43008C44000"] {
+        for title in [nfs, nier, "0100F43008C44000", "0400C3F00006E000"] {
             let config = try XCTUnwrap(TonTonGraphics(title: title.lowercased(), settings: rows + [selector]))
             let pairs = Dictionary(uniqueKeysWithValues: config.choices.map { ($0.row.env, $0.value) })
             XCTAssertEqual(pairs["DM_FPS_TARGET"], "60")
-            XCTAssertEqual(pairs["DM_PRESENT_UPSCALE"], "metalfx4k")
+            XCTAssertEqual(pairs["DM_PRESENT_UPSCALE"], "metalfx")
             XCTAssertEqual(pairs["DM_DYNAMIC_RESOLUTION"], title == nier ? "1" : nil)
             XCTAssertNil(pairs["DM_FRAMEGEN"])
         }
-        for title in [animal, TonTonGraphics.storm, "01001F5010DFA000"] {
+        for title in [animal, TonTonGraphics.storm, "01001F5010DFA000", "0100B0701AA78000"] {
             let config = try XCTUnwrap(TonTonGraphics(title: title, settings: rows))
             XCTAssertTrue(config.choices.contains { $0.row.env == "DM_FRAMEGEN" && $0.value == "1" })
             let changed = try XCTUnwrap(TonTonGraphics(title: title, settings: rows + [selector]))
             XCTAssertFalse(changed.choices.contains { $0.row.env == "DM_FRAMEGEN" })
         }
+    }
+
+    func testDisplaySizedOutputAcrossTitles() throws {
+        for id in ["0400A3A01EE4C000", "01008F6008C5E000", "0100B3F000BE2000", "01005E6010114000",
+                   "01001F5010DFA000", animal, TonTonGraphics.storm, "0100B0701AA78000", "0100F43008C44000",
+                   nfs, nier, "0400C3F00006E000", "0100F2C0115B6000", "0100D09016C6A000",
+                   "010070E022546000", "010023301E41C000", "0100FD0010BD8000"] {
+            let preset = try XCTUnwrap(TonTonGraphics(title: id, settings: rows))
+            XCTAssertEqual(preset.choices.first { $0.row.env == "DM_PRESENT_UPSCALE" }?.value, "metalfx", id)
+        }
+        let temporal = choice("DM_UPSCALER", ["game", "metalfx-temporal"])
+        let ocarina = try XCTUnwrap(TonTonGraphics(title: "0400486024DEC000", settings: rows + [temporal]))
+        XCTAssertEqual(ocarina.choices.map { $0.value }, ["metalfx-temporal"])
     }
 
     func testPresentationOverrideIsLimitedToTheTestedVersion() {

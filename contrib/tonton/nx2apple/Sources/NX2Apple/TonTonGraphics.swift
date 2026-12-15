@@ -9,7 +9,7 @@ struct TonTonGraphics {
     init?(title: String, settings: [LaunchSetting], generationAvailable: Bool = true) {
         let title = title.uppercased()
         var wanted: [String: String] = [:]
-        let docked = ["DM_OPMODE": "1", "DM_PRESENT_UPSCALE": "metalfx4k"]
+        let docked = ["DM_OPMODE": "1", "DM_PRESENT_UPSCALE": "metalfx"]
         let adaptive = ["DM_FPS_TARGET": "60", "DM_FPS_HOLD": "on"]
         switch title {
         case "01001F5010DFA000", "01006F8002326000", Self.storm: // Arceus, Animal Crossing, Storm 4
@@ -18,15 +18,20 @@ struct TonTonGraphics {
         case "0400A3A01EE4C000", "01008F6008C5E000", "0100B3F000BE2000", // Pokopia, Violet, Pokken
              "01005E6010114000": // Today's Menu
             wanted = docked
-        case "0100F43008C44000", "010029B0118E8000", "0100B8E016F76000": // Z-A, Hot Pursuit, NieR
+        case "0100F43008C44000", "010029B0118E8000", "0100B8E016F76000", "0400C3F00006E000": // Z-A, Hot Pursuit, NieR, World
             wanted = docked.merging(adaptive) { _, new in new }
             if title == "0100B8E016F76000" { wanted["DM_DYNAMIC_RESOLUTION"] = "1" }
-        case "0100F2C0115B6000", "0400C3F00006E000", "0100D09016C6A000": // TotK, World, Crisis Core
+        case "0100F2C0115B6000", "0100D09016C6A000": // TotK, Crisis Core
             wanted = adaptive
             wanted["DM_PRESENT_UPSCALE"] = "metalfx"
         case "0400486024DEC000": // Preserve the game's temporal path, no second spatial pass.
             wanted = ["DM_UPSCALER": "metalfx-temporal"]
-        case "0100B0701AA78000", "010070E022546000", "010023301E41C000", "0100FD0010BD8000":
+        case "0100B0701AA78000": // Samurai Remnant: only the compatible host exposes this pair.
+            wanted = ["DM_PRESENT_UPSCALE": "metalfx"]
+            if generationAvailable && settings.contains(where: { $0.env == "DM_PRESENT_UPSCALE" && $0.accepts("metalfx4k") }) {
+                wanted["DM_FRAMEGEN"] = "1"
+            }
+        case "010070E022546000", "010023301E41C000", "0100FD0010BD8000":
             wanted = ["DM_PRESENT_UPSCALE": "metalfx"] // Fate and Re:Zero
         default: return nil
         }
@@ -39,8 +44,7 @@ struct TonTonGraphics {
             wanted["DM_FRAMEGEN"] = nil
         }
         choices = settings.compactMap { row in
-            guard row.storeBacked, var v = wanted[row.env] else { return nil }
-            if row.env == "DM_PRESENT_UPSCALE", v == "metalfx4k", !row.accepts(v) { v = "metalfx" }
+            guard row.storeBacked, let v = wanted[row.env] else { return nil }
             guard row.accepts(v) else { return nil }
             return (row, v)
         }
