@@ -51,7 +51,7 @@ class ExtellaPrewarm(unittest.TestCase):
                 self.assertFalse(seed_extella_link(folder, dict(manifest, min_os='26.0'), stamp))
                 self.assertTrue(seed_extella_link(folder, manifest, stamp))
                 rows = [r for r in seed.read_text().splitlines() if not r.startswith('#')]
-                self.assertEqual(len(rows), 267)
+                self.assertEqual(len(rows), 304)
                 self.assertEqual(len(set(rows)), len(rows))
                 for row in rows:
                     self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
@@ -67,12 +67,23 @@ class ExtellaPrewarm(unittest.TestCase):
         bridge.run.return_value = ''
         self.assertFalse(seed_retained_link(bridge, '/app'))
         bridge.send.assert_not_called()
-        bridge.run.return_value = 'original'
+        bridge.run.return_value = '1:2:240133:3:501:501:644'
         bridge.send.return_value = '/cache/test.part'
-        self.assertTrue(seed_retained_link(bridge, '/app'))
-        data, = bridge.send.call_args.args
+        previous = '138d0f4d07d46c3d3c017e2dba2c309af29866af7a831c80325d8f18cceb2c1c'
+        with patch('tonton_compatible_install.link_file_digest', return_value='custom'):
+            self.assertFalse(seed_retained_link(bridge, '/app'))
+            bridge.send.assert_not_called()
+        with patch('tonton_compatible_install.link_file_digest') as read:
+            from tonton_compatible_install import link_prewarm
+            digest = hashlib.sha256(link_prewarm()).hexdigest()
+            read.side_effect = [previous, digest, 'modified']
+            with self.assertRaisesRegex(ValueError, 'changed during staging'):
+                seed_retained_link(bridge, '/app')
+            self.assertNotIn('mv --', bridge.run.call_args.args[0])
+            read.side_effect = [previous, digest, previous, digest]
+            self.assertTrue(seed_retained_link(bridge, '/app'))
         command, = bridge.run.call_args.args
-        self.assertIn(hashlib.sha256(data).hexdigest(), command)
+        self.assertIn('1:2:240133:3:501:501:644', command)
         self.assertIn('/app/dm/pso_manifest.tsv', command)
         self.assertNotIn('pso_user', command)
 

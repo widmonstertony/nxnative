@@ -510,9 +510,15 @@ def verify_link_resources(bridge, target, manifest, framework):
             tables[name] = sha(framework / 'dm' / name)
     for name, digest in tables.items():
         path = target + '/dm/' + name
-        url = bridge.base + '/download_file?' + urllib.parse.urlencode({'path': path})
-        with urllib.request.urlopen(url, timeout=25) as source:
-            check(hashlib.file_digest(source, 'sha256').hexdigest() == digest, 'LINK table mismatch: ' + name)
+        check(link_file_digest(bridge, path) == digest, 'LINK table mismatch: ' + name)
+
+
+def link_file_digest(bridge, path):
+    # The device file service can read app resources that are unavailable
+    # to the bridge's shell. Hash the bytes via that service on the host.
+    url = bridge.base + '/download_file?' + urllib.parse.urlencode({'path': path})
+    with urllib.request.urlopen(url, timeout=25) as source:
+        return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
 def link_prewarm():
@@ -521,25 +527,38 @@ def link_prewarm():
 
 
 def seed_retained_link(bridge, target):
-    """Only replace the original comment-only 1.0.2 manifest after verify_link_resources."""
+    """Upgrade only the original empty manifest or the exact previous LINK seed."""
     empty = 'dc4ae5f7e578050a9897c2df6b20b1acce94406f674dbac9b4862cbed29fcf88'
+    previous = '138d0f4d07d46c3d3c017e2dba2c309af29866af7a831c80325d8f18cceb2c1c'
     directory = target + '/dm'
     path = directory + '/pso_manifest.tsv'
     safe = (f'test ! -L {Q(target)} && test ! -L {Q(directory)} && test ! -L {Q(path)} && '
-            f'test -f {Q(path)} && test ! -e {Q(path + ".gz")} && test ! -L {Q(path + ".gz")} && '
-            f'test "$(sha256sum < {Q(path)} | cut -d " " -f1)" = {empty}')
-    if bridge.run(f'if {safe}; then echo original; fi') != 'original':
+            f'test -f {Q(path)} && test ! -e {Q(path + ".gz")} && test ! -L {Q(path + ".gz")}')
+    stat = f'stat -c "%d:%i:%s:%Y:%u:%g:%a" {Q(path)}'
+    identity = bridge.run(f'if {safe}; then {stat}; fi')
+    if not re.fullmatch(r'(?:[0-9]+:){6}[0-7]{3}', identity):
+        return False
+    if int(identity.split(':')[2]) > 1024 * 1024:
+        return False
+    before = link_file_digest(bridge, path)
+    if before not in (empty, previous):
         return False
     data = link_prewarm()
-    piece = bridge.send(data)
     digest = hashlib.sha256(data).hexdigest()
+    if before == digest:
+        return False
+    piece = bridge.send(data)
+    check(link_file_digest(bridge, piece) == digest, 'LINK seed transfer mismatch')
+    check(link_file_digest(bridge, path) == before, 'LINK seed changed during staging')
+    uid, gid, mode = identity.split(':')[-3:]
     bridge.run(f'''set -eu
-        test "$(sha256sum < {Q(piece)} | cut -d " " -f1)" = {digest}
         {safe} || exit 1
-        chown --reference={Q(path)} {Q(piece)}
-        chmod --reference={Q(path)} {Q(piece)}
-        mv {Q(piece)} {Q(path)}
-        test "$(sha256sum < {Q(path)} | cut -d " " -f1)" = {digest}''')
+        test "$({stat})" = {Q(identity)}
+        test -f {Q(piece)} && test ! -L {Q(piece)} || exit 1
+        chown {uid}:{gid} {Q(piece)}
+        chmod {mode} {Q(piece)}
+        mv -- {Q(piece)} {Q(path)}''')
+    check(link_file_digest(bridge, path) == digest, 'LINK installed seed mismatch')
     return True
 
 

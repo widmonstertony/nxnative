@@ -11,13 +11,13 @@ or libraries. The run included an off-course black transition followed
 by recovery. Sustained 60 fps and the long CPU stalls remain open. The
 device-specific draw list is not part of the source tree.
 
-The first three games below were retested on 60.587 through 60.593. The other rows retain the 60.580 results. A ready entry alone does not verify play.
+The first three games below were retested on 60.587 through 60.594. The other rows retain the 60.580 results. A ready entry alone does not verify play.
 
 | Game | Last observed result on M2 | Still open |
 |---|---|---|
 | [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | 60.591 reached offline combat in the Hidden Leaf Village. The longest entry frame fell from 628 to 53 ms | Download warning, other modes |
 | [Fate/stay night](../dm/games/010023301E41C000/README.md#classic-ipad-renderer) | 60.588 rendered the prologue and advanced through 38 confirm presses | Later chapters |
-| Fate/EXTELLA LINK | 60.593 reached a 97-hit combo in the Story tutorial with no pipeline creation during the attack | Stage loading, frame pacing and later battles |
+| Fate/EXTELLA LINK | 60.594 averaged 29.99 fps over 9,000 Story frames, including a 99-hit combo | Cold start with expanded seed, later battles and thermal throttling |
 | Grand Theft Auto V | Mode selection | Sandbox play |
 | Ocarina of Time | Kokiri Forest movement at 648p, 27.4–27.8 fps in three windows | Sustained 30 fps when hot |
 | Pokémon Legends: Arceus | Walking in Jubilife Village at 30 fps | Verify the timing update on device |
@@ -50,6 +50,31 @@ a 59.68 ms maximum frame time, a 41.69 ms maximum presentation interval
 and no new pipelines or libraries. Over 900 frames from the same start,
 combat averaged 28.75 fps. The game still pauses during stage loading
 and opening the pause menu can exhaust the spare slots.
+
+### Fate/EXTELLA LINK crowd rendering on 60.594
+
+The classic renderer ended a render pass before reading each freshly
+uploaded vertex palette as a storage buffer. One crowd frame bound 252
+palettes of 912 bytes and 19 of 5,232 bytes. LINK now binds the latest
+complete update directly from its submission ring when Metal confirms
+a read-only vertex storage pointer at slot zero. Partial overwrites and
+unverified access still require the original barrier. The pending
+copies still land in order when the render pass ends.
+
+In two 259-frame crowd samples, 60.593 frames 3,400–3,658 and 60.594
+frames 2,101–2,359, average render passes fell from 386 to 20 and median
+GPU time from 35.54 to 8.11 ms. Both ran in handheld mode with the
+same 720p crop and MetalFX. The second sample averaged 1,020 draws
+per frame compared with 978 in the first.
+
+Frames 2,101–11,100 included tutorials, movement, active skills and Moon
+Drive. Mean throughput was 29.99 fps and the 99th percentile display
+interval was 37.52 ms. One first-use pipeline on frame 2,670 took
+48.1 ms to compile. The longest display interval was 50.03 ms and the
+longest internal frame was 82.32 ms. No frames were discarded. This
+run used the 267-entry seed at thermal state 0. The updated 304-entry
+seed includes the additional observed states. Its next-launch behaviour
+has not been measured.
 
 ## Local M2 checks on iPadOS 16.1 (2026-12-14)
 

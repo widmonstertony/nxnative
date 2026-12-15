@@ -3944,7 +3944,7 @@ static void shmap_load(void) {
     warm_start();
 }
 
-@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u; uint16_t tf_stride[4]; BOOL tf_capture_args; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, afr, depth_out, has_dual, specialized, slice_variant, zero_image_variant, zero_image_aid, zero_image_reg, zero_image_format; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
+@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u; uint16_t tf_stride[4]; BOOL tf_capture_args; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, read_only_slot0, afr, depth_out, has_dual, specialized, slice_variant, zero_image_variant, zero_image_aid, zero_image_reg, zero_image_format; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     id<MTLFunction> nonpoint_fn; id<MTLLibrary> nonpoint_lib; NSError *nonpoint_error; int nonpoint_tried;
     id<MTLFunction> min_reduction_fn; id<MTLLibrary> min_reduction_lib; int min_reduction_tried, min_reduction_last, min_reduction_notes;
     int min_reduction_bound, min_reduction_sid, min_reduction_tid, min_reduction_pso_failed;
@@ -4213,7 +4213,7 @@ static NvShader *shader_load(NSString *pc, int stage) {
         if (!o->ae || !o->arg_len || (g_legacy_direct_arguments &&
             (o->arg_len != 8 * ((NSUInteger)max_aid + 1) || (o->arg_len & 7))))
             MDIE("着色器 %s 参数块布局异常：encodedLength=%lu maxAid=%d", o->key, (unsigned long)o->arg_len, max_aid);
-        if (g_legacy_direct_arguments) nvn_storage_access_promote(&o->rf, argument, o->arg_len, o->key, o->stage);
+        if (g_legacy_direct_arguments) nvn_storage_access_inspect(&o->rf, argument, o->arg_len, o->key, o->stage, &o->read_only_slot0);
         else nvn_argument_private_access(&o->rf, argument);
 #pragma clang diagnostic pop
     }
@@ -6202,6 +6202,24 @@ static void prepare_argument_textures(NvShader *sh, int stage) {
     }
     pthread_mutex_unlock(&g_rmu);
 }
+// LINK streams a new vertex palette between character draws. A complete
+// inline update already has immutable backing until submission completion.
+// Serve only that exact binding from the update ring. A newer partial
+// overwrite, unknown reflection or a writable alias still ends the pass.
+static const ubd_ent *link_palette(NvShader *sh, int stage, const nvn_rbind *b, const p_bind_buf *u) {
+    if (DM_GAME_PROGRAM_ID != 0x010051400B17A000ull || !g_nubd || stage != 0 ||
+        !sh || sh->stage != 0 || !sh->read_only_slot0 || b != &sh->rf.b[sh->read_only_slot0 - 1] ||
+        b->kind != NVN_RB_SBUFP || b->reg || b->rw || b->n > 1 ||
+        (u->size != 912 && u->size != 5232) || !u->addr || u->addr > UINT64_MAX - u->size) return NULL;
+    uint64_t end = u->addr + u->size;
+    for (int i = g_nubd - 1; i >= 0; i--) {
+        const ubd_ent *e = &g_ubd[i];
+        if (u->addr >= e->hi || e->lo >= end) continue;
+        return e->lo == u->addr && e->hi == end && e->buf && e->gpu && !(e->gpu & 255) ? e : NULL;
+    }
+    return NULL;
+}
+
 static int encode_args(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) { AP_B; int r = encode_args_(en, sh, nvn_stage, metal_vertex); AP_E(3); return r; }
 static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, int metal_vertex) {
     if (!sh->ae) { sh->min_reduction_bound = 0; return 1; }
@@ -6388,6 +6406,12 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
             if (u && u->addr && mtl_gpu_addr(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu)) {
                 id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)mb;
                 use_rec("buf", u->addr, u->size, 0, NULL);
+                const ubd_ent *palette = link_palette(sh, nvn_stage, b, u);
+                if (palette) {
+                    buffer = palette->buf;
+                    mo = palette->off;
+                    gpu = palette->gpu;
+                }
                 slots[aid] = gpu;
                 USE(buffer, b->rw ? MTLResourceUsageRead | MTLResourceUsageWrite : MTLResourceUsageRead);
                 if (b->kind == NVN_RB_SBUFP) {
@@ -8109,7 +8133,8 @@ static int ubd_conflict(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             if (!u->addr) continue;
             if (b->kind == NVN_RB_CBUF) { if (ubd_hits(u->addr, u->addr + u->size) && !ubd_covers(u->addr, u->addr + u->size)) return 1; }
             else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU) { uint64_t h = u->addr + b->off; if (ubd_hits(h, h + 4) && !ubd_covers(h, h + 4)) return 1; }
-            else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { if (ubd_hits(u->addr, u->addr + (u->size ? u->size : 1))) return 1; } } }
+            else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { if (ubd_hits(u->addr, u->addr + (u->size ? u->size : 1)) &&
+                !link_palette(sh, st, b, u)) return 1; } } }
     return 0;
 }
 

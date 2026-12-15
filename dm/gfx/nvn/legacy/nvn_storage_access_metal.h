@@ -49,8 +49,9 @@ static void nvn_storage_access_note(const char *key, int stage, const nvn_rbind 
         key ? key : "-", stage, b->kind, b->reg, b->aid, (unsigned long long)r.offset,
         r.access, r.before, r.after, r.promoted, nvn_storage_access_status(r.status));
 }
-static unsigned nvn_storage_access_promote(nvn_refl *rf, MTLArgument *argument,
-        NSUInteger encoded_len, const char *key, int stage) {
+static unsigned nvn_storage_access_inspect(nvn_refl *rf, MTLArgument *argument,
+        NSUInteger encoded_len, const char *key, int stage, int *read_only_slot0) {
+    if (read_only_slot0) *read_only_slot0 = 0;
     if (!rf || rf->nb < 0 || rf->nb > NVN_REFL_MAXB) return 0;
     nvn_storage_access_member members[NVN_REFL_MAXARG]; size_t count = 0;
     MTLStructType *type = argument.bufferStructType;
@@ -68,10 +69,17 @@ static unsigned nvn_storage_access_promote(nvn_refl *rf, MTLArgument *argument,
     unsigned promoted = 0;
     for (int i = 0; i < rf->nb; i++) if (rf->b[i].kind == NVN_RB_SBUFP) {
         nvn_storage_access_result r = nvn_storage_access_apply(rf, i, members, count, valid, encoded_len);
+        // An absent write flag alone cannot prove a storage pointer is read-only.
+        if (read_only_slot0 && !rf->b[i].reg && !rf->b[i].rw && r.status == NVN_STORAGE_COMPILED_READ_ONLY)
+            *read_only_slot0 = i + 1;
         promoted += (unsigned)r.promoted;
         nvn_storage_access_note(key, stage, &rf->b[i], r);
     }
     return promoted;
+}
+static inline unsigned nvn_storage_access_promote(nvn_refl *rf, MTLArgument *argument,
+        NSUInteger encoded_len, const char *key, int stage) {
+    return nvn_storage_access_inspect(rf, argument, encoded_len, key, stage, NULL);
 }
 #pragma clang diagnostic pop
 #ifdef NVN_STORAGE_ACCESS_LOCAL_LOG

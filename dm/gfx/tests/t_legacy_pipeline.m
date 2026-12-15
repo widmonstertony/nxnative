@@ -345,6 +345,39 @@ static void render_after_texture_blit(void) {
     CHECK(value == 0x80808080u, "the render pass loads and retains the uploaded pixel");
 }
 
+static void check_link_palette(void) {
+    mtl_drain();
+    NvShader *vs = [NvShader new];
+    vs->rf.nb = 1;
+    nvn_rbind *b = &vs->rf.b[0];
+    *b = (nvn_rbind){.kind = NVN_RB_SBUFP, .aid = 1};
+    vs->read_only_slot0 = 1;
+    id<MTLBuffer> __attribute__((objc_precise_lifetime)) ring =
+        [g_dev newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+    for (unsigned n = 912; n <= 5232; n += 4320) {
+        p_bind_buf u = {.addr = 0x100000, .size = n};
+        g_ubd[0] = (ubd_ent){u.addr, u.addr + n, 0x200000, 0, ring};
+        g_ubd[1] = (ubd_ent){u.addr, u.addr + n, 0x202000, 8192, ring};
+        g_nubd = 2;
+        const ubd_ent *e = link_palette(vs, 0, b, &u);
+        if (DM_GAME_PROGRAM_ID == 0x010051400B17A000ull)
+            CHECK(e == &g_ubd[1], "latest full palette wins");
+        else CHECK(e == NULL, "other games retain the old barrier");
+        g_ubd[1].lo += 16;
+        CHECK(!link_palette(vs, 0, b, &u), "partial overwrite forces a split");
+        g_ubd[1].lo = u.addr;
+        CHECK(!link_palette(vs, 1, b, &u), "fragment buffers stay on the original path");
+        b->rw = 1;
+        CHECK(!link_palette(vs, 0, b, &u), "no shadow for a writable binding");
+        b->rw = 0;
+        vs->read_only_slot0 = 0;
+        CHECK(!link_palette(vs, 0, b, &u), "missing compiler reflection is conservative");
+        vs->read_only_slot0 = 1;
+    }
+    g_nubd = 0;
+    memset(g_ubd, 0, sizeof g_ubd);
+}
+
 static void check_upload_burst(void) {
     mtl_drain();
     for (unsigned i = 0; i < UP_CAPACITY; ++i) {
@@ -468,6 +501,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     check_vertex_pool_tail();
     check_linear_bc();
     check_upload_burst();
+    check_link_palette();
     if (argc > 1 && !strcmp(argv[1], "--encoder-order")) {
         render_after_texture_blit();
         printf("classic encoder ordering: %d checks, %d failures\n", checks, failed);
