@@ -43,6 +43,70 @@ final class TonTonGraphicsTests: IsolatedDefaultsTestCase {
         XCTAssertEqual(rebuilt.current(list[0]), "off")
     }
 
+    private func withGraphicsStore(_ body: (SavedChoices) throws -> Void) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = SavedChoices(domain: TestPreferences.domain(in: dir, "upgrade"))
+        defer {
+            CFPreferencesAppSynchronize(store.domain as CFString)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        try body(store)
+    }
+
+    func testManualAndConfirmed4KSurviveRebuildButResetClearsConfirmation() throws {
+        try withGraphicsStore { store in
+            let preset = try XCTUnwrap(store.graphics(animal, rows))
+            let key = SavedChoices.key(rows[0].env) as CFString
+            CFPreferencesSetAppValue(key, "metalfx4k" as CFString, store.domain as CFString)
+            store.applyGraphics(preset)
+            XCTAssertNotNil(store.outputForReview(preset))
+            store.reviewOutput(preset, keep4K: true)
+            let reopened = SavedChoices(domain: store.domain)
+            reopened.applyGraphics(preset)
+            XCTAssertNil(reopened.outputForReview(preset))
+            XCTAssertEqual(reopened.current(rows[0]), "metalfx4k")
+            reopened.reset(rows)
+            reopened.applyGraphics(preset)
+            XCTAssertNil(reopened.raw(rows[0].env))
+            CFPreferencesSetAppValue(key, "metalfx4k" as CFString, store.domain as CFString)
+            XCTAssertNotNil(reopened.outputForReview(preset))
+            reopened.set(rows[0], "off")
+            reopened.reviewOutput(preset, keep4K: false)
+            XCTAssertNil(reopened.raw(rows[0].env), "a stale review cannot undo a newer choice")
+            reopened.set(rows[0], "metalfx4k")
+            reopened.applyGraphics(preset)
+            XCTAssertNil(reopened.outputForReview(preset))
+            XCTAssertEqual(reopened.current(rows[0]), "metalfx4k")
+        }
+    }
+
+    func testLegacyLibraryExplicit4KMatchingOldPackedDefaultIsKept() throws {
+        try withGraphicsStore { store in
+            var old = rows[0]
+            old.def = "metalfx4k"
+            let legacy = [old.env: "metalfx4k"]
+            XCTAssertEqual(store.migrate(legacy, settings: [old]), [old.env])
+            let preset = try XCTUnwrap(store.graphics(nier, rows))
+            store.applyGraphics(preset)
+            XCTAssertEqual(store.current(rows[0]), "metalfx4k")
+            XCTAssertNil(store.outputForReview(preset))
+            store.applyGraphics(preset, replace: true)
+            XCTAssertEqual(store.current(rows[0]), "metalfx")
+        }
+    }
+
+    func testUnsupportedOutputNeverPromptsOrDestroysOldValue() throws {
+        try withGraphicsStore { store in
+            let limited = choice("DM_PRESENT_UPSCALE", ["off", "metalfx"])
+            CFPreferencesSetAppValue(SavedChoices.key(limited.env) as CFString, "metalfx4k" as CFString, store.domain as CFString)
+            let preset = try XCTUnwrap(store.graphics(animal, [limited]))
+            store.applyGraphics(preset)
+            XCTAssertNil(store.outputForReview(preset))
+            XCTAssertEqual(store.raw(limited.env) as? String, "metalfx4k")
+        }
+    }
+
     func testCapabilitiesAndExclusions() throws {
         let old = [choice("DM_PRESENT_UPSCALE", ["off", "metalfx"])]
         for title in ["0100B0701AA78000", "010023301E41C000", "010070E022546000", animal] {

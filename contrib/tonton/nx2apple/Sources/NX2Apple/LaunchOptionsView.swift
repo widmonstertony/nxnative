@@ -191,6 +191,21 @@ struct LaunchOptionsView: View {
             }
             if category == .performance, let store, let preset = store.graphics(game.titleID, settings) {
                 let applied = preset.matches(store)
+                if store.outputForReview(preset) != nil {
+                    card {
+                        actionRow(title: loc.t("tonton.graphics.review"), detail: loc.t("tonton.graphics.reviewNote"),
+                                  button: loc.t("tonton.graphics.adapt"), id: "opt.adaptOutput") {
+                            store.reviewOutput(preset, keep4K: false)
+                            choicesRevision += 1
+                        }
+                        divider
+                        actionRow(title: loc.t("tonton.graphics.keep"), detail: loc.t("tonton.graphics.keepNote"),
+                                  button: loc.t("tonton.graphics.keep"), id: "opt.keepOutput") {
+                            store.reviewOutput(preset, keep4K: true)
+                            choicesRevision += 1
+                        }
+                    }
+                }
                 card {
                     actionRow(title: loc.t("tonton.graphics.title"), detail: graphicsSummary(preset),
                               button: loc.t(applied ? "tonton.graphics.active" : "tonton.graphics.apply"),

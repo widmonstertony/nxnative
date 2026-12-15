@@ -219,6 +219,62 @@ import NXModel
         XCTAssertTrue(FileManager.default.fileExists(atPath: image.path))
     }
 
+    func testUpgradeFromPinned4KRequiresAChoiceAndTouchesOnlyOutput() throws {
+        let id = "0100F43008C44000"
+        let app = try makeApp(id)
+        let dm = app.appendingPathComponent("Contents/Resources/dm")
+        try FileManager.default.createDirectory(at: dm, withIntermediateDirectories: true)
+        let json = #"{"settings":[{"env":"DM_PRESENT_UPSCALE","kind":"choice","label":"Output","note":"","default":"off","options":[["off","Off"],["metalfx","Display"],["metalfx4k","4K"]]},{"env":"DM_OPMODE","kind":"toggle","label":"Docked","note":"","default":"0"}]}"#
+        try Data(json.utf8).write(to: dm.appendingPathComponent("launcher.json"))
+        let file = temporary.appendingPathComponent("library.json")
+        let game = LibraryGame(titleID: id, name: "Test", appPath: app.path)
+        try JSONEncoder().encode([game]).write(to: file)
+        let store = SavedChoices(app: app.path, titleID: id)
+        XCTAssertEqual(store.domain, bundleID)
+        guard store.domain == bundleID else { return }
+        let rows = try XCTUnwrap(LaunchSetting.read(app: app.path))
+        let preset = try XCTUnwrap(store.graphics(id, rows))
+        // df485f04b^: auto-applied 4K and returning to 4K manually left identical keys.
+        CFPreferencesSetAppValue("tonton.graphics.initialized" as CFString,
+                                 ["DM_PRESENT_UPSCALE", "DM_OPMODE"] as CFArray, bundleID as CFString)
+        CFPreferencesSetAppValue("launcher.DM_PRESENT_UPSCALE" as CFString, "metalfx4k" as CFString, bundleID as CFString)
+        CFPreferencesAppSynchronize(bundleID as CFString)
+        let library = GameLibrary(file: file)
+        for _ in 0..<2 {
+            library.migrateLaunchOptions()
+            XCTAssertEqual(store.raw("DM_PRESENT_UPSCALE") as? String, "metalfx4k")
+            XCTAssertNotNil(store.outputForReview(preset))
+        }
+        store.reviewOutput(preset, keep4K: false)
+        library.recordCompletedApp(path: app.path, for: game.id)
+        GameLibrary(file: file).migrateLaunchOptions()
+        XCTAssertEqual(store.raw("DM_PRESENT_UPSCALE") as? String, "metalfx")
+        XCTAssertNil(store.raw("DM_OPMODE"), "a manual reset must not be replaced by the full preset")
+        XCTAssertNil(store.outputForReview(preset))
+    }
+
+    func testLegacy4KWaitsForARebuildSupportingIt() throws {
+        let id = "0100F43008C44000"
+        let file = temporary.appendingPathComponent("library.json")
+        var game = LibraryGame(titleID: id, name: "Test")
+        game.launchOptions = ["DM_PRESENT_UPSCALE": "metalfx4k"]
+        try JSONEncoder().encode([game]).write(to: file)
+        let library = GameLibrary(file: file)
+        let store = SavedChoices(domain: bundleID)
+        for supports4K in [false, true] {
+            let app = try makeApp(id, name: supports4K ? "New" : "Old")
+            let dm = app.appendingPathComponent("Contents/Resources/dm")
+            try FileManager.default.createDirectory(at: dm, withIntermediateDirectories: true)
+            let option = supports4K ? #",["metalfx4k","4K"]"# : ""
+            let json = #"{"settings":[{"env":"DM_PRESENT_UPSCALE","kind":"choice","label":"Output","note":"","default":"off","options":[["off","Off"],["metalfx","Display"]\#(option)]}]}"#
+            try Data(json.utf8).write(to: dm.appendingPathComponent("launcher.json"))
+            library.recordCompletedApp(path: app.path, for: game.id)
+            library.migrateLaunchOptions()
+            XCTAssertEqual(library.games[0].launchOptions["DM_PRESENT_UPSCALE"], supports4K ? nil : "metalfx4k")
+            XCTAssertEqual(store.raw("DM_PRESENT_UPSCALE") as? String, supports4K ? "metalfx4k" : nil)
+        }
+    }
+
     func testBalancedGraphicsSurviveReplacementWithoutRestoringAManuallyDisabledToggle() throws {
         let id = "01006F8002326000"
         let game = LibraryGame(titleID: id, name: "Island")

@@ -67,6 +67,27 @@ struct TonTonGraphics {
 }
 
 extension SavedChoices {
+    static let outputEnv = "DM_PRESENT_UPSCALE"
+    static let confirmed4K = "tonton.graphics.confirmed4K"
+
+    // Old presets and manual choices wrote exactly the same value. "initialized"
+    // says the option was offered, never who chose it. Only offer a decision when
+    // both outputs are valid. Missing keys (including Reset) stay missing.
+    func outputForReview(_ preset: TonTonGraphics) -> LaunchSetting? {
+        guard let choice = preset.choices.first(where: { $0.row.env == Self.outputEnv }),
+              choice.value == "metalfx", value(choice.row) == "metalfx4k",
+              CFPreferencesCopyAppValue(Self.confirmed4K as CFString, domain as CFString) as? Bool != true
+        else { return nil }
+        return choice.row
+    }
+
+    func reviewOutput(_ preset: TonTonGraphics, keep4K: Bool) {
+        // Recheck the live choice in case the game changed it while the sheet was open.
+        CFPreferencesAppSynchronize(domain as CFString)
+        guard let row = outputForReview(preset) else { return }
+        set(row, keep4K ? "metalfx4k" : "metalfx")
+    }
+
     func graphics(_ title: String, _ settings: [LaunchSetting]) -> TonTonGraphics? {
         let unsupported = CFPreferencesCopyAppValue("dm.framegen.unsupported" as CFString, domain as CFString) as? Bool
         return TonTonGraphics(title: title, settings: settings, generationAvailable: unsupported != true)
@@ -74,15 +95,18 @@ extension SavedChoices {
 
     /// A manual switch back to a packed default removes its key. Remember which
     /// rows have already been offered so a rebuild does not undo that switch.
-    func applyGraphics(_ preset: TonTonGraphics, replace: Bool = false) {
+    func applyGraphics(_ preset: TonTonGraphics, replace: Bool = false, pending: [String: String] = [:]) {
         let key = "tonton.graphics.initialized" as CFString
         let app = domain as CFString
         var seen = Set(CFPreferencesCopyAppValue(key, app) as? [String] ?? [])
         var changed = false
         for (row, value) in preset.choices {
+            // Seeding a temporary fallback would shadow a pending library choice on the next rebuild.
+            guard replace || pending[row.env] == nil else { continue }
             guard seen.insert(row.env).inserted || replace else { continue }
             changed = true
             guard replace || raw(row.env) == nil else { continue }
+            if row.env == Self.outputEnv { CFPreferencesSetAppValue(Self.confirmed4K as CFString, nil, app) }
             // Pin even a value equal to today's default across later repacks.
             CFPreferencesSetAppValue(Self.key(row.env) as CFString, value as CFString, app)
         }

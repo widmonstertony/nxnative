@@ -572,7 +572,7 @@ final class GameLibrary: ObservableObject {
             let store = SavedChoices(app: path, titleID: game.titleID)
             // A legacy library choice still has priority on the first rebuild.
             for key in store.migrate(game.launchOptions, settings: rows) { game.launchOptions[key] = nil }
-            if let preset = store.graphics(game.titleID, rows) { store.applyGraphics(preset) }
+            if let preset = store.graphics(game.titleID, rows) { store.applyGraphics(preset, pending: game.launchOptions) }
         }
         upsert(game)
         updateTonTonDefaults(game.id)
@@ -669,7 +669,7 @@ final class GameLibrary: ObservableObject {
             guard let settings = LaunchSetting.read(app: game.appPath) else { continue }
             let store = SavedChoices(app: game.appPath, titleID: game.titleID)
             store.preselectLanguage(settings)
-            if let preset = store.graphics(game.titleID, settings) { store.applyGraphics(preset) }
+            if let preset = store.graphics(game.titleID, settings) { store.applyGraphics(preset, pending: game.launchOptions) }
         }
         if changed { save() }
     }

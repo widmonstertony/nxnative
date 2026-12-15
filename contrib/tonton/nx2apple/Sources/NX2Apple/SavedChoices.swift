@@ -3,11 +3,12 @@ import Foundation
 
 /// A Mac game's launch options as seedds/nxnative keeps them (docs/frontends.md, "Saved choices"): one string per setting under
 /// `launcher.<VAR>` in the built app's own preferences domain (its CFBundleIdentifier, `org.nxnative.<title ID lowercased>` unless the
-/// app was packed with another). Only a choice that differs from the tested default is kept; dm/mac/launcher.c reads the keys at every
+/// app was packed with another). Defaults normally have no key. Presets and explicit fixed 4K can be pinned across builds.
+/// dm/mac/launcher.c reads the keys at every
 /// start, so a start from Finder or the Dock has them too, and the app's own settings window shares them.
 ///
 /// What is stored and what is not:
-/// - Every row of the app's launcher.json is a saved choice.
+    /// - Every row of the app's launcher.json is a saved choice.
 /// - A setting this launcher adds that launcher.json has no row for (Display mode, DM_FULLSCREEN, today) is not: launcher.c would
 ///   ignore a key it has no rule for. It stays in the library file and goes into the environment at Play, like the mods'
 ///   DM_ROMFS_OVERLAY. Controller maps use their own capability marker and shared preferences schema.
@@ -43,10 +44,17 @@ struct SavedChoices {
     /// What the setting is set to: the saved choice, else the tested default.
     func current(_ s: LaunchSetting) -> String { value(s) ?? s.def }
 
-    /// A choice equal to the tested default removes the key, so the setting follows a later build's defaults. The game language
+    /// A choice equal to the tested default normally removes the key, so the setting follows a later build's defaults. The game language
     /// row of a game built in English keeps every choice (`packedDefault`): a missing key would get the Mac's language later.
     func set(_ s: LaunchSetting, _ v: String) {
-        if TonTonDefaults.enabled && TonTonDefaults.controls.contains(s.env) && s.accepts(v) {
+        // A fixed output is an explicit choice even if an older pack also defaults to 4K.
+        let fixed = s.env == Self.outputEnv && v == "metalfx4k" && s.accepts(v)
+        if s.env == Self.outputEnv {
+            CFPreferencesSetAppValue(Self.confirmed4K as CFString, fixed ? kCFBooleanTrue : nil, domain as CFString)
+        }
+        if fixed {
+            CFPreferencesSetAppValue(Self.key(s.env) as CFString, v as CFString, domain as CFString)
+        } else if TonTonDefaults.enabled && TonTonDefaults.controls.contains(s.env) && s.accepts(v) {
             CFPreferencesSetAppValue(TonTonDefaults.marker(s.env) as CFString, nil, domain as CFString)
             CFPreferencesSetAppValue(Self.key(s.env) as CFString, v as CFString, domain as CFString)
         } else if !s.accepts(v) || (s.isDefault(v) && s.packedDefault == nil) { CFPreferencesSetAppValue(Self.key(s.env) as CFString, nil, domain as CFString) }
@@ -57,6 +65,9 @@ struct SavedChoices {
     /// "Reset to tested defaults": the keys of the settings the player can change. The game language goes back to the Mac's,
     /// written at once so a start from Finder speaks it too.
     func reset(_ settings: [LaunchSetting]) {
+        if settings.contains(where: { $0.storeBacked && $0.env == Self.outputEnv }) {
+            CFPreferencesSetAppValue(Self.confirmed4K as CFString, nil, domain as CFString)
+        }
         for s in settings where s.storeBacked { CFPreferencesSetAppValue(Self.key(s.env) as CFString, nil, domain as CFString) }
         for s in settings where s.storeBacked { if let code = s.macLanguage { CFPreferencesSetAppValue(Self.key(s.env) as CFString, code as CFString, domain as CFString) } }
         CFPreferencesAppSynchronize(domain as CFString)
@@ -67,15 +78,21 @@ struct SavedChoices {
         settings.contains { $0.storeBacked && raw($0.env) != nil && ($0.macLanguage == nil || raw($0.env) as? String != $0.macLanguage) }
     }
 
-    /// The one-time move of the options an earlier launcher kept in the library file: a valid choice that differs from the default
-    /// goes to the domain where it has no value yet. Returns the variables that are the store's now (to drop from the library).
+    /// Move earlier library choices into empty domain slots. Return only the keys the library can drop.
     @discardableResult
     func migrate(_ legacy: [String: String], settings: [LaunchSetting]) -> Set<String> {
         var moved = Set<String>()
         for s in settings where s.storeBacked {
             guard let v = legacy[s.env] else { continue }
+            // Keep a legacy 4K choice pending across a build which cannot represent it.
+            // An existing app-domain choice still wins over the older library file.
+            let fixed = s.env == Self.outputEnv && v == "metalfx4k"
+            let empty = raw(s.env) == nil
+            if fixed && empty && !s.accepts(v) { continue }
             moved.insert(s.env)
-            if raw(s.env) == nil, s.accepts(v), !s.isDefault(v) { set(s, v) }
+            if empty, s.accepts(v), !s.isDefault(v) || fixed {
+                set(s, v)
+            }
         }
         return moved
     }
