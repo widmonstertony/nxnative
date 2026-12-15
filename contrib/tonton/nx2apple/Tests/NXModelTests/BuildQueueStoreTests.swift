@@ -33,6 +33,79 @@ import NXCore
                    outputDirectory: "/out", engineID: engine ?? "release-1", batch: batch, packageAfter: package)
     }
 
+    func testSuccessfulMacRetryRetiresOnlyItsFailedAttempt() {
+        let q = store()
+        q.enqueue([entry("A"), entry("B")])
+        q.start()
+        busy = false; q.buildEnded(succeeded: false, reason: "old")
+        var retry = entry("A")
+        retry.inputs["keys"] = []
+        q.enqueue([retry])
+        busy = false; q.buildEnded(succeeded: false, reason: "keep")
+        XCTAssertEqual(q.entries.map(\.status), [.failed, .failed, .running])
+        busy = false; q.buildEnded(succeeded: true)
+        XCTAssertEqual(q.entries.map(\.titleID), ["B", "A"])
+        XCTAssertEqual(q.entries.map(\.reason), ["keep", nil])
+        XCTAssertEqual(store().entries, q.entries)
+        XCTAssertEqual(started, ["A", "B", "A"])
+    }
+
+    func testRestoredRetryMustBeLaterAndMatchInputsAndTarget() {
+        var first = entry("A"); first.status = .failed
+        var ios = entry("A"); ios.status = .failed; ios.target = BuildTarget.ios
+        var update = entry("A"); update.status = .failed; update.inputs["update"] = ["/patch"]
+        var other = entry("A"); other.status = .failed; other.outputDirectory = "/elsewhere"
+        var done = entry("A"); done.status = .done
+        var last = entry("A"); last.status = .failed
+        BuildQueueFile.save([first, ios, update, other, done, last], paused: false, to: file)
+        let q = store()
+        XCTAssertEqual(q.entries.map(\.id), [ios, update, other, done, last].map(\.id))
+        XCTAssertNotNil(q.entries.last?.failedAt)
+        XCTAssertEqual(BuildQueueFile.load(file).entries, q.entries)
+    }
+
+    func testBackgroundSuccessCollapsesMultipleFailuresButNeverHidesANewerFailure() {
+        var earlier = entry("A"); earlier.status = .failed
+        var later = entry("A"); later.status = .failed
+        BuildQueueFile.save([earlier, later], paused: false, to: file)
+        let q = store()
+        q.reconcileMacFailures { $0.id == earlier.id }
+        XCTAssertEqual(q.entries.map(\.status), [.failed, .failed])
+        q.reconcileMacFailures { $0.id == later.id }
+        XCTAssertEqual(q.entries.map(\.id), [later.id])
+        XCTAssertEqual(store().entries.map(\.status), [.done])
+    }
+
+    func testReconciliationPreservesResumePromptAcrossRestarts() {
+        var failed = entry("A"); failed.status = .failed
+        var interrupted = entry("B"); interrupted.status = .running
+        BuildQueueFile.save([failed, interrupted], paused: false, to: file)
+        let q = store()
+        q.reconcileMacFailures { $0.titleID == "A" }
+        XCTAssertEqual(q.entries.map(\.status), [.done, .queued])
+        XCTAssertTrue(store().awaitingResume)
+        XCTAssertTrue(started.isEmpty)
+        q.resume()
+        XCTAssertEqual(started, ["B"])
+        XCTAssertEqual(BuildQueueFile.load(file).entries.map(\.status), [.done, .running])
+    }
+
+    func testBackgroundRetryLeavesActiveAndPausedWorkAlone() {
+        let q = store()
+        q.enqueue([entry("A"), entry("B")])
+        q.start()
+        busy = false; q.buildEnded(succeeded: false, reason: "failed")
+        q.enqueue([entry("A")])
+        q.reconcileMacFailures { _ in true }
+        XCTAssertEqual(q.entries.map(\.status), [.failed, .running, .queued])
+        busy = false; q.buildEnded(succeeded: false, reason: "stopped", stopped: true)
+        q.reconcileMacFailures { $0.titleID == "B" }
+        XCTAssertTrue(q.paused)
+        XCTAssertEqual(q.entries.map(\.status), [.failed, .done, .queued])
+        XCTAssertEqual(started, ["A", "B"])
+        XCTAssertTrue(packaged.isEmpty)
+    }
+
     func testEnqueueWaitsForStartAndSurvivesARestartUnstarted() {
         let q = store()
         q.enqueue([entry("A"), entry("B")])

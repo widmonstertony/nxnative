@@ -18,7 +18,7 @@ import NXModel
         try FileManager.default.removeItem(at: temporary)
     }
 
-    private func makeApp(name: String) throws -> URL {
+    private func makeApp(name: String, version: String = "v0") throws -> URL {
         let app = temporary.appendingPathComponent("out/" + name + ".app")
         let executables = app.appendingPathComponent("Contents/MacOS")
         try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
@@ -26,10 +26,46 @@ import NXModel
             try FileManager.default.createSymbolicLink(at: executables.appendingPathComponent(name), withDestinationURL: URL(fileURLWithPath: "/usr/bin/true"))
         }
         let info: [String: Any] = ["DMTitleID": titleID, "CFBundleDisplayName": name, "CFBundleExecutable": "nxnative",
-                                   "CFBundleIdentifier": TestPreferences.domain(in: temporary, "recorder")]
+                                   "CFBundleIdentifier": TestPreferences.domain(in: temporary, "recorder"), "DMPackageVersion": version]
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
         return app
+    }
+
+    func testMaintenanceRetryRequiresFreshInstalledMatchingBundle() throws {
+        let app = try makeApp(name: "Example", version: "v42")
+        let plist = app.appendingPathComponent("Contents/Info.plist")
+        let output = app.deletingLastPathComponent().path
+        let game = LibraryGame(titleID: titleID, name: "Example", appPath: app.path, outputDirectory: output)
+        var failure = QueueEntry(game: game, engineID: "", target: BuildTarget.mac)
+        failure.status = .failed; failure.reason = "previous failure"
+        failure.failedAt = Date(timeIntervalSinceNow: -60)
+        let file = temporary.appendingPathComponent("queue.json")
+        BuildQueueFile.save([failure], paused: false, to: file)
+        let queue = BuildQueueStore(file: file, engineID: { "" }, busy: { false }, start: { _ in XCTFail(); return nil })
+        let report = temporary.appendingPathComponent("report.json")
+        let config = temporary.appendingPathComponent("config.json")
+        func check(_ state: String, version: Int = 42) throws {
+            let build = LocalMacBuild(sourceDirectory: "/source", workDirectory: "/work", outputDirectory: output,
+                                      version: version, name: game.name, bundleID: TestPreferences.domain(in: temporary, "recorder"),
+                                      language: "en", icon: "", profileDirectories: [])
+            try JSONEncoder().encode([titleID: build]).write(to: config)
+            try JSONSerialization.data(withJSONObject: ["jobs": [["title": titleID, "name": game.name, "state": state]]]).write(to: report)
+            TonTonUpdates.reconcile(report, queue: queue, games: [game], engineID: "", configFile: config.path)
+        }
+        for state in ["queued", "running", "ready", "failed", "cancelled"] { try check(state) }
+        try check("installed", version: 13)
+        XCTAssertEqual(queue.entries.first?.reason, failure.reason)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -120)], ofItemAtPath: plist.path)
+        try check("installed")
+        XCTAssertEqual(queue.entries.first?.status, .failed)
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: plist.path)
+        try check("installed")
+        try check("installed")
+        let saved = BuildQueueFile.load(file).entries
+        XCTAssertEqual(saved.map(\.status), [.done])
+        XCTAssertNil(saved.first?.reason)
+        XCTAssertNil(saved.first?.failedAt)
     }
 
     /// Lets the main queue run what the recorder queued (it records after the store's change, as LauncherView did).
@@ -61,6 +97,14 @@ import NXModel
         XCTAssertEqual(library.games.first { $0.id == id }?.titleID, titleID)
         XCTAssertFalse(library.games.first { $0.id == id }?.isReady ?? true)
 
+        var failed = QueueEntry(game: try XCTUnwrap(library.games.first { $0.id == id }),
+                                engineID: stores.engineSync.selection.engineID, target: BuildTarget.mac)
+        failed.status = .failed
+        let queueFile = temporary.appendingPathComponent("old-queue.json")
+        BuildQueueFile.save([failed], paused: false, to: queueFile)
+        let queue = BuildQueueStore(file: queueFile, engineID: { "" }, busy: { false }, start: { _ in XCTFail(); return nil })
+        m.queue = queue
+
         let app = try makeApp(name: "Hades")
         m.macAppPath = app.path
         m.done = true
@@ -70,6 +114,7 @@ import NXModel
         let game = try XCTUnwrap(library.games.first { $0.id == id })
         XCTAssertEqual(game.appPath, app.path)
         XCTAssertTrue(game.isReady)
+        XCTAssertEqual(queue.entries.map(\.status), [.done])
         XCTAssertEqual(library.selectedID, id, "the built game is the selected one")
         XCTAssertNil(recorder.activeBuildID, "the build is recorded and over")
         XCTAssertEqual(GameLibrary(file: file).games.first { $0.id == id }?.appPath, app.path, "library.json holds it")

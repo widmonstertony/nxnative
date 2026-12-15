@@ -1,9 +1,9 @@
 import AppKit
 import SwiftUI
+import NXCore
 import NXModel
 
-/// The same per-game build receipts the maintenance runner writes. Reading these
-/// never opens game data or saves and does not disturb the launcher's own queue.
+/// Maintenance receipts and installed bundle metadata. No game sources or saves are opened.
 struct TonTonUpdates: View {
     @EnvironmentObject var loc: Localizer
     @State private var cancelError = false
@@ -23,6 +23,39 @@ struct TonTonUpdates: View {
         var id: String { title }
     }
     private struct Report: Decodable { let jobs: [Job] }
+
+    /// The report retains old successes when a different title changes. Require a newer matching
+    /// local bundle as well, even when the report itself was just rewritten.
+    @MainActor static func reconcile(_ url: URL, queue: BuildQueueStore, games: [LibraryGame],
+                                     engineID: String, configFile: String? = ProcessInfo.processInfo.environment["TONTON_BUILD_CONFIG"]) {
+        guard queue.entries.contains(where: { $0.status == .failed && $0.target == BuildTarget.mac }),
+              let stamp = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let data = try? Data(contentsOf: url),
+              let report = try? JSONDecoder().decode(Report.self, from: data) else { return }
+        let configs = LocalMacBuild.configurations(file: configFile)
+        queue.reconcileMacFailures { entry in
+            guard let failed = entry.failedAt, stamp > failed,
+                  report.jobs.last(where: { $0.title == entry.titleID })?.state == "installed",
+                  let game = games.first(where: { $0.id == entry.gameID && $0.titleID == entry.titleID }),
+                  entry.sameMacBuild(as: QueueEntry(game: game, engineID: engineID, target: BuildTarget.mac)),
+                  let config = configs[entry.titleID], config.outputDirectory == entry.outputDirectory,
+                  !game.appPath.isEmpty else { return false }
+            let app = URL(fileURLWithPath: game.appPath).standardizedFileURL
+            let plist = app.appendingPathComponent("Contents/Info.plist")
+            guard app.deletingLastPathComponent().path == config.outputDirectory,
+                  let built = try? plist.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  built > failed, let bundle = try? MacGameBundle.read(app), bundle.titleID == entry.titleID,
+                  let bytes = try? Data(contentsOf: plist),
+                  let info = try? PropertyListSerialization.propertyList(from: bytes, format: nil) as? [String: Any],
+                  info["CFBundleIdentifier"] as? String == config.bundleID,
+                  info["DMPackageVersion"] as? String == "v\(config.version)" else { return false }
+            if let engine = config.engine {
+                guard let commit = bundle.toolsCommit, engine.commit.hasPrefix(commit) else { return false }
+                if let revision = engine.hostRevision, revision != bundle.hostRevision { return false }
+            }
+            return true
+        }
+    }
 
     private func cancelRequest(for job: Job, reportURL: URL) -> URL? {
         guard job.state == "running", let token = job.cancelToken else { return nil }

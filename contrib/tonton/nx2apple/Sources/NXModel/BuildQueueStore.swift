@@ -35,6 +35,12 @@ import NXCore
         self.engineChangedReason = engineChangedReason
         let stored = file.map(BuildQueueFile.load) ?? (entries: [QueueEntry](), paused: false)
         var loaded = stored.entries
+        // Older queues lack per-entry dates. The last queue write is a conservative upper bound.
+        if let file, let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+            for i in loaded.indices where loaded[i].status == .failed && loaded[i].failedAt == nil {
+                loaded[i].failedAt = modified
+            }
+        }
         let wasRunning = loaded.contains { $0.status == .running }
         // A build that was running when the app quit goes first again. Its folder keeps the finished stages.
         for index in loaded.indices where loaded[index].status == .running { loaded[index].status = .queued }
@@ -42,6 +48,7 @@ import NXCore
         entries = loaded
         paused = stored.paused && waiting
         awaitingResume = !stored.paused && wasRunning
+        if discardSupersededFailures() && !awaitingResume { persist() }
     }
 
     package var queued: [QueueEntry] { entries.filter { $0.status == .queued } }
@@ -64,7 +71,7 @@ import NXCore
         var seen = waiting
         for var entry in new where !seen.contains(entry.titleID) {
             seen.insert(entry.titleID)
-            entry.status = .queued; entry.reason = nil
+            entry.status = .queued; entry.reason = nil; entry.failedAt = nil
             if active, !paused, !awaitingResume, let currentBatch {
                 entry.target = currentBatch.target
                 entry.iosMinimum = currentBatch.iosMinimum
@@ -157,7 +164,9 @@ import NXCore
         guard let index = entries.firstIndex(where: { $0.status == .running }) else { return }
         entries[index].status = succeeded ? .done : .failed
         entries[index].reason = succeeded ? nil : reason
+        entries[index].failedAt = succeeded ? nil : Date()
         let batch = entries[index].batch
+        if succeeded { discardSupersededFailures() }
         if stopped && !succeeded && hasWaiting {
             paused = true
             active = false
@@ -187,6 +196,40 @@ import NXCore
             return
         }
         if running == nil && !hasWaiting { active = false }
+    }
+
+    /// A retry can be appended while another game is running. Only a later success supersedes a failure.
+    @discardableResult private func discardSupersededFailures() -> Bool {
+        let stale = entries.indices.filter { i in
+            entries[i].status == .failed && entries[(i + 1)...].contains {
+                $0.status == .done && entries[i].sameMacBuild(as: $0)
+            }
+        }
+        for i in stale.reversed() { entries.remove(at: i) }
+        return !stale.isEmpty
+    }
+
+    /// A single-game or maintenance install is already complete. Do not start or finish a queue batch.
+    package func reconcileMacFailures(installed: (QueueEntry) -> Bool) {
+        var updated = entries
+        var changed = false
+        for i in updated.indices.reversed() {
+            let entry = updated[i]
+            guard entry.status == .failed, entry.target == BuildTarget.mac,
+                  !entries.contains(where: { !$0.finished && $0.titleID == entry.titleID }),
+                  !entries[(i + 1)...].contains(where: { entry.sameMacBuild(as: $0) }),
+                  installed(entry) else { continue }
+            updated[i].status = .done
+            updated[i].reason = nil
+            updated[i].failedAt = nil
+            changed = true
+        }
+        if changed {
+            entries = updated
+            discardSupersededFailures()
+            // Keep the on-disk running marker until the player decides whether to resume.
+            if !awaitingResume { persist() }
+        }
     }
 
     private func skip(_ index: Int, _ reason: String) {

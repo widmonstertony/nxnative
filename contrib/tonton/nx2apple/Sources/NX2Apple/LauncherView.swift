@@ -306,6 +306,7 @@ struct LauncherView: View {
                   let changed = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                   changed != lastUpdateReportChange else { return }
             lastUpdateReportChange = changed
+            TonTonUpdates.reconcile(url, queue: stores.queue, games: library.games, engineID: engine.selection.engineID)
             checkTools()
         }
         .onChange(of: scenePhase) { phase in

@@ -89,6 +89,12 @@ import NXLauncher
         guard build.done, build.buildingGame, let id = activeBuildID else { return }
         if build.runningTarget == BuildTarget.mac {
             library.recordCompletedApp(path: build.macAppPath, commit: buildCommit, for: id)
+            if let queue = build.queue, queue.running == nil,
+               let game = library.games.first(where: { $0.id == id && $0.appPath == build.macAppPath }),
+               let bundle = try? MacGameBundle.read(URL(fileURLWithPath: game.appPath)), bundle.titleID == game.titleID {
+                let retry = QueueEntry(game: game, engineID: engine.selection.engineID, target: BuildTarget.mac)
+                queue.reconcileMacFailures { $0.sameMacBuild(as: retry) }
+            }
         } else if !build.installedAppPath.isEmpty {
             library.recordCompletedIOS(archive: build.archivePath, app: build.installedAppPath, device: build.installedOn, commit: buildCommit, for: id)
             sendArtwork(for: id)

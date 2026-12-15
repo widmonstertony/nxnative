@@ -30,6 +30,8 @@ package struct QueueEntry: Codable, Identifiable, Equatable, Sendable {
     package var status: Status
     /// Why the entry failed or was skipped, shown in the summary.
     package var reason: String?
+    /// A shared maintenance report may still contain installs from an older batch.
+    package var failedAt: Date?
     /// The name of the device or the folder it goes to, as chosen when it was added, nil for "This Mac" or an unsigned IPA.
     package var destinationName: String?
 
@@ -43,6 +45,14 @@ package struct QueueEntry: Codable, Identifiable, Equatable, Sendable {
     }
 
     package var finished: Bool { status == .done || status == .failed || status == .skipped }
+
+    /// Keys may have been supplied on retry. The actual game, update and DLC must still match.
+    package func sameMacBuild(as other: QueueEntry) -> Bool {
+        guard target == BuildTarget.mac, other.target == target, gameID == other.gameID,
+              titleID == other.titleID, engineID == other.engineID, outputDirectory == other.outputDirectory,
+              gameFolder == other.gameFolder else { return false }
+        return ["base", "update", "dlc"].allSatisfy { (inputs[$0] ?? []).sorted() == (other.inputs[$0] ?? []).sorted() }
+    }
 
     /// The inputs in one line: which rows have files ("Base game, Update, 2 DLC"), a game folder as such.
     package func inputSummary(_ t: (String) -> String) -> String {
