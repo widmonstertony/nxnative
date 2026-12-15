@@ -113,11 +113,32 @@ final class TonTonGraphicsTests: IsolatedDefaultsTestCase {
             let preset = try XCTUnwrap(TonTonGraphics(title: title, settings: old))
             XCTAssertEqual(preset.choices.map { $0.value }, ["metalfx"])
         }
-        XCTAssertNil(TonTonGraphics(title: "04003F40232DE000", settings: rows))
         XCTAssertNil(TonTonGraphics(title: "unknown", settings: rows))
         XCTAssertNil(TonTonGraphics(title: animal, settings: []))
         let limited = try XCTUnwrap(TonTonGraphics(title: animal, settings: rows, generationAvailable: false))
         XCTAssertFalse(limited.choices.contains { $0.row.env == "DM_FRAMEGEN" })
+    }
+
+    func testTsukihimeAndAgeOfImprisonmentDefaultOnlyToDisplaySizedOutput() throws {
+        for id in ["010057A01E4D4000", "04003F40232DE000"] {
+            let unsupported = choice("DM_PRESENT_UPSCALE", ["off", "metalfx4k"])
+            XCTAssertNil(TonTonGraphics(title: id, settings: [unsupported]))
+            try withGraphicsStore { store in
+                let settings = rows + [choice("DM_FPS_TARGET", ["30", "60"])]
+                let preset = try XCTUnwrap(store.graphics(id.lowercased(), settings))
+                XCTAssertEqual(preset.choices.map { $0.row.env }, ["DM_PRESENT_UPSCALE"], id)
+                store.applyGraphics(preset)
+                XCTAssertEqual(store.current(settings[0]), "metalfx", id)
+                for row in settings.dropFirst() { XCTAssertNil(store.raw(row.env), row.env) }
+
+                let rebuilt = SavedChoices(domain: store.domain)
+                for selection in ["metalfx", "metalfx4k", "off"] {
+                    store.set(settings[0], selection)
+                    rebuilt.applyGraphics(preset)
+                    XCTAssertEqual(rebuilt.current(settings[0]), selection, id)
+                }
+            }
+        }
     }
 
     func testNativeFPSAndGenerationAreSeparate() throws {
@@ -142,7 +163,8 @@ final class TonTonGraphicsTests: IsolatedDefaultsTestCase {
         for id in ["0400A3A01EE4C000", "01008F6008C5E000", "0100B3F000BE2000", "01005E6010114000",
                    "01001F5010DFA000", animal, TonTonGraphics.storm, "0100B0701AA78000", "0100F43008C44000",
                    nfs, nier, "0400C3F00006E000", "0100F2C0115B6000", "0100D09016C6A000",
-                   "010070E022546000", "010023301E41C000", "0100FD0010BD8000"] {
+                   "010070E022546000", "010023301E41C000", "0100FD0010BD8000",
+                   "010057A01E4D4000", "04003F40232DE000"] {
             let preset = try XCTUnwrap(TonTonGraphics(title: id, settings: rows))
             XCTAssertEqual(preset.choices.first { $0.row.env == "DM_PRESENT_UPSCALE" }?.value, "metalfx", id)
         }

@@ -31,8 +31,9 @@ struct TonTonGraphics {
             if generationAvailable && settings.contains(where: { $0.env == "DM_PRESENT_UPSCALE" && $0.accepts("metalfx4k") }) {
                 wanted["DM_FRAMEGEN"] = "1"
             }
-        case "010070E022546000", "010023301E41C000", "0100FD0010BD8000":
-            wanted = ["DM_PRESENT_UPSCALE": "metalfx"] // Fate and Re:Zero
+        case "010070E022546000", "010023301E41C000", "0100FD0010BD8000", // Fate and Re:Zero
+             "010057A01E4D4000", "04003F40232DE000": // Tsukihime and Age of Imprisonment
+            wanted = ["DM_PRESENT_UPSCALE": "metalfx"]
         default: return nil
         }
         if ["01001F5010DFA000", "0100F43008C44000", "0400A3A01EE4C000",
