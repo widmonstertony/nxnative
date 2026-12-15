@@ -32,7 +32,9 @@ struct TonTonGraphics {
                 wanted["DM_FRAMEGEN"] = "1"
             }
         case "010070E022546000", "010023301E41C000", "0100FD0010BD8000", // Fate and Re:Zero
-             "010057A01E4D4000", "04003F40232DE000": // Tsukihime and Age of Imprisonment
+             "010057A01E4D4000", "04003F40232DE000", // Tsukihime and Age of Imprisonment
+             "01008BC024FDE000", "0100751018DBA000", // Steins;Gate Re:Boot and Witch on the Holy Night
+             "0100FFE0241AC000", "01003CC0253DE000": // Study and Immortality
             wanted = ["DM_PRESENT_UPSCALE": "metalfx"]
         default: return nil
         }
