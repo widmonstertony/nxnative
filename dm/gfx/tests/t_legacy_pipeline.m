@@ -345,6 +345,62 @@ static void render_after_texture_blit(void) {
     CHECK(value == 0x80808080u, "the render pass loads and retains the uploaded pixel");
 }
 
+// The GPU upload can execute after Storm 4 has switched to its shorter view.
+static void check_vertex_pool_tail(void) {
+    // Storm 4 binds the slot capacity from a per-draw offset in both halves.
+    const size_t slot = 16384, offset = 0x480;
+    uint8_t *ring = aligned_alloc(slot, slot * 2);
+    CHECK(ring != NULL, "allocate double-buffered vertex pool");
+    if (!ring) return;
+    mtl_pool_add(ring, slot * 2);
+    void *mb = NULL;
+    uint64_t off = 0, base = (uint64_t)ring;
+    CHECK(!mtl_addr(base + slot + offset, slot, &mb, &off), "full copy past pool end remains invalid");
+    for (int i = 0; i < 2; ++i) {
+        for (int attr = 0; attr < 3; ++attr) {
+            size_t pos = slot * i + offset + (size_t[]){0, 12, 20}[attr];
+            int bound = legacy_vertex_buffer(base + pos, slot, &mb, &off);
+            CHECK(bound && off == pos && ((__bridge id<MTLBuffer>)mb).length >= off + 4 * 36,
+                  "both vertex slots retain all four vertices at attribute offset");
+        }
+    }
+    CHECK(!legacy_vertex_buffer(base + slot * 2, slot, &mb, &off), "outside pool remains unbound");
+    CHECK(!legacy_vertex_buffer(base + slot, UINT64_MAX, &mb, &off), "overflowing capacity rejected");
+    mtl_pool_del(ring);
+    free(ring);
+}
+
+static void check_mip_prefix(void) {
+    pool_t pool = {.flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    tex_t t = {.pool=&pool, .mem=(void *)&pool};
+    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_BGR565,
+                       .width=64, .height=64, .depth=1, .levels=2};
+    nvn_tex_layout(&t.d, &t.L);
+    alias_key key = {.pool=(uint64_t)(uintptr_t)&pool, .d=t.d}, full = key;
+    full.d.levels = 4;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                               width:64 height:64 mipmapped:YES];
+    d.mipmapLevelCount = 4;
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> parent = [g_dev newTextureWithDescriptor:d];
+    hm_put_id(&g_alias, &full, parent);
+    id<MTLTexture> view = legacy_mip_prefix(&t, &key);
+    CHECK(view && view.mipmapLevelCount == 2, "a shorter colour map reuses the uploaded chain");
+    uint32_t src = 0x336699ff, dst = 0;
+    [parent replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:1 withBytes:&src bytesPerRow:4];
+    [view getBytes:&dst bytesPerRow:4 fromRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:1];
+    CHECK(src == dst, "a queued upload remains visible in mip one");
+    key.off++;
+    CHECK(!legacy_mip_prefix(&t, &key), "different storage never aliases");
+    key.off--;
+    t.L.tileH ^= 1;
+    CHECK(!legacy_mip_prefix(&t, &key), "different tiling never aliases");
+    t.L.tileH ^= 1;
+    pool.flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED;
+    CHECK(!legacy_mip_prefix(&t, &key), "CPU-visible pools retain their own uploads");
+    hm_rel(nvn_hm_del(&g_alias, &full));
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "--cpu-only")) {
         cpu_pool_bc_readback();
@@ -353,6 +409,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     mtl_init();
     finalized_texture_cache();
+    check_mip_prefix();
+    check_vertex_pool_tail();
     if (argc > 1 && !strcmp(argv[1], "--encoder-order")) {
         render_after_texture_blit();
         printf("classic encoder ordering: %d checks, %d failures\n", checks, failed);

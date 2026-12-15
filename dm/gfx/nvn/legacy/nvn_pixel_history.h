@@ -82,8 +82,22 @@ static void pixel_history_add(MTLRenderPassAttachmentDescriptor *a, int slot, in
 }
 static void pixel_history_begin(MTLRenderPassDescriptor *pd, NSUInteger nc) {
     g_pixel_history.active = 0;
-    if (!pixel_history_configured() || !geometry_diag_frame()) return;
+    if (!pixel_history_configured()) return;
     uint64_t frame = atomic_load(&g_cur_frame);
+    // Up to eight consecutive frames let us compare both images in a
+    // swapchain. The existing file trigger remains available on Z-A.
+    static uint64_t first, count;
+    static int configured;
+    if (!configured) {
+        configured = 1;
+        const char *range = getenv("DM_NVN_PIXEL_HISTORY_RANGE");
+        unsigned long long start, n;
+        if (range && sscanf(range, "%llu,%llu", &start, &n) == 2 && n && n <= 8) {
+            first = start;
+            count = n;
+        }
+    }
+    if (!(frame >= first && frame - first < count) && !geometry_diag_frame()) return;
     if (g_pixel_history.frame != frame) { g_pixel_history.frame = frame; g_pixel_history.passes = 0; }
     if (g_pixel_history.passes >= 128) return;
     g_pixel_history.passes++; g_pixel_history.pass = g_stat_pass + 1;

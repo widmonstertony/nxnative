@@ -2,8 +2,9 @@
 """Recover missing non-point sources from verified exports without replacing any libraries.
 
 Pass b-<chain>.img (or its unpacked directory), a new output directory,
-and one or more b-<chain>/nonpoint-v1 directories. Only a byte-identical
-base library for the same game/profile can reuse a compiler input.
+and one or more b-<chain>/nonpoint-v1 directories. Use --source-dir for
+unarchived local translations. They must compile to exactly the installed
+iOS library. The output contains only verified vertex sources and hashes.
 """
 import argparse
 import hashlib
@@ -29,6 +30,11 @@ def rebuild_wide(source, library, key, tmp):
     rewritten = dmsh_wide.wide_loads(source.decode()).encode()
     if rewritten == source:
         return None
+    return recompile(rewritten, library, key, tmp)
+
+
+def recompile(rewritten, library, key, tmp):
+    """A translation from a different compiler is usable only after exact replay."""
     with tempfile.TemporaryDirectory(dir=tmp) as work:
         path = Path(work) / (key + '.metal')
         path.write_bytes(rewritten)
@@ -41,7 +47,7 @@ def rebuild_wide(source, library, key, tmp):
         return rewritten if lib.read_bytes() == library else None
 
 
-def recover(base, output, archives, wide=False):
+def recover(base, output, archives, wide=False, source_dirs=()):
     match = re.fullmatch(r'b-([a-f0-9]{12})(?:\.img)?', base.name)
     if not match or output.exists():
         raise ValueError('Expected a versioned base and an unused output path')
@@ -57,12 +63,47 @@ def recover(base, output, archives, wide=False):
             work = Path(scratch)
             for archive in archives:
                 collect(target, inputs, archive, chain, records, Path(tmp), wide, work)
+            for directory in source_dirs:
+                replay_sources(target, directory, chain, records, Path(tmp), wide, work)
         if not records:
             raise ValueError('No matching libraries')
         out = dict(schema=1, chain=chain, shaders=records)
         (Path(tmp) / 'manifest.json').write_text(json.dumps(out, separators=(',', ':')) + '\n')
         Path(tmp).rename(output)
     return len(records)
+
+
+def replay_sources(target, directory, chain, records, output, wide, work):
+    """Recover from local translator output with no archive or input stamp.
+
+    Unlike an archived source, a raw candidate always has to reproduce the
+    installed metallib. Different profiles may translate the same key.
+    """
+    if not directory.is_dir():
+        raise ValueError(f'Expected a Metal source directory: {directory}')
+    for path in sorted(directory.glob('*_b.metal')):
+        key = path.stem
+        if not re.fullmatch('[a-f0-9]{16}_b', key) or key in records:
+            continue
+        lib = target / (key + '.metallib')
+        if not lib.is_file():
+            continue
+        meta = json.loads((target / (key + '.json')).read_bytes())
+        if (meta['chain'], meta['key'], meta['stage']) != (chain, key, 'vs'):
+            raise ValueError(f'Unexpected reflection: {key}')
+        src = path.read_bytes()
+        if b'[[point_size]]' not in src:
+            continue
+        binary = lib.read_bytes()
+        replay = recompile(src, binary, key, work)
+        if replay is None and wide:
+            replay = rebuild_wide(src, binary, key, work)
+        if replay is None:
+            continue
+        records[key] = dict(source_sha256=digest(replay), library_sha256=digest(binary),
+                            original_source_sha256=digest(src),
+                            transform='recompile' if replay == src else 'wide_loads')
+        (output / path.name).write_bytes(replay)
 
 
 def collect(target, inputs, archive, chain, records, output, wide, work):
@@ -104,6 +145,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('base', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('archives', nargs='+', type=Path)
+    parser.add_argument('archives', nargs='*', type=Path)
+    parser.add_argument('--source-dir', dest='source_dirs', type=Path, action='append', default=[],
+                        help='recompile raw local vertex sources and require byte-identical iOS libraries')
     parser.add_argument('--wide', action='store_true', help='try rebuilding split storage reads with Xcode')
     print('Verified non-point sources:', recover(**vars(parser.parse_args())))

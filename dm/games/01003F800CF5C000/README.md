@@ -24,8 +24,47 @@ request. The compatible builder provides 2,176 MiB for that profile.
 draws. On 60.580 the picture was still black at frame 1,200 after the
 intro despite a running frame counter. The installed OpenGL table had
 337 stages. The matching 387-stage set reached the title on the older
-iPad. The gap is a candidate explanation for the M2 failure. A visible
-title and a playable battle on the M2 remain unverified.
+iPad. On 60.587 the M2 loaded all 387 stages and accepted input through
+Free Battle, team selection and stage selection. The screen flickered
+between black and the game, and the characters lacked colour maps.
+The retained version here is the regional build 010020100CF62000.
+
+The classic renderer now checks the same physical pool, offset, descriptor
+and block tiling before sharing a longer texture through a shorter view.
+The `--encoder-order` test in `t_legacy_pipeline` covers uploads to the parent
+after the view is created. For a flash investigation, `DM_NVN_TEST_SHIELD`
+with `DM_CTL` keeps the drawable dark while `DM_NVN_REGLUM` and `shot` inspect
+the game image before presentation.
+
+With `DM_NVN_PIXEL_HISTORY_RANGE=298,5`, the 60.589 trace first diverged
+at the four-vertex triangle strip using vertex shader `8fc304f4a52e0b8b_b`.
+Frame 299 pass 4145 left colour 29 black and depth 31 at 1.0. Frame 300
+pass 4163 wrote both before the copy to GL. Sharing a Metal queue did
+not resolve the alternation. The last 900 presents contained 450 black
+centre samples even though the counter reported 30 fps.
+
+The vertex streams use a 36-byte stride and offsets of 0, 12 and 20
+within each vertex. Both slots advertise 10 MiB even at a nonzero
+offset. If the capacity extends beyond the last slot, 60.590 uses the
+classic renderer's base-address lookup for the Metal binding. CPU copies
+still require a valid range. The regression test covers all six bindings,
+an unmapped base and an overflowing size.
+
+On 60.590, frames 299 and 300 produced the same three colour samples
+in the title sequence. The first 8,541 presentations included no isolated
+black centre sample between two bright neighbours. In Free Battle against
+the CPU, both teams rendered in colour. Movement, attacks and pause
+worked on Hidden Leaf Village (After the Great Ninja War). The last
+900 samples averaged 29.93 fps with no black centre samples. Early
+battle windows averaged 27.6 and 28.3 fps.
+
+The second run used normal display output without shader capture or
+pixel history. The on-screen A button advanced through the download
+warning. Offline play worked. A ten-hit combo and the on-screen pause
+button were verified. Across 7,937 presents there were no isolated dark
+samples. Frames 6,300 through 7,499 averaged 30.00 fps with no dark
+centre samples. Entry still hit a 624.6 ms frame at 6,218, with 616.5 ms
+in submit and present, 7.1 ms of GPU time and no new pipeline reported.
 
 ## Frame rate
 
@@ -39,6 +78,6 @@ The packaged Mac app reached active offline combat on an Apple M4 Pro with macOS
 
 The 500-frame window around the battle capture had a median frame time of 41.78 ms (23.9 fps). A later 300-frame window in the same run had a median of 33.28 ms (30.0 fps). The title ran at about 24 fps before and after the fence fix.
 
-The Mac app and unsigned IPA for 1.1.0 both contain the NVN and OpenGL libraries and the full RomFS. Other modes and physical iOS devices remain untested.
+The Mac app and unsigned IPA for 1.1.0 both contain the NVN and OpenGL libraries and the full RomFS. See the separate iPad results above.
 
 Startup logs a rejected GL sync deletion, a skipped NVN upload at mip level 6 on a texture with six levels, and a missing pipeline prewarm list. The pictured battle rendered with these warnings present.

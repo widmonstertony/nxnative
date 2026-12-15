@@ -55,6 +55,22 @@ class NonPointRecovery(unittest.TestCase):
                 self.assertFalse(self.output.exists())
                 path.write_bytes(original)
 
+    def test_unstamped_translation_requires_binary_match(self):
+        def mismatch(args, check):
+            Path(args[-1]).write_bytes(b'wrong')
+        with patch.object(recovery.subprocess, 'run', mismatch):
+            with self.assertRaisesRegex(ValueError, 'No matching'):
+                recovery.recover(self.base, self.output, [], source_dirs=[self.archive])
+        self.assertFalse(self.output.exists())
+
+        def match(args, check):
+            Path(args[-1]).write_bytes(self.binary.read_bytes())
+        with patch.object(recovery.subprocess, 'run', match):
+            self.assertEqual(recovery.recover(self.base, self.output, [], source_dirs=[self.archive]), 1)
+        row = json.loads((self.output / 'manifest.json').read_bytes())['shaders'][self.key]
+        self.assertEqual(row['transform'], 'recompile')
+        self.assertEqual(row['source_sha256'], recovery.digest(self.source))
+
     def test_wide_rebuild_requires_exact_compiler_output(self):
         self.binary.write_bytes(b'new')
         def compile_test(args, check):

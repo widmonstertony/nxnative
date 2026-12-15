@@ -2762,6 +2762,37 @@ static id<MTLTexture> tex_mtl_sampled(const tex_t *t) {
     return mt;
 }
 static uint64_t g_texinfo_ser[8]; static int g_texinfo_n;
+// Storm 4 uploads into a longer chain before rebinding its leading levels
+// at the same physical address. Probe only compatible descriptor keys. A
+// view keeps later queued writes to the original allocation visible.
+static id<MTLTexture> legacy_mip_prefix(const tex_t *t, const alias_key *key) {
+    if (!t->mem || !t->pool || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
+        (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ||
+        t->d.target != NVN_TEXTURE_TARGET_2D || fmt_depth(t->d.format) || t->d.samples > 1 ||
+        (t->d.flags & (NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return nil;
+
+    unsigned levels = MAX(t->d.levels, 1u);
+    unsigned max_levels = 32u - __builtin_clz(MAX(1u, MAX(t->d.width, t->d.height)));
+    if (levels >= max_levels) return nil;
+    alias_key longer = *key;
+    id<MTLTexture> parent = nil;
+    pthread_mutex_lock(&g_smu);
+    for (unsigned n = levels + 1; n <= max_levels; n++) {
+        longer.d.levels = n;
+        id<MTLTexture> candidate = hm_get_id(&g_alias, &longer);
+        if (!candidate || candidate.mipmapLevelCount < levels) continue;
+        nvn_texlayout layout;
+        nvn_tex_layout(&longer.d, &layout);
+        if (layout.tileH != t->L.tileH || layout.tileD != t->L.tileD) continue;
+        parent = candidate;
+        break;
+    }
+    pthread_mutex_unlock(&g_smu);
+    if (!parent) return nil;
+    return [parent newTextureViewWithPixelFormat:parent.pixelFormat textureType:parent.textureType
+                                         levels:NSMakeRange(0, levels) slices:NSMakeRange(0, 1) swizzle:parent.swizzle];
+}
+
 static id<MTLTexture> tex_mtl_(const tex_t *ct) {
     const bool sampled = g_texture_sampled;
     g_texture_sampled = false;
@@ -2874,6 +2905,15 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         pthread_mutex_lock(&g_smu); shared = hm_get_id(&g_alias, &ak); pthread_mutex_unlock(&g_smu);
     }
     if (shared) { tex_put(t->serial, shared); return shared; }
+    if (alias_format == MTLPixelFormatInvalid) {
+        id<MTLTexture> prefix = legacy_mip_prefix(t, &ak);
+        if (prefix) {
+            tex_tag_format(prefix, t->d.format);
+            res_add(prefix);
+            tex_put(t->serial, prefix);
+            return prefix;
+        }
+    }
     id<MTLTexture> mt = tex_linear(t);
     if (!mt) {
         MTLTextureDescriptor *d = tex_desc(t, 0);
@@ -4712,6 +4752,22 @@ static void bare_dims(NSUInteger *w, NSUInteger *h) {
     *h = (NSUInteger)MIN(MAX(ceil(y1), 1.0), 16384.0);
 }
 
+// Some games bind an attribute inside a ring slot but report the full
+// slot capacity. Storm 4 uses two 10 MiB slots and offsets each stream by
+// the current write position. On the last slot the nominal end leaves the
+// pool. Like the upstream classic renderer, resolve the base for Metal,
+// which binds a buffer and offset. Prefer a full window for large pools.
+// Never use this fallback for CPU copies or to extend a pool mapping.
+static int legacy_vertex_buffer(uint64_t addr, uint64_t size, void **buf, uint64_t *off) {
+    if (mtl_addr(addr, size ? size : 1, buf, off)) return 1;
+    if (size <= 1 || size > UINT64_MAX - addr || !mtl_addr(addr, 1, buf, off)) return 0;
+    static int reported;
+    if (!reported) { reported = 1; MLOG("vertex stream uses pool tail: offset=%llu capacity=%llu buffer=%llu",
+                           (unsigned long long)*off, (unsigned long long)size,
+                           (unsigned long long)((__bridge id<MTLBuffer>)*buf).length); }
+    return 1;
+}
+
 // Adapted from upstream 89b608d: cache resolution separately from encoder state.
 // A pool replacement invalidates all entries even if guest addresses are reused.
 static void bind_vbufs(id<MTLRenderCommandEncoder> en) {
@@ -4723,7 +4779,7 @@ static void bind_vbufs(id<MTLRenderCommandEncoder> en) {
         if (g_vbuf_cache && cache[s].addr == addr && cache[s].size == size && cache[s].gen == gen) g_vbuf_reuse++;
         else {
             void *mb; uint64_t off; g_vbuf_resolve++;
-            if (!mtl_addr(addr, size ? size : 1, &mb, &off)) {
+            if (!legacy_vertex_buffer(addr, size, &mb, &off)) {
                 legacy_bind_buffer(en, 0, VB_SLOT(s), nil, 0);
                 continue;
             }
@@ -8734,7 +8790,12 @@ frz_plain:;
                 char fp[1024];
                 for (int st = 0; st < 16; st++) if (S.vbuf[st].address && S.vbuf[st].size) {
                     snprintf(fp, sizeof fp, "%s/F%llu_p%llu_vb%d_%llx.bin", cbd, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass, st, (unsigned long long)S.vbuf[st].address);
-                    FILE *f = fopen(fp, "wb"); if (f) { fwrite((const void *)S.vbuf[st].address, 1, S.vbuf[st].size, f); fclose(f); } }
+                    void *buffer; uint64_t offset;
+                    if (!mtl_addr(S.vbuf[st].address, 1, &buffer, &offset)) continue;
+                    id<MTLBuffer> mapped = (__bridge id<MTLBuffer>)buffer;
+                    if (!mapped.contents || offset >= mapped.length) continue;
+                    size_t bytes = MIN(S.vbuf[st].size, mapped.length - offset);
+                    FILE *f = fopen(fp, "wb"); if (f) { fwrite((uint8_t *)mapped.contents + offset, 1, bytes, f); fclose(f); } }
                 if (di && di->ibuf) {
                     snprintf(fp, sizeof fp, "%s/F%llu_p%llu_ib%d_%llx.bin", cbd, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass, di->itype, (unsigned long long)di->ibuf);
                     FILE *f = fopen(fp, "wb"); if (f) { fwrite((const void *)di->ibuf, 1, (size_t)di->count << (di->itype == 2 ? 2 : di->itype), f); fclose(f); } }
@@ -10066,18 +10127,21 @@ void ts_note(MTLRenderPassDescriptor *pd, NSUInteger nc) {
 }
 void ts_after(void) {
     if (!g_ts_on) return;
-    id<MTLCommandBuffer> dcb = q_cb();
+    // Keep each snapshot after its render pass in the same submission.
+    // Committing a separate command buffer here captures the old contents.
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    id<MTLBlitCommandEncoder> b = enc_b_begin(g_cb);
     for (int i = 0; i < g_ts_na; i++) {
         id<MTLTexture> t = g_ts_att[i]; if (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) continue;   // 2D arrays take slice 0
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height mipmapped:t.mipmapLevelCount > 1];
         d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModePrivate; d.mipmapLevelCount = t.mipmapLevelCount;
         id<MTLTexture> c = [g_dev newTextureWithDescriptor:d];
-        id<MTLBlitCommandEncoder> b = [dcb blitCommandEncoder];
-        [b copyFromTexture:t sourceSlice:0 sourceLevel:g_ts_lv[i] toTexture:c destinationSlice:0 destinationLevel:g_ts_lv[i] sliceCount:1 levelCount:1]; [b endEncoding];
-        [g_td_list addObject:@[c, @((uint64_t)(g_ts_on - 1) * 1000 + g_ts_ser[i]), @(g_ts_lv[i])]];
+        if (!c) continue;
+        [b copyFromTexture:t sourceSlice:0 sourceLevel:g_ts_lv[i] toTexture:c destinationSlice:0 destinationLevel:g_ts_lv[i] sliceCount:1 levelCount:1];
+        [g_td_list addObject:@[c, @((uint64_t)(g_ts_on - 1) * 1000 + g_ts_ser[i]), @(g_ts_lv[i]), @0]];
     }
     g_ts_on = 0;
-    [dcb commit];
+    enc_b_end(b);
 }
 // Ring of actual presentation times: present sequence number -> presentedTime (seconds; -1 = dropped by the system, not presented)
 #define PRING 1024
@@ -10386,7 +10450,18 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         pthread_mutex_unlock(&g_pq_mu);
     }
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
-    if (!present_encode_m4(cb, src, dr.texture, crop, alloc_i)) { return 0; }
+    // During a flash regression test keep the panel dark. Preserve the
+    // render target, measurements, screenshot queue and normal present pacing.
+    static int shield = -1;
+    if (shield < 0) shield = getenv("DM_CTL") && getenv("DM_NVN_TEST_SHIELD");
+    if (shield) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = dr.texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+    } else if (!present_encode_m4(cb, src, dr.texture, crop, alloc_i)) { return 0; }
 
     NvPresentProbe *probe = ticket % 120 == 0 ? [NvPresentProbe new] : nil;
     if (probe) { probe->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT; probe->ticket=ticket;probe->frame=frame;probe->queued=queued_at; }
@@ -10864,6 +10939,7 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
 // Bridge used by the Vulkan/OpenGL front ends that are linked into the common
 // host. Z-A itself uses NVN, but the symbols remain part of the shared host.
 void *mtl_device(void) { mtl_init(); return (__bridge void *)g_dev; }
+
 void mtl_tex_import_shared(uint64_t serial, void *tex) {
     id<MTLTexture> t = (__bridge id<MTLTexture>)tex;
     res_add(t); serial_put(serial, t);

@@ -2,7 +2,7 @@
 
 ## M2 on iPadOS 16.1 (2026-12-15)
 
-The latest test on TonTon 60.586 covered [Mario Kart World](../dm/games/0400C3F00006E000/README.md#m2-ipados-161-v0-moo-moo-meadows).
+The TonTon 60.586 test covered [Mario Kart World](../dm/games/0400C3F00006E000/README.md#m2-ipados-161-v0-moo-moo-meadows).
 The repaired ground textures were visible on Moo Moo Meadows. The kart
 crossed the lap line and the gear menu returned to the library. With 3,500
 local draw records, 16,800 frames averaged 39.68 fps at thermal state 2.
@@ -11,13 +11,13 @@ or libraries. The run included an off-course black transition followed
 by recovery. Sustained 60 fps and the long CPU stalls remain open. The
 device-specific draw list is not part of the source tree.
 
-The last wider check used 60.580. A ready entry alone does not verify play.
+The three games below were retested on 60.587 through 60.590. The other rows retain the 60.580 results. A ready entry alone does not verify play.
 
 | Game | Last observed result on M2 | Still open |
 |---|---|---|
-| [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | Boot heap fixed, black picture after the intro | Missing GL stages, title and combat |
-| [Fate/stay night](../dm/games/010023301E41C000/README.md#classic-ipad-renderer) | Exit after the Chinese disclaimer | Verify the rebuilt host on device |
-| Fate/EXTELLA LINK | Loading screen in two samples | Menu and combat |
+| [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | 60.590 reached offline combat in the Hidden Leaf Village, with input and character colour restored | Download warning, first-use hitches, other modes |
+| [Fate/stay night](../dm/games/010023301E41C000/README.md#classic-ipad-renderer) | 60.588 rendered the prologue and advanced through 38 confirm presses | Later chapters |
+| Fate/EXTELLA LINK | 60.588 entered Story and reached 79 KOs in the tutorial | First-use pipeline hitches and further stages |
 | Grand Theft Auto V | Mode selection | Sandbox play |
 | Ocarina of Time | Kokiri Forest movement at 648p, 27.4–27.8 fps in three windows | Sustained 30 fps when hot |
 | Pokémon Legends: Arceus | Walking in Jubilife Village at 30 fps | Verify the timing update on device |
@@ -25,6 +25,23 @@ The last wider check used 60.580. A ready entry alone does not verify play.
 | Pokémon Pokopia | Walking after reload at 59.9 fps in seven windows | A 3.63 s loading hitch |
 
 ## Local M2 checks on iPadOS 16.1 (2026-12-14)
+
+### Fate/EXTELLA LINK on 60.588
+
+The 1.0.2 build (010051400B17A000) had 11 of 298 vertex sources.
+The missing four observed during startup were 056ca78665001618,
+576e84570df892ef, 680fb433e2a74aff and f0be84f08ce9219e. We kept
+the originals and added the other 287 after reproducing each installed
+Metal library byte for byte. The local translation inputs and outputs
+are not distributed. To verify candidates, use
+`dm/ios/tools/recover_nonpoint_sources.py BASE OUTPUT --source-dir DIRECTORY`.
+Repeat the option for additional translator versions.
+
+The M2 loaded the title menu, the save list, the story selection screen
+and the opening battle. Movement and both attack buttons worked.
+At frame 9,900 the reported rate was 29.0 fps. A first-use pipeline
+and two libraries coincided with a 162 ms frame. The pipeline cache also
+reported a serialization failure and retained the previous archive.
 
 ### TonTon 60.580
 

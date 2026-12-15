@@ -28,8 +28,10 @@ the Chinese disclaimer. Its retained FR host lacks the three GL entries
 added in the earlier A10X updates. The compatible builder accepts the
 original v655360 profile (1.4.2) and verifies all three module build IDs
 before linking the current classic GL host. The unsigned build retained
-all six guest sections and twelve tables byte for byte. Device verification
-of the prologue and the scene crop is still open.
+all six guest sections and twelve tables byte for byte. On M2 with 60.588 the rebuilt host passed the
+Chinese disclaimer and rendered the prologue narration and the first
+character scene. The log recorded 38 confirm presses, and the scene
+advanced beyond 7,440 presents. Later chapters remain untested.
 
 On the A10X iPad running iPadOS 17.7.11, Gamebox 60.172 reached a
 null call at guest `main+0x3ee158`. The guest's relocation identifies

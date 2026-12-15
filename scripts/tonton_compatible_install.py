@@ -226,7 +226,86 @@ def inspect_app(archive):
     return prefix, plistlib.loads(archive.read(infos[0]))
 
 
-def stage_signed_update(framework, conf, work, minimum):
+def gl_entries(table):
+    entries = {}
+    for line in table.splitlines():
+        if not line or line.startswith(b'#'):
+            continue
+        fields = line.split(b'\t')
+        check(len(fields) >= 3 and re.fullmatch(b'[0-9a-f]{16}', fields[0])
+              and fields[1] in (b'vert', b'frag') and fields[0] not in entries,
+              'Invalid GL shader table')
+        entries[fields[0]] = tuple(fields[1:3])
+    check(entries, 'Empty GL shader table')
+    return entries
+
+
+def verify_gl_exports(entries, binary):
+    check(binary.startswith(b'MTLB') and all(
+        b'gl_' + key + b'_' + stage[:1] + b'\0' in binary for key, (stage, _) in entries.items()),
+        'The GL library does not export all listed stages')
+
+
+def stage_gl_extension(app, title, directory):
+    """Extend an existing GL table without changing any previously bound shader."""
+    check(re.fullmatch('[0-9A-F]{16}', title), 'Invalid GL title')
+    dest = app / 'GameResources' / title.lower() / 'Resources/msl/gl'
+    check(not (dest / 'gl_build.json').exists(), 'A stamped GL bundle requires a full rebuild')
+    table, library = 'gl_shaders.tsv', 'gl_shaders.metallib'
+    before = gl_entries((dest / table).read_bytes())
+    after = gl_entries((directory / table).read_bytes())
+    check(before.items() < after.items(), 'GL extension must preserve existing shader reflection')
+    binary = (directory / library).read_bytes()
+    verify_gl_exports(after, binary)
+    check(all((dest / name).is_file() and not (dest / name).is_symlink()
+              for name in (table, library)), 'No existing GL component')
+    shutil.copyfile(directory / table, dest / table)
+    (dest / library).write_bytes(binary)
+    return dest / table, dest / library
+
+
+def verify_bundled_gl(archive, prefix, manifest):
+    """A retained GL-only program uses the original signed table, with no NVN layer."""
+    title = manifest['title_id']
+    check(re.fullmatch('[0-9A-F]{16}', title) and manifest.get('graphics_api') == 'gl',
+          'Expected a retained GL-only program')
+    path = prefix + 'GameResources/' + title.lower() + '/Resources/msl/gl/'
+    stamp = json.loads(archive.read(path + 'gl_build.json'))
+    table = archive.read(path + 'gl_shaders.tsv')
+    library = archive.read(path + 'gl_shaders.metallib')
+    check(stamp.get('game_id') == title and stamp.get('graphics_api') == 'gl'
+          and stamp.get('unresolved_source_count') == 0 and stamp.get('shader_count') == len(gl_entries(table))
+          and stamp.get('table_sha256') == hashlib.sha256(table).hexdigest()
+          and stamp.get('library_sha256') == hashlib.sha256(library).hexdigest(),
+          'Bundled GL identity or contents do not match')
+
+
+def verify_storm_resources(archive, prefix, manifest, framework):
+    """Keep the mixed GL/NVN host paired with its original program and both libraries."""
+    title = '010020100CF62000'
+    chain = 'b-a3a5cfdab59c'
+    name = 'DmGame' + title + '.framework'
+    check(manifest.get('title_id') == title and manifest.get('chain') == chain
+          and manifest.get('framework') == name and manifest.get('package_version') == 'v1'
+          and manifest.get('modules') == ['main', 'subsdk0', 'sdk'], 'Unexpected Storm 4 build')
+    original = prefix + 'Frameworks/' + name + '/'
+    prior = json.loads(archive.read(original + 'game.manifest.json'))
+    check(all(prior.get(k) == manifest.get(k) for k in
+              ('title_id', 'chain', 'package_version', 'modules', 'loader', 'tonton_host_abi')),
+          'Storm 4 baseline mismatch')
+    for module in manifest['modules']:
+        for table in ('fixups', 'gates', 'cuts', 'obs'):
+            rel = f'dm/{module}.{table}.tsv'
+            check(archive.read(original + rel) == (framework / rel).read_bytes(), 'Storm 4 module table changed')
+    root = prefix + 'GameResources/' + title.lower() + '/Resources/msl/'
+    inputs = archive.read(root + chain + '/inputs.tsv').splitlines()
+    check(b'game\t010020100CF62000' in inputs and b'inputs\t0a9000489410' in inputs,
+          'Storm 4 NVN input mismatch')
+    entries = gl_entries(archive.read(root + 'gl/gl_shaders.tsv'))
+    verify_gl_exports(entries, archive.read(root + 'gl/gl_shaders.metallib'))
+
+
+def stage_signed_update(framework, conf, work, minimum, *, gl_extensions=None):
     baseline = Path(conf['baseline_ipa'])
     source = work / 'signed-app'
     source.mkdir(exist_ok=True)
@@ -246,6 +325,9 @@ def stage_signed_update(framework, conf, work, minimum):
         if dest.exists():
             shutil.rmtree(dest)
         shutil.copytree(framework, dest)
+        extra = []
+        for title, directory in (gl_extensions or {}).items():
+            extra.extend(stage_gl_extension(app, title, directory))
         old_info = app / 'Info.plist'
         old_info.write_bytes(plistlib.dumps(dict(original, CFBundleVersion=conf['app_version'])))
         shutil.copy2(profile, app / 'embedded.mobileprovision')
@@ -261,7 +343,7 @@ def stage_signed_update(framework, conf, work, minimum):
                   'Signed framework minimum changed')
         # The other framework files and immutable resources remain in the baseline archive.
         mutable = (app / original['CFBundleExecutable'], old_info, app / 'embedded.mobileprovision',
-                   *sorted((app / '_CodeSignature').rglob('*')), *sorted(dest.rglob('*')))
+                   *sorted((app / '_CodeSignature').rglob('*')), *sorted(dest.rglob('*')), *extra)
         delta = work / 'signed-library-update.zip'
         changed = {}
         with zipfile.ZipFile(delta, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as out:
@@ -501,6 +583,13 @@ def install(signed, runtime, conf, work):
         say('Checking the existing game image without transferring it')
         body = bridge.job('sha256sum < ' + Q(romfs), bridge.send(b'\n')).split()[0]
         check(body == expected, 'Existing RomFS is missing or differs from this build')
+    elif title == '010020100cf62000':
+        framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
+        with zipfile.ZipFile(conf['baseline_ipa']) as archive:
+            verify_storm_resources(archive, prefix, manifest, framework)
+    elif manifest.get('graphics_api') == 'gl':
+        with zipfile.ZipFile(conf['baseline_ipa']) as archive:
+            verify_bundled_gl(archive, prefix, manifest)
     else:
         check(title == '0400c3f00006e000' and 'retained_kart' in conf,
               'Missing verified shader resources')
@@ -603,7 +692,7 @@ def install(signed, runtime, conf, work):
         if repaired_envs:
             say(f'Updated relocated resource paths for {len(repaired_envs)} existing game(s)')
     for name, digest in changed.items():
-        if name.endswith(('/Info.plist', '/DmGame', '/game.manifest.json')):
+        if name.endswith(('/Info.plist', '/DmGame', '/game.manifest.json', '/gl_shaders.tsv', '/gl_shaders.metallib')):
             live_path = installed['bundle_path'] + '/' + name.removeprefix(prefix)
             observed = bridge.job('sha256sum < ' + Q(live_path), bridge.send(b'\n')).split()[0]
             check(observed == digest, 'Installed component did not match signed update: ' + name)
