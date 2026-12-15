@@ -345,6 +345,61 @@ static void render_after_texture_blit(void) {
     CHECK(value == 0x80808080u, "the render pass loads and retains the uploaded pixel");
 }
 
+static void check_upload_burst(void) {
+    mtl_drain();
+    for (unsigned i = 0; i < UP_CAPACITY; ++i) {
+        CHECK(!atomic_load(&g_up_alloc_busy[i]), "initial upload drain frees all slots");
+        atomic_store(&g_up_alloc_busy[i], 1);
+    }
+    CHECK(up_select_slot(7, 1) == 1, "full pool falls back to waiting for the original slot");
+    atomic_store(&g_up_alloc_busy[4], 0);
+    CHECK(up_select_slot(7, 0) == 1, "regular rotation stays unchanged outside LINK");
+    CHECK(up_select_slot(7, 1) == 4, "burst uses the only available slot");
+    if (DM_GAME_PROGRAM_ID == 0x010051400B17A000ull && up_select_slot(g_up_seq, 1) == 4) {
+        mtl_sub_begin();
+        up_begin();
+        CHECK(g_up_cur_slot == 4, "actual batch owns the spare slot");
+        size_t offset;
+        id<MTLBuffer> block = up_alloc(512, &offset);
+        CHECK(block && offset == 0 && block == g_up_slot_blk[4], "burst has private staging");
+        up_flush();
+        mtl_sub_commit();
+        mtl_drain();
+        CHECK(!atomic_load(&g_up_alloc_busy[4]), "completion releases the selected slot");
+        for (unsigned i = 0; i < UP_REGULAR; ++i)
+            CHECK(atomic_load(&g_up_alloc_busy[i]), "completion leaves regular slots untouched");
+    }
+    for (unsigned i = 0; i < UP_CAPACITY; ++i) atomic_store(&g_up_alloc_busy[i], 0);
+}
+
+static void check_linear_bc(void) {
+    // Non-multiple-of-four dimensions, padded rows, a non-aligned base and
+    // two slices cover the byte layout of a linear guest texture copy.
+    const size_t offset = 279, pitch = 320, image = pitch * 12, outPitch = 17 * 16;
+    const size_t outImage = outPitch * 11, bytes = 2 * outImage;
+    id<MTLBuffer> src = [g_dev newBufferWithLength:offset + 2 * image options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [g_dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    uint8_t expected[bytes];
+    uint8_t *input = src.contents;
+    for (size_t i = 0; i < src.length; ++i) input[i] = (uint8_t)(i * i + i * 67 + i / 251);
+    for (unsigned fmt = 0x41; fmt <= 0x48; ++fmt) {
+        for (int z = 0; z < 2; ++z)
+            CHECK(!nvn_bc2astc(fmt, input + offset + z * image, pitch, 65, 42,
+                              expected + z * outImage, outPitch), "CPU reference converts BC blocks");
+        memset(dst.contents, 0, bytes);
+        mtl_sub_begin();
+        CHECK(transcode_linear_bc(src, offset, pitch, image, fmt, 65, 42, 2, dst), "GPU accepts linear BC copy");
+        mtl_sub_commit();
+        mtl_drain();
+        CHECK(!mtl_last_commit_error() && !memcmp(dst.contents, expected, bytes),
+              "GPU and CPU ASTC blocks agree for both slices");
+    }
+    CHECK(!transcode_linear_bc(src, offset + 1, pitch, image, 0x44, 65, 42, 2, dst), "truncated source rejected");
+    CHECK(!transcode_linear_bc(src, offset, 128, image, 0x44, 65, 42, 2, dst), "short row rejected");
+    CHECK(!transcode_linear_bc(src, offset, pitch, image, 0x44, 69, 42, 2, dst), "short destination rejected");
+    CHECK(!transcode_linear_bc(src, offset, pitch, image, 0x49, 65, 42, 2, dst), "BC4 stays on decode path");
+}
+
 // The GPU upload can execute after Storm 4 has switched to its shorter view.
 static void check_vertex_pool_tail(void) {
     // Storm 4 binds the slot capacity from a per-draw offset in both halves.
@@ -411,6 +466,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     finalized_texture_cache();
     check_mip_prefix();
     check_vertex_pool_tail();
+    check_linear_bc();
+    check_upload_burst();
     if (argc > 1 && !strcmp(argv[1], "--encoder-order")) {
         render_after_texture_blit();
         printf("classic encoder ordering: %d checks, %d failures\n", checks, failed);

@@ -15,6 +15,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Textures and formats
 
+### Linear BC uploads stall the classic submission thread
+
+- **Symptom:** entering a stage takes hundreds of milliseconds of submit CPU time even though the long-frame report shows zero packaged uploads and no new pipelines.
+- **Cause:** explicit buffer-to-texture copies take a separate path from packaged textures. On devices without native BC support, the submit thread converted each BC1, BC2 and BC3 block to ASTC on that path.
+- **Fix:** run the existing integer Metal transcoder between the source writes and the texture blit in the same command buffer. Keep the scalar path for small mip levels and when the kernel is unavailable. The byte comparison in `t_legacy_pipeline` covers partial blocks, padded rows and two slices.
+- **Found on:** [Storm 4 on iPadOS 16.1](../../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build).
+
 ### Streamed textures kept stale in sampled descriptor pools
 
 - **Symptom:** bright magenta patches on block-compressed materials persist after the game streams valid texture data into memory.

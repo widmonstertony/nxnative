@@ -98,21 +98,34 @@ class RetainedProfiles(unittest.TestCase):
                 (src / 'dm').mkdir(parents=True)
                 (base / title).mkdir()
                 profile = base / title / 'game.tsv'
-                ident = 'a' * 32
-                profile.write_text(f'title_id\t{title}\nprogram_id\t{title}\nmodules\tmain\n'
-                                   f'package\t{package}\nbuild\t{package}\t1\tmain={ident}\n')
+                link = title == builder.LINK_TITLE
+                ids = (dict(main='c8b28801a4f97a6bc1cf169c759a144b', sdk='0bce43d102a52d02033ca5e145d4be53')
+                       if link else dict(main='a' * 32))
+                builds = '\t'.join(f'{key}={value}' for key, value in ids.items())
+                profile.write_text(f'title_id\t{title}\nprogram_id\t{title}\nmodules\t{" ".join(ids)}\n'
+                                   f'package\t{package}\nbuild\t{package}\t1\t{builds}\n')
+                expected = {module: f'# BUILD_ID\t{value}\n' for module, value in ids.items()}
+                for module, data in expected.items():
+                    (src / 'dm' / (module + '.fixups.tsv')).write_text(data)
                 fixups = src / 'dm/main.fixups.tsv'
-                fixups.write_text(f'# BUILD_ID\t{ident}\n')
-                row = dict(loader='FR', chain=old, package_version=version, min_os='16.1',
+                row = dict(loader='FH' if link else 'FR', chain=old, package_version=version, min_os='16.1',
                            graphics_api='gl' if stamp is None else 'nvn',
-                           tonton_host_abi='tonton-signed-text-v1', framework=src.name,
-                           image_marker=builder.MARKER)
+                           tonton_host_abi=builder.ABI if link else 'tonton-signed-text-v1',
+                           framework=src.name, image_marker=builder.MARKER)
 
                 def validate(**changes):
-                    return builder.retained_profile_inputs(title, src, dict(row, **changes), ['main'],
+                    return builder.retained_profile_inputs(title, src, dict(row, **changes), list(ids),
                                                            package, '16.1', {'DM_GAMES_DIR': temp})
 
-                self.assertEqual(validate(), (target, {'main': fixups.read_text()}))
+                self.assertEqual(validate(), (target, expected))
+                if link:
+                    with self.assertRaisesRegex(ValueError, 'Incompatible'):
+                        validate(loader='FR', tonton_host_abi='tonton-signed-text-v1')
+                    original = profile.read_text()
+                    profile.write_text(original.replace(ids['main'], '0' * 32))
+                    with self.assertRaisesRegex(ValueError, 'Unsupported EXTELLA LINK'):
+                        validate()
+                    profile.write_text(original)
                 if stamp is None:
                     with self.assertRaisesRegex(ValueError, 'GL'):
                         validate(graphics_api='nvn')

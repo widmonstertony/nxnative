@@ -2036,7 +2036,19 @@ static _Atomic uint64_t g_upload_ns;   // Cumulative time of deswizzle + upload 
 static _Atomic uint64_t g_upload_gpu_ns;
 static id<MTLCommandBuffer> g_up_cb;
 static id<MTLComputeCommandEncoder> g_up_ce;
-static _Atomic int g_up_alloc_busy[3];
+// LINK can split a single attack's uploads into several batches when
+// promoting 2D images to cube maps. Give short bursts extra completion
+// slots without extending the normal rotation or reusing live buffers.
+enum { UP_REGULAR = 3, UP_CAPACITY = 6 };
+static _Atomic int g_up_alloc_busy[UP_CAPACITY];
+static unsigned up_select_slot(unsigned seq, int burst) {
+    unsigned primary = seq % UP_REGULAR;
+    if (burst && atomic_load(&g_up_alloc_busy[primary])) {
+        for (unsigned i = 0; i < UP_CAPACITY; i++)
+            if (!atomic_load(&g_up_alloc_busy[i])) return i;
+    }
+    return primary;
+}
 // Waiting for upload batches to finish (g_up_pending, g_up_alloc_busy): the batches' completion handler broadcasts after it updates them, so waiters sleep until then (they used to poll every 0.2–1 ms;
 // Three Houses' loader calls QueueFinish after each resource, each one waited up to a millisecond late). The 10 ms timeout is only a safety net
 static pthread_mutex_t g_up_wmu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_up_wcv = PTHREAD_COND_INITIALIZER;
@@ -2049,12 +2061,12 @@ static void up_wait_zero(_Atomic int *v) {
 }
 static unsigned g_up_seq;
 #define UP_BLOCK_SIZE (32u * 1024u * 1024u)
-// Each of the three upload slots keeps one staging block of UP_SLOT_BLOCK for good (resident, reused once that slot's previous batch has finished: up_begin waits for it). Every batch used to make a fresh
+// Each of the regular upload slots keeps one staging block of UP_SLOT_BLOCK for good (resident, reused once that slot's previous batch has finished: up_begin waits for it). Every batch used to make a fresh
 // 32 MB private block, put it in the residency set and retire it after the GPU was done: Breath of the Wild re-uploads a few CPU-written textures each frame (about 40 KB each), so that was about 1.7 blocks
 // a frame, about 3 GB/s of GPU memory allocated, made resident and freed, and 2.4 residency commits a frame. A slot's block grows to fit the first texture of a batch (up to UP_BLOCK_SIZE); what does
 // not fit after that continues in fresh blocks of UP_BLOCK_SIZE as before
 #define UP_SLOT_BLOCK (4u * 1024u * 1024u)
-static __strong id<MTLBuffer> g_up_slot_blk[3]; static unsigned g_up_cur_slot;
+static __strong id<MTLBuffer> g_up_slot_blk[UP_CAPACITY]; static unsigned g_up_cur_slot;
 typedef struct {
     __unsafe_unretained id<MTLBuffer> src;
     size_t off, row, image;
@@ -2204,7 +2216,7 @@ static void up_flush(void) {
     }
     [b endEncoding];
     id<MTLCommandBuffer> cb = g_up_cb;
-    unsigned slot = (g_up_seq - 1) % 3;
+    unsigned slot = g_up_cur_slot;
     // Only this upload batch uses its overflow and CPU staging. Retire it as
     // soon as the upload completes, even while the main rendering submission
     // is still being built.
@@ -2251,8 +2263,12 @@ static void up_flush(void) {
 static void up_begin(void) {
     up_owner_check("up_begin");
     if (g_up_cb) return;
-    unsigned slot = g_up_seq++ % 3;
+    unsigned seq = g_up_seq++;
+    unsigned slot = up_select_slot(seq, DM_GAME_PROGRAM_ID == 0x010051400B17A000ull);
+    uint64_t start = bootprof() && (slot >= UP_REGULAR || atomic_load(&g_up_alloc_busy[slot])) ? bp_now() : 0;
     up_wait_zero(&g_up_alloc_busy[slot]);
+    if (start) MLOG("[bootprof] upload frame=%llu batch=%u slot=%u wait=%.3f ms",
+                    (unsigned long long)atomic_load(&g_cur_frame), seq, slot, (bp_now() - start) / 1e6);
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
     g_cpu_upload_taken = false;
     g_up_cb = [g_q commandBuffer];
@@ -2312,7 +2328,8 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
         up_flush();
         up_begin();
     }
-    if (!g_up_block && need <= UP_BLOCK_SIZE) {   // first allocation of the batch: the slot's own block, grown to the next power of two that holds it (a movie frame re-uploaded every frame, 8 MB in Link's Awakening)
+    // Limit persistent private storage for each burst slot to 4 MiB.
+    if (!g_up_block && need <= (g_up_cur_slot < UP_REGULAR ? UP_BLOCK_SIZE : UP_SLOT_BLOCK)) {   // first allocation of the batch: the slot's own block, grown to the next power of two that holds it (a movie frame re-uploaded every frame, 8 MB in Link's Awakening)
         __strong id<MTLBuffer> *sb = &g_up_slot_blk[g_up_cur_slot];
         size_t want = UP_SLOT_BLOCK; while (want < need) want <<= 1;
         if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; }   // the slot's previous batch has finished (up_begin waited for it)
@@ -9100,6 +9117,52 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     }
 }
+// Linear BC copies used to transcode every block on the submit thread.
+// Use the same integer kernel as packaged textures, in the guest command
+// buffer so earlier buffer writes and subsequent texture reads stay ordered.
+// The kernel uses 32-bit byte offsets relative to the bound buffers.
+static int transcode_linear_bc(id<MTLBuffer> src, size_t off, size_t pitch, size_t image,
+                               uint32_t fmt, uint32_t w, uint32_t h, unsigned layers,
+                               id<MTLBuffer> dst) {
+    uint32_t pf; int kind;
+    if (!w || !h || !layers || !nvn_bc_astc_fmt(fmt, &pf, &kind)) return 0;
+    size_t nx = ((size_t)w + 3) / 4, ny = ((size_t)h + 3) / 4;
+    if (pitch < nx * (kind == 1 ? 8 : 16) || pitch > image / ny ||
+        image > UINT32_MAX / layers || off > src.length || image * layers > src.length - off ||
+        nx > UINT32_MAX / 16 / ny / layers) return 0;
+    size_t outPitch = nx * 16, outImage = outPitch * ny;
+    if (image * layers > UINT32_MAX - (off & 255) || outImage * layers > dst.length) return 0;
+    id<MTLComputePipelineState> ps = bca_pso();
+    if (!ps) return 0;
+    rp_end();
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    ser_gate();
+    id<MTLComputeCommandEncoder> ce = enc_c_begin(nil);
+    if (!ce) return 0;
+    enc_c_pso(ce, ps);
+    // Keep the binding aligned even for a subrange of a large guest pool.
+    size_t base = off & ~(size_t)255;
+    [ce setBuffer:src offset:base atIndex:0];
+    [ce setBuffer:dst offset:0 atIndex:2];
+    for (unsigned z = 0; z < layers; ++z) {
+        uint32_t p[] = {(uint32_t)(off - base + z * image), (uint32_t)pitch,
+                        (uint32_t)(z * outImage), (uint32_t)outPitch,
+                        (uint32_t)nx, (uint32_t)ny, (uint32_t)kind};
+        [ce setBytes:p length:sizeof p atIndex:1];
+        enc_c_dispatch(ce, MTLSizeMake((nx + 7) / 8, (ny + 7) / 8, 1), MTLSizeMake(8, 8, 1));
+    }
+    enc_c_end(ce);
+    args_dirty_all();
+    if (bootprof()) {
+        static uint64_t blocks, copies;
+        blocks += nx * ny * layers;
+        if (!(copies++ % 128) || nx * ny >= 65536)
+            MLOG("[bootprof] BC to ASTC GPU copies=%llu blocks=%llu current=%ux%u",
+                 (unsigned long long)copies, (unsigned long long)blocks, w, h);
+    }
+    return 1;
+}
+
 static void copy_b2t(const p_copy_b2t *c) {
     za_diag_op("copy-buffer-to-texture", c->tex);
     if (c->tex) zskip_del(c->tex->serial);
@@ -9112,16 +9175,25 @@ static void copy_b2t(const p_copy_b2t *c) {
     size_t rows = (c->r.height + bh - 1) / bh, img = S.copy_img_stride ? (size_t)S.copy_img_stride : row * rows;   // per layer: SetCopyImageStride, else tightly packed
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     void *mb; uint64_t mo;
+    if (nz <= 0 || !img || img > SIZE_MAX / nz) return;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(23, "缓冲→贴图拷贝的源不在内存池里"); return; }
     gpu_tex_mark(c->tex->serial);
     uint32_t upf; int ubpp;
     if (is_astc4(t.pixelFormat) && nvn_fmt_bc((uint32_t)c->tex->d.format)) {
-        const uint8_t *src = [(__bridge id<MTLBuffer>)mb contents];
-        if (!src) { RED_ONCE(46, "BC-to-ASTC copy source buffer is not CPU-readable"); return; }
-        size_t ap = (size_t)((c->r.width + 3) / 4) * 16, aimg = ap * ((c->r.height + 3) / 4);
-        id<MTLBuffer> tb = [g_dev newBufferWithLength:aimg * nz ?: 16 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> source = (__bridge id<MTLBuffer>)mb;
+        uint32_t w = c->r.width, h = c->r.height, fmt = c->tex->d.format;
+        size_t ap = ((size_t)w + 3) / 4 * 16, aimg = ap * (((size_t)h + 3) / 4);
+        if (!aimg || row < ((size_t)w + 3) / 4 * bpb || row > img / (((size_t)h + 3) / 4) ||
+            aimg > g_dev.maxBufferLength / nz) return;
+        id<MTLBuffer> tb = [g_dev newBufferWithLength:aimg * nz options:MTLResourceStorageModeShared];
         if (!tb) return;
-        for (int z = 0; z < nz; z++) nvn_bc2astc((uint32_t)c->tex->d.format, src + mo + z * img, row, c->r.width, c->r.height, (uint8_t *)tb.contents + z * aimg, ap);
+        // Tiny mips cost less to convert inline than an encoder transition.
+        if (aimg * nz < 2048 || !transcode_linear_bc(source, mo, row, img, fmt, w, h, nz, tb)) {
+            const uint8_t *src = source.contents;
+            if (!src) { RED_ONCE(46, "BC-to-ASTC copy source buffer is not CPU-readable"); return; }
+            for (int z = 0; z < nz; z++)
+                nvn_bc2astc(fmt, src + mo + z * img, row, w, h, (uint8_t *)tb.contents + z * aimg, ap);
+        }
         res_add(tb);
         id<MTLBlitCommandEncoder> b = blit();
         for (int z = 0; z < nz; z++) enc_b_copy_buffer_texture(b, tb, z * aimg, ap, aimg, MTLSizeMake(c->r.width, c->r.height, 1), t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0));

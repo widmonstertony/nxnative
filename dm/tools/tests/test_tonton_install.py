@@ -1,15 +1,17 @@
 """Compatibility updates retain usable shader paths after a container rename."""
+import io
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
-from tonton_compatible_install import (gl_entries, relocated_shader_env, stage_gl_extension,
-                                      verify_bundled_gl)
+from tonton_compatible_install import (gl_entries, relocated_shader_env, seed_extella_link,
+                                      seed_retained_link, stage_gl_extension,
+                                      verify_bundled_gl, verify_link_resources)
 
 
 class RelocatedShaderEnvironment(unittest.TestCase):
@@ -30,6 +32,73 @@ class RelocatedShaderEnvironment(unittest.TestCase):
         expected = repair.replace(old.encode(), new.encode()) + retain
         self.assertEqual(relocated_shader_env(repair + retain, title, old, new), expected)
         self.assertEqual(relocated_shader_env(expected, title, old, new), expected)
+
+
+class ExtellaPrewarm(unittest.TestCase):
+    def test_only_seed_the_matching_empty_classic_profile(self):
+        manifest = dict(title_id='010051400B17A000', package_version='v131072',
+                        chain='b-a3a5cfdab59c', min_os='16.1')
+        stamp = ['game\t010051400B17A000', 'inputs\t00d2f1dbe3c7']
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            seed = folder / 'pso_manifest.tsv'
+            seed.write_bytes(b'# empty profile\n')
+            (folder / 'shader_map.tsv').write_bytes(b'different map')
+            self.assertFalse(seed_extella_link(folder, manifest, stamp))
+            digest = '3337d72f8d665d0df8c249de5cfac7da88218d5a1afd1c2e087d4c1cd5aea74e'
+            with patch('tonton_compatible_install.sha', return_value=digest):
+                self.assertFalse(seed_extella_link(folder, manifest, stamp[:1]))
+                self.assertFalse(seed_extella_link(folder, dict(manifest, min_os='26.0'), stamp))
+                self.assertTrue(seed_extella_link(folder, manifest, stamp))
+                rows = [r for r in seed.read_text().splitlines() if not r.startswith('#')]
+                self.assertEqual(len(rows), 267)
+                self.assertEqual(len(set(rows)), len(rows))
+                for row in rows:
+                    self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
+                    state = bytes.fromhex(row[2:])
+                    self.assertFalse(any(state[50:104]) or any(state[432:440]))
+                self.assertEqual(bytes.fromhex(rows[0][2:])[:18], b'af5cf7cfb6f63620_b')
+                seed.write_bytes(b'custom capture\n')
+                self.assertFalse(seed_extella_link(folder, manifest, stamp))
+                self.assertEqual(seed.read_bytes(), b'custom capture\n')
+
+    def test_retained_link_preserves_custom_manifest(self):
+        bridge = Mock()
+        bridge.run.return_value = ''
+        self.assertFalse(seed_retained_link(bridge, '/app'))
+        bridge.send.assert_not_called()
+        bridge.run.return_value = 'original'
+        bridge.send.return_value = '/cache/test.part'
+        self.assertTrue(seed_retained_link(bridge, '/app'))
+        data, = bridge.send.call_args.args
+        command, = bridge.run.call_args.args
+        self.assertIn(hashlib.sha256(data).hexdigest(), command)
+        self.assertIn('/app/dm/pso_manifest.tsv', command)
+        self.assertNotIn('pso_user', command)
+
+    def test_retained_link_checks_each_resource_against_the_device(self):
+        manifest = dict(title_id='010051400B17A000', min_os='16.1', package_version='v131072',
+                        chain='b-a3a5cfdab59c', framework='DmGame010051400B17A000.framework',
+                        modules=['main', 'sdk'])
+        bridge = Mock(base='http://device')
+        stamp = 'game\t010051400B17A000\ninputs\t00d2f1dbe3c7'
+        bridge.run.return_value = stamp
+        with TemporaryDirectory() as directory:
+            fw = Path(directory)
+            (fw / 'dm').mkdir()
+            for module in manifest['modules']:
+                for name in ('fixups', 'gates', 'obs', 'cuts'):
+                    (fw / 'dm' / f'{module}.{name}.tsv').write_bytes(b'table')
+            with patch('tonton_compatible_install.LINK_MAP', hashlib.sha256(b'table').hexdigest()), \
+                    patch('urllib.request.urlopen', side_effect=lambda *a, **kw: io.BytesIO(b'table')) as read:
+                verify_link_resources(bridge, '/app', manifest, fw)
+                self.assertEqual(read.call_count, 9)
+                (fw / 'dm' / 'sdk.obs.tsv').write_bytes(b'different')
+                with self.assertRaisesRegex(ValueError, 'sdk.obs.tsv'):
+                    verify_link_resources(bridge, '/app', manifest, fw)
+                bridge.run.return_value = stamp[:-1]
+                with self.assertRaisesRegex(ValueError, 'shader input mismatch'):
+                    verify_link_resources(bridge, '/app', manifest, fw)
 
 
 class RetainedGL(unittest.TestCase):

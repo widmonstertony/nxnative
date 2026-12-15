@@ -1284,6 +1284,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 ## Rendering
 
 - a mobile game remains GPU-bound with handheld mode and MetalFX enabled; its log still shows a 1080p window. A 1080p allocation alone is not proof of the scene size: Violet's retained Air log crops such a window to 1280x720 before MetalFX. → [A handheld setting leaves the scene at 1080p](../reference/rendering.md#a-handheld-setting-leaves-the-scene-at-1080p)
+- entering a stage takes hundreds of milliseconds of submit CPU time even though the long-frame report shows zero packaged uploads and no new pipelines. → [Linear BC uploads stall the classic submission thread](../reference/rendering.md#linear-bc-uploads-stall-the-classic-submission-thread)
 - bright magenta patches on block-compressed materials persist after the game streams valid texture data into memory. → [Streamed textures kept stale in sampled descriptor pools](../reference/rendering.md#streamed-textures-kept-stale-in-sampled-descriptor-pools)
 - Pokopia logs `DM_WINDOW_SIZE=960x540` and `DM_PRESENT_UPSCALE=metalfx`, but neither a verified scene cap nor a MetalFX dispatch appears. → [An independent iPad engine reads performance options without applying them](../reference/rendering.md#an-independent-ipad-engine-reads-performance-options-without-applying-them)
 - a direct zero-sized grid changes replay state or reaches Metal's invalid empty-grid dispatch API. → [Direct compute dispatches with an empty grid](../reference/rendering.md#direct-compute-dispatches-with-an-empty-grid)

@@ -4,6 +4,7 @@ import argparse
 import base64
 import datetime
 import fcntl
+import gzip
 import hashlib
 import http.client
 import json
@@ -490,6 +491,78 @@ unzip -tq {Q(candidate)}
     return candidate
 
 
+LINK_MAP = '3337d72f8d665d0df8c249de5cfac7da88218d5a1afd1c2e087d4c1cd5aea74e'
+
+
+def verify_link_resources(bridge, target, manifest, framework):
+    """Require the original 1.0.2 shader set and all eight module tables on device."""
+    check(manifest.get('title_id') == '010051400B17A000' and manifest.get('min_os') == '16.1'
+          and manifest.get('package_version') == 'v131072' and manifest.get('chain') == 'b-a3a5cfdab59c'
+          and manifest.get('framework') == 'DmGame010051400B17A000.framework'
+          and manifest.get('modules') == ['main', 'sdk'], 'Unexpected EXTELLA LINK build')
+    stamp = target + '/msl/b-a3a5cfdab59c/inputs.tsv'
+    rows = bridge.run('cat ' + Q(stamp)).splitlines()
+    check('game\t010051400B17A000' in rows and 'inputs\t00d2f1dbe3c7' in rows, 'LINK shader input mismatch')
+    tables = {'shader_map.tsv': LINK_MAP}
+    for module in manifest['modules']:
+        for suffix in ('fixups', 'gates', 'obs', 'cuts'):
+            name = f'{module}.{suffix}.tsv'
+            tables[name] = sha(framework / 'dm' / name)
+    for name, digest in tables.items():
+        path = target + '/dm/' + name
+        url = bridge.base + '/download_file?' + urllib.parse.urlencode({'path': path})
+        with urllib.request.urlopen(url, timeout=25) as source:
+            check(hashlib.file_digest(source, 'sha256').hexdigest() == digest, 'LINK table mismatch: ' + name)
+
+
+def link_prewarm():
+    seed = Path(__file__).resolve().parents[1] / 'dm/ios/prewarm/010051400B17A000.tsv.gz'
+    return gzip.decompress(seed.read_bytes())
+
+
+def seed_retained_link(bridge, target):
+    """Only replace the original comment-only 1.0.2 manifest after verify_link_resources."""
+    empty = 'dc4ae5f7e578050a9897c2df6b20b1acce94406f674dbac9b4862cbed29fcf88'
+    directory = target + '/dm'
+    path = directory + '/pso_manifest.tsv'
+    safe = (f'test ! -L {Q(target)} && test ! -L {Q(directory)} && test ! -L {Q(path)} && '
+            f'test -f {Q(path)} && test ! -e {Q(path + ".gz")} && test ! -L {Q(path + ".gz")} && '
+            f'test "$(sha256sum < {Q(path)} | cut -d " " -f1)" = {empty}')
+    if bridge.run(f'if {safe}; then echo original; fi') != 'original':
+        return False
+    data = link_prewarm()
+    piece = bridge.send(data)
+    digest = hashlib.sha256(data).hexdigest()
+    bridge.run(f'''set -eu
+        test "$(sha256sum < {Q(piece)} | cut -d " " -f1)" = {digest}
+        {safe} || exit 1
+        chown --reference={Q(path)} {Q(piece)}
+        chmod --reference={Q(path)} {Q(piece)}
+        mv {Q(piece)} {Q(path)}
+        test "$(sha256sum < {Q(path)} | cut -d " " -f1)" = {digest}''')
+    return True
+
+
+def seed_extella_link(folder, manifest, stamp):
+    """The 16.1 renderer reads plain, classic PSO keys beside the shader map."""
+    title = '010051400B17A000'
+    if (manifest.get('title_id') != title or manifest.get('package_version') != 'v131072'
+            or manifest.get('chain') != 'b-a3a5cfdab59c' or manifest.get('min_os') != '16.1'
+            or f'game\t{title}' not in stamp or 'inputs\t00d2f1dbe3c7' not in stamp):
+        return False
+    path = folder / 'pso_manifest.tsv'
+    if path.with_suffix('.tsv.gz').exists() or path.is_symlink():
+        return False
+    if path.exists() and any(row.strip() and not row.lstrip().startswith(b'#')
+                             for row in path.read_bytes().splitlines()):
+        return False
+    # Never mix captures from different game revisions or shader libraries.
+    if sha(folder / 'shader_map.tsv') != LINK_MAP:
+        return False
+    path.write_bytes(link_prewarm())
+    return True
+
+
 def prepare_shader_resources(ipa, framework, work, romfs_sha=None):
     """Export only new shader/module companions, with a binding to the exact source RomFS."""
     manifest = json.loads((framework / 'game.manifest.json').read_text())
@@ -527,6 +600,7 @@ def prepare_shader_resources(ipa, framework, work, romfs_sha=None):
     for table in (framework / 'dm').iterdir():
         check((layer / 'dm' / table.name).read_bytes() == table.read_bytes(),
               f'Rewrite tables differ between framework and shader package: {table.name}')
+    seed_extella_link(layer / 'dm', manifest, stamp)
     (layer / 'source.sha256').write_text(romfs_sha + '\n')
     # The classic NVN runtime supports the compact mapped image. The device only
     # needs the readiness stamp, side data, and the image, not 50,000 loose files.
@@ -583,6 +657,9 @@ def install(signed, runtime, conf, work):
         say('Checking the existing game image without transferring it')
         body = bridge.job('sha256sum < ' + Q(romfs), bridge.send(b'\n')).split()[0]
         check(body == expected, 'Existing RomFS is missing or differs from this build')
+    elif title == '010051400b17a000':
+        framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
+        verify_link_resources(bridge, target, manifest, framework)
     elif title == '010020100cf62000':
         framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
         with zipfile.ZipFile(conf['baseline_ipa']) as archive:
@@ -696,6 +773,8 @@ def install(signed, runtime, conf, work):
             live_path = installed['bundle_path'] + '/' + name.removeprefix(prefix)
             observed = bridge.job('sha256sum < ' + Q(live_path), bridge.send(b'\n')).split()[0]
             check(observed == digest, 'Installed component did not match signed update: ' + name)
+    if runtime is None and title == '010051400b17a000' and seed_retained_link(bridge, target):
+        say('Installed the first-battle LINK pipeline list')
     check(save_fingerprint(bridge, games) == saved, 'Save data changed during installation')
     check(bridge.run(f'stat -c "%s %d %i %Y" {Q(romfs)}') == before_body, 'Existing game body changed')
     result = dict(title_id=title, app_version=installed['version'], minimum_ios=manifest['min_os'],

@@ -45,9 +45,11 @@ ARCEUS_MODULES = {
     'subsdk1': '4dd097b435891c5e0e15a65dbe47124f',
     'sdk': 'b39add63421be525d352e576dab438d3',
 }
+LINK_TITLE = '010051400B17A000'
 # Original program metadata, then the independently verified 16.1 input set.
 # A GL-only title has no NVN input stamp. Keep the checkout's native chain.
 RETAINED_PROFILES = {
+    LINK_TITLE: ('b-a3a5cfdab59c', 'v131072', 'v131072', 'b-a3a5cfdab59c', '00d2f1dbe3c7'),
     '01005E6010114000': ('b-11f9fb19e60d', 'v262144', 'v262144', ARCEUS_CHAIN, '3383c2a0ed7c'),
     '010020100CF62000': ('b-a3a5cfdab59c', '', 'v1', 'b-a3a5cfdab59c', '0a9000489410'),
     '010070E022546000': ('b-a3a5cfdab59c', '', 'v262144', 'b-c6c6ac82aed1', None),
@@ -165,10 +167,12 @@ def retained_profile_inputs(title, source, manifest, modules, version, minimum, 
     old_chain, old_version, package, chain, stamp = RETAINED_PROFILES[title]
     if stamp is None and manifest.get('graphics_api') != 'gl':
         raise ValueError('Missing retained GL resource identity')
+    # LINK was previously shipped with independent modules and a legacy host.
+    loader, abi = ('FH', ABI) if title == LINK_TITLE else ('FR', 'tonton-signed-text-v1')
     if (minimum != '16.1' or version != package or manifest.get('package_version') != old_version
             or manifest.get('min_os') != minimum or manifest.get('chain') != old_chain
-            or manifest.get('unbound_resource_tables') or manifest.get('loader') != 'FR'
-            or manifest.get('tonton_host_abi') != 'tonton-signed-text-v1'
+            or manifest.get('unbound_resource_tables') or manifest.get('loader') != loader
+            or manifest.get('tonton_host_abi') != abi
             or manifest.get('image_marker') != MARKER or manifest.get('framework') != source.name):
         raise ValueError('Incompatible retained program or resource metadata')
     profiles = (env or os.environ).get('DM_GAMES_DIR', '').split(os.pathsep)
@@ -181,6 +185,9 @@ def retained_profile_inputs(title, source, manifest, modules, version, minimum, 
             or ['modules', ' '.join(modules)] not in rows or ['package', package] not in rows):
         raise ValueError('Retained title profile mismatch')
     ids = dict(item.split('=', 1) for item in builds[0][3:])
+    if title == LINK_TITLE and (list(modules) != ['main', 'sdk'] or ids != {
+            'main': 'c8b28801a4f97a6bc1cf169c759a144b', 'sdk': '0bce43d102a52d02033ca5e145d4be53'}):
+        raise ValueError('Unsupported EXTELLA LINK build')
     fixups = {m: (source / 'dm' / (m + '.fixups.tsv')).read_text() for m in modules}
     for m, data in fixups.items():
         if not re.fullmatch('[a-f0-9]{32}', ids.get(m, '')) or '# BUILD_ID\t' + ids[m] not in data.splitlines():

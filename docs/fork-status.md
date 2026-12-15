@@ -11,18 +11,45 @@ or libraries. The run included an off-course black transition followed
 by recovery. Sustained 60 fps and the long CPU stalls remain open. The
 device-specific draw list is not part of the source tree.
 
-The three games below were retested on 60.587 through 60.590. The other rows retain the 60.580 results. A ready entry alone does not verify play.
+The first three games below were retested on 60.587 through 60.593. The other rows retain the 60.580 results. A ready entry alone does not verify play.
 
 | Game | Last observed result on M2 | Still open |
 |---|---|---|
-| [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | 60.590 reached offline combat in the Hidden Leaf Village, with input and character colour restored | Download warning, first-use hitches, other modes |
+| [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | 60.591 reached offline combat in the Hidden Leaf Village. The longest entry frame fell from 628 to 53 ms | Download warning, other modes |
 | [Fate/stay night](../dm/games/010023301E41C000/README.md#classic-ipad-renderer) | 60.588 rendered the prologue and advanced through 38 confirm presses | Later chapters |
-| Fate/EXTELLA LINK | 60.588 entered Story and reached 79 KOs in the tutorial | First-use pipeline hitches and further stages |
+| Fate/EXTELLA LINK | 60.593 reached a 97-hit combo in the Story tutorial with no pipeline creation during the attack | Stage loading, frame pacing and later battles |
 | Grand Theft Auto V | Mode selection | Sandbox play |
 | Ocarina of Time | Kokiri Forest movement at 648p, 27.4–27.8 fps in three windows | Sustained 30 fps when hot |
 | Pokémon Legends: Arceus | Walking in Jubilife Village at 30 fps | Verify the timing update on device |
 | Pokémon Legends: Z-A | Walking in the city at 60 fps in five windows | Combat and extended thermal testing |
 | Pokémon Pokopia | Walking after reload at 59.9 fps in seven windows | A 3.63 s loading hitch |
+
+### Fate/EXTELLA LINK first attack
+
+On 60.591, a 266-entry list prepared successfully, but the renderer
+still built 46 pipelines during 160 frames of movement and attacks.
+On frame 4,558 it built ten in 200.7 ms. The frame took 234.57 ms.
+The old renderer counted differences in inactive blend state that the
+preparation step had already discarded.
+
+The 60.592 build retains the 1.0.2 game modules and uses the merged
+classic renderer for consistent pipeline keys. The installer verifies
+the shader map, translation inputs and module tables. It can seed an
+empty manifest without replacing a custom list or user learning data.
+All 267 entries prepared in 254 ms with a fresh learning file.
+Repeating the same movement and light/heavy attacks created no new
+pipelines or libraries. Frame 3,449 still took 68.16 ms, including
+36.79 ms for eleven first uploads. The longest interval between
+displayed frames fell from 212.62 to 45.86 ms across the two samples.
+
+60.593 adds up to three spare upload slots only for LINK. Each slot
+waits for its own command buffer to complete before reuse. A burst of
+cube conversions used all three spares during the first combo. Peak
+upload time fell to 6.09 ms. The 160-frame sample (3,659–3,818) had
+a 59.68 ms maximum frame time, a 41.69 ms maximum presentation interval
+and no new pipelines or libraries. Over 900 frames from the same start,
+combat averaged 28.75 fps. The game still pauses during stage loading
+and opening the pause menu can exhaust the spare slots.
 
 ## Local M2 checks on iPadOS 16.1 (2026-12-14)
 

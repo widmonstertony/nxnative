@@ -66,6 +66,18 @@ samples. Frames 6,300 through 7,499 averaged 30.00 fps with no dark
 centre samples. Entry still hit a 624.6 ms frame at 6,218, with 616.5 ms
 in submit and present, 7.1 ms of GPU time and no new pipeline reported.
 
+A repeat of the same stage on 60.590 measured 628.07 ms at frame 3,867.
+The submit thread used 619.40 ms of CPU in 619.41 ms of wall time, with
+no new shaders or pipelines. See [linear BC uploads](../../../docs/reference/rendering.md#linear-bc-uploads-stall-the-classic-submission-thread).
+
+On 60.591 the GPU converted large linear BC uploads to ASTC. Across
+261 frames around entry with the same teams and stage, peak frame time
+fell from 628.07 to 53.32 ms and the 99th percentile from 106.3 to 34.6 ms.
+The longest gap between displayed frames fell from 625.36 to 58.37 ms.
+Peak submission CPU time fell to 13.49 ms. Movement and an eight-hit
+combo worked. Frames 3,380 through 4,279 averaged 30 fps and the longest
+frame in that interval took 34.54 ms.
+
 ## Frame rate
 
 Storm 4 runs unpatched at its stock 30 fps (30.0 fps, 33.26 ms median in a 300-frame 1600 × 900 VS Battle sample on an Apple M4 Pro with macOS 27.2.1). The game already asks NVN to present on every refresh, while its display thread waits for two vertical blanks derived from the 30 fps content rate (`60 / 30`).
