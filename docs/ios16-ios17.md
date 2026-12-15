@@ -1,8 +1,8 @@
 # Build and install on iOS 16 / iOS 17
 
 The TonTon build page on `main` supports explicit **iOS/iPadOS 16.1** and
-**17.0** classic targets. iOS 16.0 is not supported. The historical
-`ios16-ios17-compat` branch records the standalone legacy port. Game and device
+**17.0** classic targets. iOS 16.0 is not supported. The legacy port and its history
+are now part of `main`. Game and device
 compatibility are separate: check the [device status](fork-status.md) before building.
 
 ## Build in TonTon Gamebox on Mac
@@ -105,20 +105,24 @@ for registering a pipeline.
 ## Get the compatibility source
 
 ```sh
-git clone --branch ios16-ios17-compat https://github.com/widmonstertony/nxnative.git
+git clone --branch main https://github.com/widmonstertony/nxnative.git
 cd nxnative
 ```
 
-Existing clones of the former branch can follow the rename without recreating
-or deleting their work:
+For an existing clone of the fork, commit or stash any local edits first.
+If you cloned only the retired compatibility branch, first run
+`git remote set-branches --add origin main` so Git tracks the new default.
+The following commands keep the old local branch and update `main` only if
+the histories allow a fast-forward.
 
 ```sh
-git branch -m ios16-pokemon-za-port ios16-ios17-compat
 git fetch origin
-git branch --set-upstream-to=origin/ios16-ios17-compat ios16-ios17-compat
+git switch main
+git branch --set-upstream-to=origin/main main
+git merge --ff-only origin/main
 ```
 
-The rename retains history. The fork's `main` now also carries the integrated
+The fork's `main` carries the integrated
 Mac build UI and explicit classic target selection. Community launchers must actually
 use this fork and branch to pick up its compatibility code. A link in a
 launcher's README does not mean its current binary includes this backend.

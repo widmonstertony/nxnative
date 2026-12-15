@@ -1,6 +1,6 @@
 # nxnative — iOS 16 / iOS 17 compatibility
 
-**Nintendo Switch native execution for iPhone and iPad, including an iOS/iPadOS 16.1+ legacy Metal backend.** This is [widmonstertony's compatibility fork](https://github.com/widmonstertony/nxnative). Its published fixes are on `main`; device work is also tracked on [`ios16-ios17-compat`](https://github.com/widmonstertony/nxnative/tree/ios16-ios17-compat). It retains the Metal 4 target for supported devices on iOS 26 or later.
+**Nintendo Switch native execution for iPhone and iPad, including an iOS/iPadOS 16.1+ legacy Metal backend.** This is [widmonstertony's compatibility fork](https://github.com/widmonstertony/nxnative). The default [`main` branch](https://github.com/widmonstertony/nxnative/tree/main) includes all iOS 16 and 17 compatibility work. It retains the Metal 4 target for supported devices on iOS 26 or later.
 
 Start with the **[iOS 16 / iOS 17 build and installation guide](docs/ios16-ios17.md)** and the **[device compatibility status](docs/fork-status.md)**. An older OS build target does not make every game compatible with every older GPU. The upstream gallery below includes Mac results and is not an iOS 16/17 compatibility list.
 
@@ -12,7 +12,7 @@ Start with the **[iOS 16 / iOS 17 build and installation guide](docs/ios16-ios17
 
 The **[TonTon Mac build page](docs/ios16-ios17.md#build-in-tonton-gamebox-on-mac)** on `main` can build for iOS/iPadOS **16.1**, **17**, or **26 (Metal 4)** using the same game inputs, queue and live progress. Pick **M2 iPad** or the conservative GPU checks for a classic build. For classic targets, choose either a standalone export or **Install in existing TonTon Gamebox**. An in-place install uses a matching signing profile and the game data already on the device.
 
-The former branch name was `ios16-pokemon-za-port`; it was renamed, preserving its history. **Source builds are available; this repository does not distribute ready-to-play games or a universal compatibility guarantee.**
+**Source builds are available; this repository does not distribute ready-to-play games or a universal compatibility guarantee.**
 
 The [Apple TV target](dm/tvos/README.md) includes a TV-native TonTon shelf, shared cover artwork, Remote and gamepad controls, per-title ABXY mapping, and private CloudKit save sync with an authorized profile. The shelf supports Pokémon Legends: Z-A and a separate native runtime for Pokémon Legends: Arceus 1.1.1. Returning to the TV shelf pauses the active game; the two titles retain separate local and CloudKit saves. Arceus was tested on physical Apple TV through the first 3D beach scene with an isolated save. Its TV startup fixes are documented in the [Arceus notes](dm/games/01001F5010DFA000/README.md).
 
@@ -301,7 +301,7 @@ The shaders are built with Xcode 27.2's Metal compiler. Select it before step 1:
 
 ```
 xcodebuild -downloadComponent MetalToolchain
-git clone --branch ios16-ios17-compat https://github.com/widmonstertony/nxnative.git
+git clone --branch main https://github.com/widmonstertony/nxnative.git
 cd nxnative
 brew install xcodegen zstd glslang
 python3 -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic "backports.zstd; python_version < '3.14'"

@@ -1,13 +1,11 @@
 # iOS 16 / iOS 17 compatibility status
 
-## Published source and compatibility branch
+## Published source
 
-[`ios16-ios17-compat`](https://github.com/widmonstertony/nxnative/tree/ios16-ios17-compat)
-is the fork's compatibility branch for ongoing device work. It was renamed
-from `ios16-pokemon-za-port` to describe its shared scope: all games, iOS 16.1/17,
-legacy GPUs and the optional modern Metal 4 target. Published fixes are
-also synchronized to the fork's `main`. Historical snapshots are not
-alternative supported releases. The [README game table](../README.md#tonton-gamebox-game-fixes-and-verification)
+[`main`](https://github.com/widmonstertony/nxnative/tree/main) is the default branch for
+all platforms. It includes the history of `ios16-ios17-compat`, the iOS 16.1 and
+17 classic renderer, and the optional modern Metal 4 target.
+The [README game table](../README.md#tonton-gamebox-game-fixes-and-verification)
 has the current device evidence.
 Start with the [build and installation guide](ios16-ios17.md).
 
