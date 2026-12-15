@@ -45,7 +45,6 @@ General changes first needed here; each applies to every game:
 - [GLSLC outputs in Criterion's Bundle 2 resources](../../../docs/reference/shaders.md#glslc-outputs-in-criterions-bundle-2-resources) (`shader_split.py`)
 - [A texture upgrade while a draw binds its arguments ends the pass](../../../docs/reference/rendering.md#a-texture-upgrade-while-a-draw-binds-its-arguments-ends-the-pass) (`nvn_mtl.m`)
 - `hle_fpslock.c`: frame times in system ticks, frame steps in seconds and a mode switch as frame-limit fields; Metal encoding on its own thread on Mac (`nvn_rec.h`, formerly the profile key `enc_thread`)
-- `hle_fpslock.c`: frame times in system ticks, frame steps in seconds and a mode switch as frame-limit fields; the profile key `enc_thread`
 
 ## iOS 16/17 fork observations
 
@@ -328,3 +327,8 @@ using the stored settings loaded all 697 shader map entries without
 temporary path overrides. The compatibility installer now updates the
 standard per-game overrides after verifying a container rename. Custom
 paths, the original game image and save fingerprints were preserved.
+
+Gamebox 60.172 on the A10X iPad running iPadOS 17.7.11 entered the offline
+Roadsters Reborn race. The primary view, mirror, car and steering HUD drew.
+Accelerating and steering advanced the car down the road. The HUD showed
+20–24 fps while driving. This gameplay check covers the offline race.

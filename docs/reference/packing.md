@@ -23,6 +23,20 @@
 - **Fix:** when an image has the REDengine Switch 2 config and shader cache, `packed_romfs` stages the root file's bytes at the requested path if it is missing. A file already at the requested path takes precedence.
 - **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md). The original image stalled, and an overlay with the original options at the expected path reached NVN initialization. `test_nsp_romfs.py` checks staging, cache reuse and the existing native path.
 
+### An imported TonTon Mac game selects iPhone when configuring a build
+
+- **Symptom:** configuring an imported Mac game selects the iPhone target and asks for device setup.
+- **Cause:** TonTon's catalog importer wrote `mac`, but `LibraryGame` normalizes only the frontend's `mac-app` token as a Mac target. Other tokens decode as iOS.
+- **Fix:** use `BuildTarget.mac` for imported installed games, catalog placeholders and verified local Mac configurations. The current build form remains the user's choice.
+- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md), during setup of an unbuilt Mac game.
+
+### TonTon rejects a complete NUP reached through a symbolic link
+
+- **Symptom:** a managed source link is reported as a partial NUP and its game is absent from the build selection.
+- **Cause:** the frontend opened the target but compared the header's container length with `attributesOfItem` on the link, which reports the link's own size.
+- **Fix:** `GameFolder.readNUP` gets the length from the same open file handle with `seekToEnd`, then seeks to the TOC. The linked input path stays intact; truncated targets still fail the length check. An unavailable target is still rejected.
+- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md), a read-only source linked into TonTon's managed input folder. This is an input validation check, not a new gameplay test.
+
 ### An iOS build stops when the profile has no prewarm seed list
 
 - **Symptom:** after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build.
@@ -559,6 +573,20 @@
 - **Cause:** the image reader splits host paths only on `/`, assumes `os.pread` exists, and opens descriptors without `os.O_BINARY`; Windows uses `\` and does not provide `os.pread`, and text-mode descriptors can alter binary bytes. Reusing a shared backing descriptor via `os.dup` would also share the OS file cursor across concurrent readers under a seek/read fallback. Shader source labels inherited the host's separator.
 - **Fix:** normalize host paths when finding the image while preserving native separators for host lookups, open image descriptors with `os.O_BINARY` when present, bypass shared backing descriptors when `os.pread` is absent so each reader keeps an independent cursor, and route both `read()` and `readinto()` through a single offset-read helper that falls back to `lseek` + `read`. Normalize `shader_split.py`, `gl_shaders.py`, and `vk_shaders.py` source labels (base, updates, DLC, sibling UE3 shader caches, GL and Vulkan subdirectories) to `/`, normalize Unreal pak and IoStore virtual paths with `posixpath.normpath` so leading `../` strips on every host, and split Frostbite's `/`-delimited install-chunk paths before joining native `cas_path` lookups. Synthetic tests cover binary bytes, no-`pread` cursor independence across both read APIs, Windows path resolution, and portable labels (`dm/tools/tests/test_romfs_read.py`, `dm/tools/tests/test_gl_shaders.py`, `dm/tools/tests/test_vk_shaders.py`, `dm/tools/tests/test_uepak_iostore.py`, `dm/gfx/tests/test_frostbite.py`).
 - **Found on:** a Windows-built [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) 1.0.0 IPA ([PR #591](https://github.com/seedds/nxnative/pull/591)), reported to run on an iPhone with separate Windows front-end fixes; the reworked integration was verified with simulated no-`pread` and Windows-separator tests on macOS (no Windows host was available locally).
+
+### Imported Mac games have no rebuild inputs or lose their retained caches
+
+- **Symptom:** a frontend imports installed apps, but Rebuild has empty input rows, rejects complete `romfs.img` dump folders, or creates a second work directory.
+- **Cause:** installed-bundle discovery knows the title and app path, but not the verified source version, custom profile or work directory. The folder scanner accepted unpacked `romfs/` directories only, although `pack_dump.py` accepts images too.
+- **Fix:** the TonTon frontend imports a local build configuration only for the matching title and canonical source directory. It preserves the version and external profile, uses the configured independent work directory and Mac shader cache, and places the result in the chosen Applications subfolder. `GameFolder.scan` accepts the packer's complete image layouts, including a standalone update and image-based DLC. An unrelated source does not inherit that configuration. An already queued/running external update is shown instead of starting a duplicate build. A profile may explicitly declare `graphics_api` (`nvn`, `vulkan`, `gl`) when the imports contain several SDK APIs; this overrides the survey guess without changing other games.
+- **Found on:** the local TonTon library import, including [Ocarina of Time](../../dm/games/0400486024DEC000/README.md), whose complete standalone update has no separate base, and retained Vulkan input for Re:Zero. Synthetic directory, work reuse and output-placement tests pass; these are not gameplay acceptance.
+
+### An unbuilt library entry has a disabled setup button without an explanation
+
+- **Symptom:** Launch options shows an unbuilt game and a disabled Build this game button, even though selecting its source files is the next step.
+- **Cause:** the action required a nonempty `base` slot before opening the setup form and also disabled itself whenever another game was building. Folder/NUP-only inputs were treated as missing by the same base-only checks elsewhere in the UI.
+- **Fix:** use the same input rule for NSP bases and game folders/NUPs. An idle catalog entry with no files opens file setup; an entry with files opens its build configuration. During another build, the action explicitly opens the current progress page and leaves the running task's inputs unchanged. An empty slot or an update alone is not a full input. Untouched imported Mac catalog placeholders use the Mac target.
+- **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) in the TonTon Mac library. Synthetic tests cover missing files, folders/NUPs, update-only inputs and an active build. This UI change does not repair a damaged original package.
 
 ### RomFS folder transfers fail or leave stale game files
 
@@ -1179,6 +1207,13 @@
 - **Cause:** a shared-host cartridge (`FR`) uses the shell's engine, so its manifest and shader resources must match that engine. An independent cartridge (`FH`) carries its own engine and can require a different chain.
 - **Fix:** select the resource chain from the signed manifest only for `tonton-independent-host-v1`. The shell validates the title, module tables and minimum OS, then checks the entry points and the engine's declared chain against that same signed image before starting it. Old shared-host cartridges keep their existing path. This avoids rebuilding a compatible independent cartridge when the shell alone is updated. A change to the game's own engine or shader contract still needs a matching build. Code lives in the signed app bundle; game data and saves remain separate.
 - **Check:** the iOS framework tests check both manifest routes, symbol ownership and rejection of a mismatched chain. The library starts one game engine per app process; the tests do not imply that a running game can be unloaded to start another in the same process.
+
+### An independent engine build rejects a retained split cartridge
+
+- **Symptom:** The reference builder reports `missing or unsupported reference module ('__TEXT', '__dmmainimg')` for a signed cartridge that the library can start.
+- **Cause:** A module with a front patch may store its original code in `__dm<module>x0` and its patch in `__dm<module>x1`, with an optional back-patch section. The contiguous layout uses `__dm<module>img`.
+- **Fix:** Preserve the original layout and every signed guest section when rebuilding the host. Verify the original code boundary, the `MOD0` marker and each section's digest.
+- **Found on:** [Fate/hollow ataraxia REMASTERED](../../dm/games/010070E022546000/README.md#a10x-application-build).
 
 ## RomFS images
 

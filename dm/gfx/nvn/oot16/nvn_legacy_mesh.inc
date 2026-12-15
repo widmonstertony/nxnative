@@ -75,27 +75,118 @@ static bool oot_bind_grid_record(const p_draw *command) {
     if (reports++ < 8) MLOG("Ocarina bounded object grid read a no-task record in the draw");
     return true;
 }
+
+static bool oot_landed_no_task_grid(const p_draw *command, NvShader *mesh,
+                                    uint32_t *count, uint32_t *first) {
+    if (!g_oot_material_exact_posts || !oot_material_same_replay() ||
+        !command->ind || (command->ind & 3) || command->mdi_cnt ||
+        command->ind > UINT64_MAX - 2 * sizeof(uint32_t)) return false;
+
+    // Read exactly the two words used by safe_args. The writer journal,
+    // deferred uploads and report queue must all agree before using them.
+    uint32_t record[2];
+    const p_bind_buf binding = {.addr = command->ind, .size = sizeof record};
+    if (rc_inflight_report(binding.addr) != LEGACY_REPORT_MEMORY ||
+        rc_inflight_report(binding.addr + sizeof(uint32_t)) != LEGACY_REPORT_MEMORY ||
+        !oot_read_material_words(&binding, 0, record, sizeof record, true) ||
+        !oot_material_finish_read(true)) return false;
+
+    // Use the same object/mesh companion and group bounds as the converter.
+    // Its direct dispatch consumes {count, first} from an immutable arena slice.
+    if (!legacy_grid_functions(mesh)) return false;
+    *first = record[1];
+    *count = record[0] <= 65535u && record[0] <= UINT32_MAX - *first ? record[0] : 0;
+    return true;
+}
+
+static bool oot_landed_no_task_grid_on(void) {
+    static uint64_t checked_frame = UINT64_MAX;
+    static bool enabled;
+    const uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (frame != checked_frame) {
+        const char *value = getenv("DM_NVN_OOT_LANDED_MESH_RECORD");
+        enabled = oot_raw_dynamic_chain() && !strcmp(TONTON_SHADER_CHAIN, "70fa6008c58d") &&
+            (!value || !strcmp(value, "1"));
+        checked_frame = frame;
+    }
+    return enabled;
+}
 static nvn_hmap g_legacy_mesh_pipelines = {.klen = sizeof(pso_key)};
 static void draw(const p_draw *dw, const p_draw_idx *di);
+
+static id<MTLFunction> oot_mtk_nop_fragment(void) {
+    static id<MTLFunction> fn; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [g_dev newLibraryWithSource:@"fragment void dm_mesh_nop() {}" options:nil error:&e];
+        fn = [l newFunctionWithName:@"dm_mesh_nop"];
+        if (!fn) MLOG("[RED] Ocarina empty mesh fragment function failed: %s", e.localizedDescription.UTF8String ?: "unknown");
+    });
+    return fn;
+}
+
+static id<MTLBuffer> oot_mesh_scratch(uint32_t **out_head) {
+    static id<MTLBuffer> buf; static uint32_t *head; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const unsigned n = 2048;
+        buf = [g_dev newBufferWithLength:DMSH_MESH_SCRATCH_HEAD + (size_t)n * DMSH_MESH_SCRATCH_STRIDE
+                                 options:MTLResourceStorageModeShared];
+        if (!buf) MDIE("[RED] Failed to allocate Ocarina native mesh scratch buffer (%u slices)", n);
+        head = (uint32_t *)buf.contents;
+        memset(head, 0, DMSH_MESH_SCRATCH_HEAD);
+        head[DMSH_MESH_SCRATCH_MASK] = n - 1;
+        head[DMSH_MESH_SCRATCH_DONE] = (uint32_t)atomic_load_explicit(&g_done, memory_order_relaxed);
+        res_add(buf); res_commit();
+        atomic_store_explicit(&g_oot_mesh_scr, head, memory_order_release);
+        MLOG("Ocarina native mesh scratch: %u slices of %u bytes (%.1f MiB)", n, DMSH_MESH_SCRATCH_STRIDE,
+             (DMSH_MESH_SCRATCH_HEAD + (double)n * DMSH_MESH_SCRATCH_STRIDE) / (1024.0 * 1024.0));
+    });
+    if (out_head) *out_head = head;
+    return buf;
+}
+
+static void oot_mesh_scratch_bind(id<MTLRenderCommandEncoder> encoder) {
+    uint32_t *head = NULL;
+    id<MTLBuffer> buf = oot_mesh_scratch(&head);
+    uint32_t tag = (uint32_t)(g_fence + 1);
+    if (!tag) tag = 1u;
+    __atomic_store_n(head + DMSH_MESH_SCRATCH_TAG, tag, __ATOMIC_RELAXED);
+    uint32_t over = __atomic_load_n(head + DMSH_MESH_SCRATCH_OVER, __ATOMIC_RELAXED);
+    if (over) RED_ONCE(120, "Ocarina native mesh scratch overflow: %u groups found no free slice", over);
+    [encoder useResource:buf usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageMesh];
+    [encoder setMeshBuffer:buf offset:0 atIndex:DMSH_MESH_SCRATCH_SLOT];
+}
+
 static id<MTLRenderPipelineState> legacy_mesh_pso(NvProg *program) {
     NvShader *ts = g_legacy_mesh.ts, *ms = g_legacy_mesh.ms, *fs = program->sh[1];
+    const bool native = ms && ms->mesh_native;
+    const bool tb = native && ts && ts->fn_border && oot_border_need(ts, 3);
+    const bool mb = native && ms->fn_border && oot_border_need(ms, 4);
+    const bool fb = fs && fs->rf.chain_v2 && fs->fn_border && oot_border_need(fs, 1);
+    id<MTLFunction> obj_fn = native ? (ts ? (tb ? ts->fn_border : ts->fn) : ms->mesh_obj)
+                                    : (ts ? ts->fn : g_legacy_grid_object);
+    id<MTLFunction> mesh_fn = native ? (mb ? ms->fn_border : ms->fn) : (g_legacy_grid_mesh ?: ms->fn);
     pso_key key;
     pso_key_fill(&key, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
     memset(key.attr, 0, sizeof key.attr); memset(key.stream, 0, sizeof key.stream);
-    key.fsfn = (__bridge void *)(ts ? ts->fn : g_legacy_grid_object ?: ms->fn);
+    key.fsfn = (__bridge void *)(obj_fn ?: mesh_fn);
+    // Encode border specialization bits in attr[0] (unused for mesh pipelines)
+    uint8_t mflags = (uint8_t)((tb ? 1u : 0u) | (mb ? 2u : 0u) | (fb ? 4u : 0u) | (native ? 8u : 0u));
+    memcpy(&key.attr[0], &mflags, 1);
     id<MTLRenderPipelineState> cached = hm_get_id(&g_legacy_mesh_pipelines, &key);
     if (cached) return cached;
-    MTLRenderPipelineDescriptor *raster = pso_desc(&key, ms, fs, nil, 0);
+    MTLRenderPipelineDescriptor *raster = pso_desc(&key, ms, fs, fb ? fs->fn_border : nil, 0);
     if (!raster) MDIE("[RED] Mesh raster pipeline description rejected");
     MTLMeshRenderPipelineDescriptor *mesh = [MTLMeshRenderPipelineDescriptor new];
-    mesh.meshFunction = g_legacy_grid_mesh ?: ms->fn; mesh.fragmentFunction = raster.fragmentFunction;
+    mesh.meshFunction = mesh_fn;
+    mesh.fragmentFunction = raster.fragmentFunction ?: (native ? oot_mtk_nop_fragment() : nil);
     mesh.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
     if (ts) {
-        mesh.objectFunction = ts->fn;
+        mesh.objectFunction = obj_fn;
         mesh.payloadMemoryLength = (ts->mesh_payload + 15u) & ~15u;
         mesh.maxTotalThreadsPerObjectThreadgroup = ts->mesh_threads;
-    } else if (g_legacy_grid_object) {
-        mesh.objectFunction = g_legacy_grid_object;
+    } else if (obj_fn) {
+        mesh.objectFunction = obj_fn;
         mesh.payloadMemoryLength = 16;
         mesh.maxTotalThreadsPerObjectThreadgroup = 1;
     }
@@ -116,6 +207,39 @@ static id<MTLRenderPipelineState> legacy_mesh_pso(NvProg *program) {
 static void legacy_mesh_encode(id<MTLRenderCommandEncoder> encoder) {
     NvShader *ts = g_legacy_mesh.ts, *ms = g_legacy_mesh.ms;
     const safe_indirect_draw *indirect = &g_legacy_mesh_indirect;
+    if (ms && ms->mesh_native) {
+        if (ts) {
+            g_args_dirty[3] = 1;
+            if (!encode_args(encoder, ts, 3, 0)) MDIE("[RED] Native task argument binding failed");
+        }
+        g_args_dirty[4] = 1;
+        if (!encode_args(encoder, ms, 4, 1)) MDIE("[RED] Native mesh argument binding failed");
+        if (ms->rf.mesh_spill) oot_mesh_scratch_bind(encoder);
+        MTLSize object_threads = MTLSizeMake(ts ? ts->mesh_threads : 1, 1, 1);
+        MTLSize mesh_threads = MTLSizeMake(ms->mesh_threads, 1, 1);
+        if (indirect->args) {
+            [encoder useResource:indirect->args usage:MTLResourceUsageRead stages:MTLRenderStageObject | MTLRenderStageMesh];
+            if (indirect->fence)
+                [encoder waitForFence:indirect->fence beforeStages:MTLRenderStageObject];
+            [encoder setObjectBuffer:indirect->args offset:indirect->args_off + 32 atIndex:DMSH_MESH_DRAW_SLOT];
+            [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect->args
+                                       indirectBufferOffset:indirect->args_off + (ts ? 0u : 16u)
+                                threadsPerObjectThreadgroup:object_threads
+                                  threadsPerMeshThreadgroup:mesh_threads];
+        } else {
+            id<MTLBuffer> draw_buf = nil;
+            size_t draw_off = arena_alloc(16, &draw_buf);
+            const uint32_t draw_rec[4] = {g_legacy_mesh.count, g_legacy_mesh.first, 0, 0};
+            memcpy((uint8_t *)draw_buf.contents + draw_off, draw_rec, sizeof draw_rec);
+            [encoder setObjectBuffer:draw_buf offset:draw_off atIndex:DMSH_MESH_DRAW_SLOT];
+            uint32_t og = ts ? g_legacy_mesh.count : (g_legacy_mesh.count + DMSH_MESH_GRID - 1u) / DMSH_MESH_GRID;
+            if (og)
+                [encoder drawMeshThreadgroups:MTLSizeMake(og, 1, 1)
+                  threadsPerObjectThreadgroup:object_threads
+                    threadsPerMeshThreadgroup:mesh_threads];
+        }
+        return;
+    }
     id<MTLBuffer> first = indirect->args;
     size_t offset;
     if (oot_grid_record) {
@@ -499,8 +623,20 @@ static void legacy_mesh_draw(const p_draw *command) {
             }
         }
     }
+    static unsigned no_task_checks, no_task_landed;
+    bool landed_grid = false;
+    if (command->ind && !ts && oot_landed_no_task_grid_on()) {
+        landed_grid = oot_landed_no_task_grid(command, ms, &count, &first);
+        no_task_landed += landed_grid;
+        if (++no_task_checks <= 4 || no_task_checks % 4096 == 0)
+            MLOG("Ocarina no-task grid records: %u/%u available without conversion", no_task_landed, no_task_checks);
+        if (landed_grid && !count) {
+            g_legacy_grid_object = g_legacy_grid_mesh = nil;
+            return;
+        }
+    }
     bool record_grid = false;
-    if (command->ind && !ts && legacy_grid_functions(ms))
+    if (command->ind && !ts && !landed_grid && legacy_grid_functions(ms))
         record_grid = oot_bind_grid_record(command);
     static unsigned reused, checked;
     const bool verify_pair = job_pair && (job_pair_mode != 1 || g_oot_foliage_job_pair.matches < 4 ||
@@ -515,7 +651,7 @@ static void legacy_mesh_draw(const p_draw *command) {
             MLOG("Ocarina reused completed foliage input for %u color draws", reused);
         if (!count) return;
     }
-    if (command->ind && !record_grid && !reuse_foliage) {
+    if (command->ind && !record_grid && !reuse_foliage && !landed_grid) {
         if ((audit_depth || audit_color) && command->ind <= UINT64_MAX - 8 &&
             oot_foliage_gpu_indirect(command, input)) {
             g_legacy_grid_object = g_legacy_grid_mesh = nil;
@@ -559,6 +695,7 @@ static void legacy_mesh_draw(const p_draw *command) {
             NSArray<NvDeferredRelease *> *retired = defer_take_cut_batch();
             res_commit();
             gpu_tag(completed);
+            oot_sample_command_commit(completed, "mesh-record-readback");
             [completed commit];
             atomic_fetch_add_explicit(&g_cut_committed_diag, 1, memory_order_relaxed);
             const uint64_t wait_started = oot_compat_begin();
@@ -571,7 +708,7 @@ static void legacy_mesh_draw(const p_draw *command) {
             res_commit();
             if (completed.error)
                 atomic_store(&g_last_commit_error, 1);
-            g_cb = replay_cb();
+            legacy_set_replay_command(replay_cb());
             g_legacy_mesh_indirect = (safe_indirect_draw){0};
             if (completed.error || !record.contents) {
                 static unsigned failures;
@@ -680,8 +817,8 @@ static void legacy_mesh_draw(const p_draw *command) {
             MLOG("Metal 3 indirect mesh: task=%s mesh=%s fragment=%s",
                  ts ? ts->key : "-", ms->key, program->sh[1] ? program->sh[1]->key : "-");
     }
-    g_oot_foliage_known_input = !record_grid && command->ind && !g_legacy_mesh_indirect.args && count;
-    if (!record_grid && command->ind && !g_legacy_mesh_indirect.args && first <= INT32_MAX && count <= INT32_MAX) {
+    g_oot_foliage_known_input = !landed_grid && !record_grid && command->ind && !g_legacy_mesh_indirect.args && count;
+    if (!landed_grid && !record_grid && command->ind && !g_legacy_mesh_indirect.args && first <= INT32_MAX && count <= INT32_MAX) {
         p_draw ready = *command;
         ready.count = (int32_t)count;
         ready.first = (int32_t)first;
@@ -704,4 +841,49 @@ static void legacy_mesh_draw(const p_draw *command) {
     g_legacy_grid_object = g_legacy_grid_mesh = nil;
     g_oot_foliage_known_input = false;
     g_legacy_mesh.on = 0; g_pso_dirty = 1; args_dirty_all();
+}
+
+static void oot_v2_mesh_draw(const p_draw *command) {
+    if (!command->count && !command->ind) return;
+    if (!S.prog) return;
+    NvProg *program = prog_get(S.prog);
+    NvShader *ts = program ? program->sh[3] : nil, *ms = program ? program->sh[4] : nil;
+    if (ts && ts->mesh_kind != 1) ts = nil;
+    if (!ms || ms->mesh_kind != 2 || !ms->fn || (!ts && !ms->mesh_obj)) {
+        RED_ONCE(121, "Ocarina native mesh draw missing shader stages task=%s mesh=%s", ts ? ts->key : "-", ms ? ms->key : "-");
+        return;
+    }
+    if (g_nubd) { rp_end(); ubd_flush(); }
+    g_legacy_mesh_indirect = (safe_indirect_draw){0};
+    if (command->ind) {
+        p_draw v2 = *command;
+        v2.count = 2; // selects safe_mesh_args p.kind == 5 (48-byte dual task/no-task layout)
+        if (!safe_indirect_prepare(&v2, NULL, &g_legacy_mesh_indirect)) {
+            RED_ONCE(122, "Ocarina native indirect mesh draw failed safe_indirect_prepare");
+            return;
+        }
+    } else if (!g_enc && g_exec_next && g_ret_n <= 8) {
+        safe_indirect_prescan();
+    }
+    oot_prepare_bc4_images(ts, 3);
+    oot_prepare_bc4_images(ms, 4);
+    prepare_argument_textures(ts, 3);
+    prepare_argument_textures(ms, 4);
+    g_legacy_mesh.on = 1;
+    g_legacy_mesh.ts = ts;
+    g_legacy_mesh.ms = ms;
+    g_legacy_mesh.first = (uint32_t)command->first;
+    g_legacy_mesh.count = (uint32_t)command->count;
+    p_draw raster = {.prim = 4, .count = 3, .instances = 1};
+    g_pso_dirty = 1;
+    draw(&raster, NULL);
+    static uint64_t native_draws;
+    if (!native_draws++)
+        MLOG("Ocarina native Metal 3 mesh: first draw task=%s mesh=%s fs=%s %s",
+             ts ? ts->key : "-", ms->key, program->sh[1] ? program->sh[1]->key : "-",
+             command->ind ? "(indirect GPU-only)" : "(direct)");
+    g_legacy_mesh_indirect = (safe_indirect_draw){0};
+    g_legacy_mesh.on = 0;
+    g_pso_dirty = 1;
+    args_dirty_all();
 }

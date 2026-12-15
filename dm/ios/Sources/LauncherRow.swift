@@ -80,11 +80,17 @@ struct Box<Rows: View>: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Group(subviews: rows) { subviews in
-                ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
-                    if i > 0 { Divider().padding(.horizontal, 10) }
-                    row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
+            if #available(iOS 18.0, macOS 15.0, *) {
+                Group(subviews: rows) { subviews in
+                    ForEach(Array(subviews.enumerated()), id: \.element.id) { i, row in
+                        if i > 0 { Divider().padding(.horizontal, 10) }
+                        row.padding(.horizontal, inset ? 10 : 0).padding(.vertical, inset ? 8 : 0).frame(minHeight: inset ? 40 : 0)
+                    }
                 }
+            } else {
+                VStack(spacing: inset ? 12 : 0) { rows }
+                    .padding(.horizontal, inset ? 10 : 0)
+                    .padding(.vertical, inset ? 8 : 0)
             }
         }
         .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -380,14 +386,23 @@ struct InfoButton: View {
         .padding(-Self.reach)
         .popover(isPresented: $shown) {
             // The popover takes its content's ideal size, so the text must report its wrapped height; the scroll view keeps the largest text sizes readable.
-            ScrollView {
+            let scroll = ScrollView {
                 FittedWidth(cap: 260) { Text(text).font(.footnote) }
                     .padding(14)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            // The popover has a minimum height; a one-line note is centred in it rather than pinned to the top.
-            .defaultScrollAnchor(.center, for: .alignment)
-            .presentationCompactAdaptation(.popover)
+            if #available(iOS 18.0, *) {
+                scroll
+                    .scrollBounceBehavior(.basedOnSize)
+                    // The popover has a minimum height; a one-line note is centred in it rather than pinned to the top.
+                    .defaultScrollAnchor(.center, for: .alignment)
+                    .presentationCompactAdaptation(.popover)
+            } else if #available(iOS 16.4, *) {
+                scroll
+                    .scrollBounceBehavior(.basedOnSize)
+                    .presentationCompactAdaptation(.popover)
+            } else {
+                scroll
+            }
         }
         #endif
         .accessibilityLabel("About \(title)")
@@ -694,9 +709,13 @@ struct AdvancedNavRow: View {
                 Text("Advanced settings")
                 Spacer(minLength: 8)
                 if changed > 0 {
-                    Text(changed == 1 ? "1 changed" : "\(changed) changed")
+                    let count = Text(changed == 1 ? "1 changed" : "\(changed) changed")
                         .foregroundStyle(.secondary)
-                        .contentTransition(.numericText(value: Double(changed)))
+                    if #available(iOS 17.0, macOS 14.0, *) {
+                        count.contentTransition(.numericText(value: Double(changed)))
+                    } else {
+                        count
+                    }
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
@@ -784,7 +803,7 @@ struct LanPeersRow: View {
                 .textFieldStyle(.roundedBorder)
                 .disabled(locked)
                 .padding(.leading, 30)
-                .onChange(of: text) { _, new in
+                .onChange(of: text) { new in
                     guard !locked else { return }
                     if !m.ignoreSaved { saved = new }
                     if new.isEmpty { unsetenv("DM_LAN_PEERS") } else { setenv("DM_LAN_PEERS", new, 1) }

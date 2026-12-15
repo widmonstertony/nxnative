@@ -227,7 +227,7 @@ static void render_main(void *arg) {
     while (atomic_load(&a->open)) {
         ar_wait_if_paused(a);
         if (!atomic_load(&a->open)) break;
-        while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
+        while (!nfree && atomic_load(&a->open)) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; break; }
             ar_wait_if_paused(a);

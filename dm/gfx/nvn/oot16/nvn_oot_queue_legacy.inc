@@ -1,4 +1,9 @@
 #include "nvn_capture.h"
+#if __has_include("nvn_rt.h")
+#include "nvn_rt.h"
+#else
+#include "../nvn_rt.h"
+#endif
 #include "nvn_hmap.h"
 #include "nvn_oot_replay_operation_probe.h"
 
@@ -7,6 +12,7 @@ void objc_autoreleasePoolPop(void *);
 __attribute__((visibility("hidden"))) void mtl_oot_queue_timing(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 __attribute__((visibility("hidden"))) uint64_t mtl_oot_queue_submission(void);
 __attribute__((visibility("hidden"))) void mtl_oot_queue_replay_job(uint64_t serial);
+__attribute__((visibility("hidden"))) void mtl_oot_next_visibility_reset(bool reset);
 __attribute__((visibility("hidden"))) void mtl_oot_queue_phase_probe(bool enable, uint64_t *totals);
 
 // Ready continuations of NVN queues share the renderer's one ordered Metal queue.
@@ -30,6 +36,9 @@ typedef struct nq_node {
     struct nq_node *next;
     uint8_t *bytes; size_t length, capacity;
     unsigned kind, mode, closed, waiting, ordinal; volatile uint32_t *event; uint32_t value;
+    uint32_t first_visibility_op;
+    bool next_visibility_reset, reflection_target;
+    unsigned reflection_draws;
     nq_signal first_signal, *extra_signals;
     unsigned signal_count, signal_capacity;
     uint64_t wait_fence, event_predecessor; unsigned wait_kind; const sync_t *sync_source; nq_receipt *receipt;
@@ -177,6 +186,7 @@ static void nq_snapshot_sample(uint64_t frame) {
 static pthread_cond_t nq_cv = PTHREAD_COND_INITIALIZER;
 static pthread_once_t nq_once = PTHREAD_ONCE_INIT;
 static nq_queue *nq_queues;
+enum { NQ_REFLECTION_DRAWS = 64 };
 // A recorded WRITE has a predictable value after its submission is
 // committed. ADD still depends on earlier writes that have not landed.
 typedef struct nq_event_write {
@@ -184,7 +194,7 @@ typedef struct nq_event_write {
     volatile uint32_t *word;
     uint64_t fence;
     uint32_t value;
-    bool exact;
+    bool exact, reflection;
 } nq_event_write;
 static nq_event_write *nq_event_writes;
 
@@ -197,7 +207,7 @@ static uint64_t nq_event_pending(volatile uint32_t *word) {
     nq_event_write *write = nq_event_find(word);
     return write ? write->fence : 0;
 }
-static void nq_event_issued(const nq_signal *signal, uint64_t fence) {
+static void nq_event_issued(const nq_signal *signal, uint64_t fence, bool reflection) {
     if (fence <= mtl_completed_fence()) return;
     nq_event_write *write = nq_event_find(signal->word);
     if (!write) {
@@ -209,6 +219,7 @@ static void nq_event_issued(const nq_signal *signal, uint64_t fence) {
     }
     write->fence = fence;
     write->exact = signal->mode == 0;
+    write->reflection = reflection;
     write->value = signal->value;
 }
 
@@ -235,6 +246,28 @@ static void nq_publish(nq_receipt *r,uint64_t fence) {
     pthread_cond_broadcast(&nq_cv);
 }
 static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
+typedef enum { NQ_FORWARD_OFF, NQ_FORWARD_READY, NQ_FORWARD_IDLE, NQ_FORWARD_REFLECTION } nq_forward_policy;
+
+static nq_forward_policy nq_event_forward_policy(void) {
+    const char *value = getenv("DM_NVN_OOT_FORWARD_QUEUE_SIGNALS");
+    if (value && !strcmp(value, "idle")) return NQ_FORWARD_IDLE;
+    if (value && !strcmp(value, "reflection")) return NQ_FORWARD_REFLECTION;
+    return value && !strcmp(value, "1") ? NQ_FORWARD_READY : NQ_FORWARD_OFF;
+}
+
+static void nq_forward_event(nq_node *node, uint64_t producer, const nq_queue *queue,
+        const nq_job *job, nq_forward_policy policy, unsigned *forwarded, unsigned joined) {
+    // The reader follows the committed writer on the same Metal queue.
+    // Completion still publishes the guest event word at the normal time.
+    node->wait_fence = producer;
+    node->event = NULL;
+    if (++*forwarded <= 8 || *forwarded % 2400 == 0)
+        LOG("[queue-signal] forwarded=%u joined=%u frame=%llu queue=%llu node=%u fence=%llu mode=%s",
+            *forwarded, joined, (unsigned long long)job->frame, (unsigned long long)queue->serial,
+            node->ordinal, (unsigned long long)producer,
+            policy == NQ_FORWARD_IDLE ? "idle" : policy == NQ_FORWARD_REFLECTION ? "reflection" : "ready");
+}
+
 static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
     if(!s->fenced) return 0; *fence=s->fence; return 1;
@@ -274,42 +307,62 @@ static void nq_cost_end(nq_cost c) {
     atomic_fetch_add(&g_sub_instr,ins-c.instr); atomic_fetch_add(&g_cum_sub_instr,ins-c.instr);
     atomic_fetch_add(&g_cum_sub_cyc,cyc-c.cycles); atomic_fetch_add(&g_cum_sub_sys_ns,thr_sys_ns()-c.sys);
 }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static pthread_t nq_thread;
+static int nq_running, nq_stop, nq_done;
+#endif
 static void *nq_worker(void *unused) {
     (void)unused; pthread_setname_np("NVN queue replay");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE,0);
+    // The asynchronous replay worker has its own CPU budget. Sample it outside
+    // both locks, once per presented frame, as in upstream nvn_queue.inc.
+    const char *frame_rt = getenv("DM_RT_FRAME");
+    const bool declare_replay = oot_queue_on() && (!frame_rt || strcmp(frame_rt, "0"));
+    nvn_rt rt = {0};
+    uint64_t declared_period = 0;
     uint64_t frame=UINT64_MAX, option_frame=UINT64_MAX;
-    bool forward_signals = false;
+    nq_forward_policy forward_signals = NQ_FORWARD_OFF;
     unsigned forwarded = 0, joined = 0;
     for(;;) {
         pthread_mutex_lock(&nq_mu); nq_queue *q=NULL; nq_node *n=NULL; nq_job *j=NULL;
         for(;;) {
         scan_again:;
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+            // No guest submitter remains. Finish the active replay before
+            // acknowledging shutdown, even if a queue waits on a guest event.
+            if (nq_stop) {
+                nq_done = 1;
+                pthread_cond_broadcast(&nq_cv);
+                pthread_mutex_unlock(&nq_mu);
+                return NULL;
+            }
+#endif
             int mapped_event_wait=0, acquire_wait=0;
+            nq_queue *idle_queue = NULL;
+            uint64_t idle_producer = 0;
             for(q=nq_queues;q;q=q->next) {
                 j=q->first; if(!j) continue; n=j->first;
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if (j->frame != option_frame) {
                     option_frame = j->frame;
-                    forward_signals = nq_snapshot_option("DM_NVN_OOT_FORWARD_QUEUE_SIGNALS");
+                    forward_signals = nq_event_forward_policy();
                 }
                 if (n->kind == NQ_EVENT && n->event) {
                     const nq_event_write *write = nq_event_find(n->event);
                     const uint64_t predecessor = write ? write->fence : 0;
                     if (!n->waiting) n->event_predecessor = predecessor;
                     const bool pending = predecessor > mtl_completed_fence();
-                    if (forward_signals && pending && write->exact &&
+                    if (forward_signals != NQ_FORWARD_OFF && pending && write->exact &&
                         predecessor >= n->event_predecessor && nq_predicate(write->value, n->mode, n->value)) {
-                        // As with a committed NQ_SYNC, encoding after the writer
-                        // on the same Metal queue orders the GPU consumer.
-                        // The guest word is still published by GPU completion.
-                        n->wait_fence = predecessor;
-                        n->event = NULL;
-                        if (++forwarded <= 8 || forwarded % 2400 == 0)
-                            LOG("[queue-signal] forwarded=%u joined=%u frame=%llu fence=%llu",
-                                forwarded, joined, (unsigned long long)j->frame,
-                                (unsigned long long)predecessor);
-                    } else if (pending || !nq_predicate(
+                        if (forward_signals == NQ_FORWARD_READY ||
+                            (forward_signals == NQ_FORWARD_REFLECTION && write->reflection)) {
+                            nq_forward_event(n, predecessor, q, j, forward_signals, &forwarded, joined);
+                            break;
+                        }
+                        if (forward_signals == NQ_FORWARD_IDLE && !idle_queue) { idle_queue = q; idle_producer = predecessor; }
+                    }
+                    if (pending || !nq_predicate(
                             atomic_load_explicit((_Atomic uint32_t *)n->event, memory_order_acquire),
                             n->mode, n->value)) {
                         n->waiting = 1;
@@ -325,6 +378,15 @@ static void *nq_worker(void *unused) {
                 break;
             }
             if(q) break;
+            if (idle_queue) {
+                // Give already runnable queues their normal round-robin order.
+                // Only bypass a completion wait when replay would otherwise sleep.
+                q = idle_queue;
+                j = q->first;
+                n = j->first;
+                nq_forward_event(n, idle_producer, q, j, NQ_FORWARD_IDLE, &forwarded, joined);
+                break;
+            }
             // NVN events can also be changed by plain stores through mapped pool memory.
             // A bounded notification poll only while such a word is awaited complements API/callback wakes.
             uint64_t sleep_start = acquire_wait ? now_ns() : 0;
@@ -341,9 +403,13 @@ static void *nq_worker(void *unused) {
         const bool probe = j->probe_start != 0;
         const bool slow = j->slow_mode != 0;
         const bool capture = probe || slow;
-        const bool operations = j->slow_mode == 3 && n->kind == NQ_COMMANDS && q->serial == 1 && (n->ordinal == 20 || n->ordinal == 22);
-        const bool detailed = probe || operations || (slow && j->slow_mode == 2 && n->kind == NQ_COMMANDS &&
-            (n->length >= 128 * 1024 || (q->serial == 1 && (n->ordinal == 2 || n->ordinal == 22))));
+        // The village changes its logical queue layout as the camera moves.
+        // Small submissions can also be expensive when they contain calls.
+        const bool scene_commands = n->kind == NQ_COMMANDS && q->serial == 1 &&
+            (n->length >= 64 * 1024 || n->ordinal == 3 || n->ordinal == 20 || n->ordinal == 22);
+        const bool operations = j->slow_mode == 3 && scene_commands;
+        const bool detailed = probe || operations || (j->slow_mode == 2 && n->kind == NQ_COMMANDS &&
+            (scene_commands || n->length >= 128 * 1024 || (q->serial == 1 && n->ordinal == 2)));
         const uint64_t ready_ns = trace || capture ? now_ns() : 0;
         const nq_trace_id id = j->receipt->producer;
         const uint64_t dependency = !capture ? 0 :
@@ -358,6 +424,20 @@ static void *nq_worker(void *unused) {
         pthread_mutex_unlock(&nq_mu);
         uint64_t fence=0, present=0;
         if(n->kind==NQ_COMMANDS || n->kind==NQ_PRESENT) {
+            if (declare_replay) {
+                uint64_t f = dm_nvn_frame_count();
+                if (f != rt.frame) {
+                    uint64_t period = atomic_load_explicit(&g_oot_replay_period_ns, memory_order_relaxed);
+                    if (period) {
+                        double ms = nvn_rt_sample(&rt, f, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), period / 1e6);
+                        if (!ms && declared_period && period != declared_period) ms = rt.comp_ms;
+                        if (ms > 0) {
+                            double applied = declare_frame_cpu("queue replay", period, (uint64_t)(ms * 1e6));
+                            if (applied) { rt.comp_ms = applied; declared_period = period; }
+                        }
+                    }
+                }
+            }
             dm_host_mutex_lock(&g_sub_mu);
             const uint64_t locked_ns = trace || capture ? now_ns() : 0;
             if (capture) {
@@ -379,6 +459,7 @@ static void *nq_worker(void *unused) {
                 uint64_t handle=(uintptr_t)n->bytes;
                 nvn_cap_submit(1,&handle);
                 mtl_oot_queue_replay_job(j->replay_serial);
+                mtl_oot_next_visibility_reset(n->next_visibility_reset);
                 mtl_sub_begin();
                 if (capture) begun_ns = now_ns();
                 nvn_ft_poll(); mtl_sub_index(&handle,1);
@@ -387,6 +468,7 @@ static void *nq_worker(void *unused) {
                 if (capture) executed_ns = now_ns();
                 fence=mtl_sub_commit(); mtl_oot_queue_seal();
                 mtl_oot_queue_replay_job(0);
+                mtl_oot_next_visibility_reset(false);
                 if (capture) submission = mtl_oot_queue_submission();
                 if (trace) mtl_oot_queue_timing(j->queued_ns, ready_ns, locked_ns, replay_ns, now_ns());
             } else {
@@ -438,9 +520,10 @@ static void *nq_worker(void *unused) {
         if (fence) {
             q->physical = fence;
             if (n->signal_count) {
-                nq_event_issued(&n->first_signal, fence);
+                const bool reflection = n->reflection_draws == NQ_REFLECTION_DRAWS;
+                nq_event_issued(&n->first_signal, fence, reflection);
                 for (unsigned i = 1; i < n->signal_count; ++i)
-                    nq_event_issued(&n->extra_signals[i - 1], fence);
+                    nq_event_issued(&n->extra_signals[i - 1], fence, reflection);
             }
             if (n->signal_count > 1) {
                 const unsigned before = joined;
@@ -459,7 +542,57 @@ static void *nq_worker(void *unused) {
     }
     return NULL;
 }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static void nq_start(void) {
+    if (pthread_create(&nq_thread, NULL, nq_worker, NULL)) die("NVN queue worker failed");
+    nq_running = 1;
+}
+static int nq_retire(uint64_t deadline) {
+    if (!nq_running) return 1;
+    pthread_mutex_lock(&nq_mu);
+    nq_stop = 1;
+    pthread_cond_broadcast(&nq_cv);
+    while (!nq_done) {
+        uint64_t now = now_ns();
+        if (now >= deadline) { pthread_mutex_unlock(&nq_mu); return 0; }
+        uint64_t left = deadline - now;
+        struct timespec ts = {left / NSEC_PER_SEC, left % NSEC_PER_SEC};
+        pthread_cond_timedwait_relative_np(&nq_cv, &nq_mu, &ts);
+    }
+    pthread_mutex_unlock(&nq_mu);
+    if (pthread_join(nq_thread, NULL)) return 0;
+    nq_running = 0;
+    return 1;
+}
+// Only after the last Metal callback. Pending event waits may refer to
+// guest memory and must not be replayed during teardown.
+void nq_release_stopped(void) {
+    while (nq_queues) {
+        nq_queue *q = nq_queues;
+        nq_queues = q->next;
+        while (q->first) {
+            nq_job *job = q->first;
+            q->first = job->next;
+            while (job->first) {
+                nq_node *n = job->first;
+                job->first = n->next;
+                if (n->receipt) nq_put(n->receipt);
+                free(n->extra_signals); free(n->bytes); free(n);
+            }
+            nq_put(job->receipt);
+            nq_job_free(job);
+        }
+        free(q);
+    }
+    while (nq_event_writes) {
+        nq_event_write *w = nq_event_writes;
+        nq_event_writes = w->next;
+        free(w);
+    }
+}
+#else
 static void nq_start(void) { pthread_t t; if(pthread_create(&t,NULL,nq_worker,NULL)) die("NVN queue worker failed"); pthread_detach(t); }
+#endif
 static nq_node *nq_append(nq_job *j,unsigned kind) { nq_node *n=calloc(1,sizeof *n); if(!n) die("queue continuation allocation failed"); n->kind=kind; n->ordinal=++j->nodes; if(j->last) j->last->next=n; else j->first=n; j->last=n; return n; }
 static void nq_bytes(nq_node *n,const void *bytes,size_t length) { if(n->length+length>n->capacity) { n->capacity=(n->length+length+4095)&~(size_t)4095; n->bytes=realloc(n->bytes,n->capacity); if(!n->bytes) die("queue commands allocation failed"); } memcpy(n->bytes+n->length,bytes,length); n->length+=length; }
 static void nq_end(nq_job *j) { if(j->last && j->last->kind==NQ_COMMANDS && !j->last->closed) { op_hdr end={OP_END,8}; nq_bytes(j->last,&end,8); j->last->closed=1; } }
@@ -484,6 +617,16 @@ static void nq_record_signal(nq_node *node, const uint8_t *bytes) {
     }
     ++node->signal_count;
 }
+static bool nq_reflection_target(const p_set_rt *target) {
+    const tex_t *color = target->color[0], *depth = target->depth;
+    return target->n == 1 && color && depth && color->d.target == NVN_TEXTURE_TARGET_CUBEMAP &&
+        color->d.format == NVN_FORMAT_R11G11B10F && color->d.width == 128 && color->d.height == 128 &&
+        depth->d.format == NVN_FORMAT_DEPTH32F && depth->d.width == 128 && depth->d.height == 128 &&
+        (!target->has_cview[0] || ((!target->cview[0].set_levels || !target->cview[0].base_level) &&
+                                  (!target->cview[0].set_format || target->cview[0].format == color->d.format))) &&
+        (!target->has_dview || ((!target->dview.set_levels || !target->dview.base_level) &&
+                                (!target->dview.set_format || target->dview.format == depth->d.format)));
+}
 static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
     if(depth>64) die("NVN command call nesting exceeds64");
     for(;;) {
@@ -499,6 +642,20 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
             nq_node *n=j->last; if(!n || n->kind!=NQ_COMMANDS || n->closed) n=nq_append(j,NQ_COMMANDS);
             size_t offset=n->length; nq_bytes(n,p,h.size);
             if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
+            // Long cube-face renders delayed the dependent queue by 6–8 ms.
+            // Use the immutable attachments to identify their recorded signals.
+            if (n->reflection_draws < NQ_REFLECTION_DRAWS) {
+                if (h.op == OP_SET_RT)
+                    n->reflection_target = h.size >= sizeof(op_hdr) + sizeof(p_set_rt) &&
+                        nq_reflection_target((const p_set_rt *)(n->bytes + offset + sizeof(op_hdr)));
+                else if (n->reflection_target && (h.op == OP_DRAW || h.op == OP_DRAW_IDX))
+                    ++n->reflection_draws;
+            }
+            if (!n->first_visibility_op && (h.op == OP_RESET_COUNTER || h.op == OP_REPORT_COUNTER)) {
+                uint64_t type;
+                memcpy(&type, a, sizeof type);
+                if (type == NVN_COUNTER_TYPE_SAMPLES_PASSED) n->first_visibility_op = h.op;
+            }
             if (h.op == OP_SIGNAL_EVENT) {
                 nq_record_signal(n, a);
                 // Signal records are completed with their ordered command
@@ -510,6 +667,16 @@ static void nq_flatten(nq_job *j,const uint8_t *p,unsigned depth) {
     }
 }
 static void nq_enqueue(nq_queue *q,nq_job *j) {
+    // An immutable continuation can prove whether the next sample-count
+    // operation on this queue is a reset. Other queues own separate counters.
+    nq_node *preceding = j->first;
+    for (const nq_node *next = j->first; next; next = next->next) {
+        if (!next->first_visibility_op) continue;
+        while (preceding != next) {
+            preceding->next_visibility_reset = next->first_visibility_op == OP_RESET_COUNTER;
+            preceding = preceding->next;
+        }
+    }
     static uint64_t next_probe, next_replay_serial;
     j->replay_serial = ++next_replay_serial;
     static uint64_t checked_slow_frame = UINT64_MAX;
@@ -531,7 +698,7 @@ static void nq_enqueue(nq_queue *q,nq_job *j) {
             node->receipt->slow_queued = j->receipt->slow_queued;
         }
     }
-    if (j->frame && j->frame % 240 <= 1 && nq_snapshot_option("DM_NVN_OOT_RECEIPT_TRACE")) {
+    if (j->frame && j->frame % OOT_TRACE_FRAME_INTERVAL <= 1 && nq_snapshot_option("DM_NVN_OOT_RECEIPT_TRACE")) {
         j->probe_start = now_ns();
         j->receipt->producer = (nq_trace_id){++next_probe, q->serial, j->frame, 0};
         for (nq_node *node = j->first; node; node = node->next) {

@@ -674,8 +674,9 @@ static int g_window_size;   // the state page's module declares WINDOW_SIZE: its
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
 static void install_fps_state(module_t *m) {
-    size_t need = m->fps_realtime ? 0xb0 : m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
-    if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    if (m->fps_realtime && need < 0xb0) need = 0xb0;
+    if ((m->fstep_variable || m->fps_realtime) && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     g_fps_has_realtime = m->fps_realtime;
@@ -1268,7 +1269,7 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
 #include "front.h"
 static const struct mach_header_64 *g_game_image = DM_HOST_IMAGE;
 int dm_set_game_image_header(const void *mh) {
-    const struct mach_header_64 *image = mh;
+    const struct mach_header_64 *image = mh ? mh : DM_HOST_IMAGE;
     if (!image || image->magic != MH_MAGIC_64 || image->cputype != CPU_TYPE_ARM64) return 0;
     g_game_image = image;
     return 1;

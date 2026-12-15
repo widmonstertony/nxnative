@@ -2,13 +2,16 @@
 """Link a TonTon independent engine with its own profile and shader ABI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import runpy
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +32,76 @@ OOT_MODULES = {
     'sdk': '1643a838814f9c10c696f930ed681e7f',
 }
 TABLE_SUFFIXES = ('fixups.tsv', 'gates.tsv', 'obs.tsv', 'cuts.tsv')
+
+
+def retained_ocarina_frame_ratio(engine, reference, work, fixups):
+    """Connect the retained v131072 ratio to the host's gameplay clock."""
+    sys.path[:0] = [str(REPO / 'dm/ios/tools'), str(engine / 'dm/tools')]
+    from build_game_framework import host_sections
+    from nso_asm import ADRP, B
+
+    fields = dict(line[2:].split('\t', 1) for line in fixups.splitlines() if line.startswith('# ') and '\t' in line)
+    site, cave = 0x6E6CC4, 0x5101800
+    sections = host_sections(reference)
+    text = sections.get(('__TEXT', '__dmmainimg'))
+    if text is None and fields.get('FRAME_STEP_120') == '1' and ('__TEXT', '__dmmainx0') in sections:
+        return reference, False
+    if text is None:
+        raise ValueError('Retained Ocarina is missing the expected frame-ratio text section')
+    offset, length = text
+    with reference.open('rb') as stream:
+        stream.seek(offset + site)
+        instruction, = struct.unpack('<I', stream.read(4))
+        if fields.get('FRAME_STEP_120') == '1' and instruction >> 26 == 5:
+            return reference, False
+        if fields.get('FPS_STATE_OFF') != '0x4ea4000' or length != 0x5104000:
+            raise ValueError('Retained Ocarina is missing its verified frame-step page or text layout')
+        state = int(fields['FPS_STATE_OFF'], 0)
+        patches = runpy.run_path(str(engine / 'dm/games' / OOT_TITLE / 'patches.py'))
+        ratio = patches['frame_ratio']
+
+        def assemble(elapsed):
+            words = [ADRP(16, cave, state)]
+            if elapsed:
+                words.extend(patches['frame_elapsed_read'])
+                words.append(ADRP(17, cave + 4 * len(words), state))
+                words.extend(patches['frame_elapsed_apply'])
+                words.append(B(cave + 4 * len(words), site + 4))
+            words.extend(ratio[:7])
+            words.append(ADRP(17, cave + 4 * len(words), state))
+            words.extend(ratio[7:14])
+            words.extend((B(cave + 4 * len(words), site + 4), ratio[14]))
+            words.append(B(cave + 4 * len(words), site + 4))
+            return struct.pack(f'<{len(words)}I', *words)
+
+        stub = assemble(elapsed=True)
+        stream.seek(offset + cave)
+        existing_stub = stream.read(len(stub))
+        branch = B(site, cave)
+        function_start = 0x6E6BE0
+        stream.seek(offset + function_start)
+        function = bytearray(stream.read(0x9B4))
+        div = site - function_start
+        struct.pack_into('<I', function, div, ratio[14])
+        if hashlib.sha256(function).hexdigest() != '085caa04d331da8f92dcbc78c0abeef974ba9d8c7667618b213aa5eafbb80474':
+            raise ValueError('Retained Ocarina frame-ratio function differs from the v131072 reference')
+        if instruction == branch and existing_stub == stub:
+            return reference, True
+        prior = assemble(elapsed=False)
+        original = instruction == ratio[14] and not any(existing_stub)
+        has_vsync_stub = instruction == branch and existing_stub == prior.ljust(len(stub), b'\0')
+        if not original and not has_vsync_stub:
+            raise ValueError('Retained Ocarina frame-ratio preimage differs from the v131072 reference')
+
+    patched = work / 'ocarina-frame-ratio-reference'
+    if subprocess.run(['/bin/cp', '-c', str(reference), str(patched)], capture_output=True).returncode:
+        shutil.copyfile(reference, patched)
+    with patched.open('r+b') as stream:
+        stream.seek(offset + site)
+        stream.write(struct.pack('<I', branch))
+        stream.seek(offset + cave)
+        stream.write(stub)
+    return patched, True
 
 
 def build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs=2, env=None,
@@ -58,8 +131,13 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
         return _build_framework(engine, patched, work, title, modules, minimum, name, display_version,
                                 jobs, env, package_version, classic_shelf, shader_chain)
     if (title != OOT_TITLE or package_version != OOT_BUILD or set(modules) != OOT_MODULES.keys()
-            or minimum == '26.0' or classic_shelf):
+            or minimum == '26.0'):
         raise ValueError('The retained Ocarina chain requires v131072 and the iOS 16.1/17 independent host')
+    # The 16.1 presenter has a joinable worker. The 17 display-link owner
+    # has a different lifecycle and must not advertise that capability.
+    if classic_shelf and minimum != '16.1':
+        raise ValueError('Ocarina library return requires the iOS 16.1 presenter')
+    classic_shelf = minimum == '16.1'
     fixups = {module: (patched / f'{module}.fixups.tsv').read_text() for module in modules}
     for module, build_id in OOT_MODULES.items():
         if f'# BUILD_ID\t{build_id}' not in fixups[module].splitlines():
@@ -75,6 +153,9 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
     # source tree so they can keep those includes and generated headers are local.
     with tempfile.TemporaryDirectory(prefix='oot16-source-', dir=work) as tmp:
         stage = Path(tmp)
+        elapsed_ocarina = False
+        if reference:
+            reference, elapsed_ocarina = retained_ocarina_frame_ratio(engine, reference, stage, fixups['main'])
         shutil.copytree(engine / 'dm', stage / 'dm', symlinks=True,
                         ignore=shutil.ignore_patterns('gen', 'build', '__pycache__', '.DS_Store'))
         nvn = stage / 'dm/gfx/nvn'
@@ -99,11 +180,13 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
         profile.write_text(''.join(rows))
         shutil.rmtree(nvn / 'oot16')
         return _build_framework(stage, patched, work, title, modules, minimum, name, display_version,
-                                jobs, env, package_version, classic_shelf, shader_chain, reference, fixups)
+                                jobs, env, package_version, classic_shelf, shader_chain, reference, fixups,
+                                elapsed_ocarina)
 
 
 def _build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs, env,
-                     package_version, classic_shelf, shader_chain, reference=None, fixups=None):
+                     package_version, classic_shelf, shader_chain, reference=None, fixups=None,
+                     elapsed_ocarina=False):
     nro = patched / 'nro.tsv'
     if nro.is_file() and any(line and not line.startswith(('#', 'refused\t')) for line in nro.read_text().splitlines()):
         raise ValueError('This version of the shared loader cannot validate additional NRO modules')
@@ -156,7 +239,7 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     srcs.append((glue, glue.name))
     cc = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', f'arm64-apple-ios{minimum}']
     cpu_flags = [] if renderer == 'metal4' else ['-mcpu=apple-a10']
-    common = [*cpu_flags, '-O2', '-fvisibility=hidden', '-std=gnu11',
+    common = [*cpu_flags, '-O2', '-fvisibility=hidden',
               *('-I' + d for d in flags('HEADER_SEARCH_PATHS')),
               *('-I' + str(d) for d in (srcdir, abi, host)), *flags('OTHER_CFLAGS'),
               *(f'-D{c}=TT_{title}_{c}' for c in sorted(classes)),
@@ -171,6 +254,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
 
     if chain == OOT_CHAIN:
         common += ['-DDM_OOT_LEGACY_RENDERER=1', f'-DDM_OOT_DYNAMIC_RAW_CHAIN="{chain[2:]}"']
+        if elapsed_ocarina:
+            common.append('-DDM_OOT_ELAPSED_GAMEPLAY=1')
 
     def call_logged(cmd, logfile):
         with logfile.open('w') as log:
@@ -181,7 +266,16 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     def compile_unit(item):
         source, base = item
         obj = build_dir / (base + '.o')
-        opts = ['-fobjc-arc', '-fblocks'] if source.suffix == '.m' else []
+        if source.suffix in ('.cpp', '.cc', '.cxx'):
+            opts = ['-std=c++17', '-stdlib=libc++']
+        elif source.suffix == '.mm':
+            opts = ['-std=c++17', '-stdlib=libc++', '-fobjc-arc', '-fblocks']
+        elif source.suffix == '.m':
+            opts = ['-std=gnu11', '-fobjc-arc', '-fblocks']
+        elif source.suffix == '.c':
+            opts = ['-std=gnu11']
+        else:
+            opts = []
         if base == 'dm_main.c':
             opts += ['-Dmain=dm_main']
         call_logged(cc + common + opts + ['-c', str(source), '-o', str(obj)], build_dir / (base + '.log'))
@@ -214,7 +308,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
                  *linkflags, *flags('DM_FRAMEWORKS'),
                  *[arg for f in ('UIKit', 'Foundation', 'AVFoundation', 'CoreMotion', 'CoreGraphics', 'CoreText',
                                  'QuartzCore', 'GameController', 'AudioToolbox', 'VideoToolbox', 'CoreMedia',
-                                 'CoreVideo', 'Metal', 'MetalKit', 'MetalFX') for arg in ('-framework', f)],
+                                 'CoreVideo', 'Metal', 'MetalKit', 'MetalFX',
+                                 'UserNotifications', 'Photos', 'ImageIO', 'UniformTypeIdentifiers') for arg in ('-framework', f)],
                  '-lz', '-lc++', '-o', str(executable)]
     call_logged(link, build_dir / 'link.log')
     subprocess.run([sys.executable, str(ios / 'tools/set_text_maxprot.py'), str(executable)],

@@ -336,11 +336,14 @@ void nvn_dirty_protect(const void *addr, size_t len) {
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 static bool dirty_span_modified(const range_t *range, uintptr_t first, uintptr_t last,
                                 uint64_t stamp) {
-    if (last - first < 4 || !atomic_load_explicit(&g_summary_enabled, memory_order_relaxed)) {
+    if (last - first < 4) {
         for (uintptr_t page = first; page <= last; ++page)
             if (atomic_load(&range->gen[page]) > stamp) return true;
         return false;
     }
+    // Every writer updates these bounds, including when the optional page
+    // journal is disabled. A reused slot can have a stale high bound, which
+    // only causes a scan of its current page generations.
     if (atomic_load_explicit(&range->newest, memory_order_acquire) <= stamp) return false;
     for (uintptr_t page = first; page <= last;) {
         const uintptr_t block = page >> DIRTY_BLOCK_SHIFT;

@@ -670,7 +670,7 @@ High-fanout (4+ functions) or multi-variant (3+ variants) exact-fingerprint patc
 - **`build` → `engine`**, rendering, gap, judgement: Use the implicit OpenGL ES 3 context for Storm 4 Scaleform. Scaleform parses the ES version string before querying the texture limit; keep desktop GL callers on their existing context
 
 - **1.1.0 `main`** `d3016fc0…`
-  - host [hle_gl_legacy.inc:2239](../../dm/gfx/gl/hle_gl_legacy.inc#L2239): build check
+  - host [hle_gl_legacy.inc:2282](../../dm/gfx/gl/hle_gl_legacy.inc#L2282): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

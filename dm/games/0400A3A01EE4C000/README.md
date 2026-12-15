@@ -1,6 +1,6 @@
 # Pokémon Pokopia (`0400A3A01EE4C000`)
 
-A Switch 2 game: update v655360 (the title screen says Ver. 2.0.1), SDK 20.5.25 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (WebM movies) and `sdk`. **Plays on the Mac**: the opening, the character choice and the first area's tutorial at about 60 fps, including 31 minutes of the user's playtest with no GPU error and no crash. A save from an earlier run loads and continues. No IPA has been built.
+A Switch 2 game: update v655360 (the title screen says Ver. 2.0.1), SDK 20.5.25 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (WebM movies) and `sdk`. **Plays on the Mac**: the opening, the character choice and the first area's tutorial at about 60 fps, including 31 minutes of the user's playtest with no GPU error and no crash. A save from an earlier run loads and continues. That checkpoint used the Mac app.
 
 ## What it needs
 
@@ -32,6 +32,13 @@ A Switch 2 game: update v655360 (the title screen says Ver. 2.0.1), SDK 20.5.25 
 ## Driving it on the Mac
 
 The first boot shows the language list: `A`, `LUp`, `A` picks English. The character choice takes `LLeft` before `A`. From a warm cache, `A A LLeft A A Plus` reaches walking in about 300 s. On later boots, `A` at the title screen a few times continues the save and reaches walking in about 110 s. The work folder has `run/boot.sh`, `run/hdrive.sh` (no window, timed control lines) and `run/spam.sh`. The packed app takes about a minute to reach the language list (14 s of it the prepare step on a second start), so the fixed times in `run/spam.sh` miss it: press the keys once the list shows.
+
+## M2 iPad gameplay (v327680)
+
+Gamebox 60.504 on iPadOS 16.1 reached the opening 3D Ditto tutorial from
+the existing installation. The title screen read 1.0.4. Movement and
+camera input worked, and the narrow-passage tutorial appeared at 60 fps.
+The installed game image matched the pre-update fingerprint.
 
 ## TonTon Air scene resolution cap (v327680)
 
@@ -248,6 +255,55 @@ The rewrite covers those generated stubs as well, preserving their scratch
 values below SP. On 60.140 the launch passed both CPU failures. Metal then
 aborted at a 3.42 GiB no-copy pool registration against its 1 GiB
 per-buffer limit, before the title screen.
+
+On A10X with iPadOS 17.7.11, Gamebox 60.172 reached the frame loop. The
+system ended DmIOS at its 3 GiB per-process memory limit. Metal also
+rejected compute shader `9b2f28c9920548aa_b` when lowering a SIMD ballot
+and reported an unmapped vertex stage. The boot did not reach gameplay.
+
+On the same A10X iPad with 60.175, forcing file-backed guest memory
+allowed the retained game to run through frame 10,200. The screen stayed
+on a black loading image with the Ditto icon. The log first rejected
+`9b2f28c9920548aa_b`, then repeatedly failed to compile
+`2118ab534fac88c6_b` (SIMD ballot) and `d0c17f1fff8e5db5_b` (internal
+compiler error). The test returned to the shelf and restored its settings.
+
+The installed `2118ab534fac88c6_b` uses a per-thread atomic add when the
+SIMD group targets different addresses. Its address is a common base
+plus four times the thread's local index, so two distinct lanes in its
+8×8 group cannot target the same address. A local iOS 16.1 candidate
+keeps the original per-thread path and argument layout. A second local
+candidate for the 1×1×1 `d0c17f1fff8e5db5_b` removes two texture fences
+before its terminal pair of writes, with all texture reads still before
+those writes. The divergent compaction in `9b2f28c9920548aa_b` is a
+separate path that can saturate a 510-entry output list.
+
+With the two candidates in a temporary A10X shader directory, 60.175
+exited on the first frame. A different compute shader,
+`636a5ea9fe701ca2_b`, failed private argument encoding for writable NVN
+storage slot 1 and triggered the [classic dispatch failure](../../../docs/reference/rendering.md#rejected-classic-compute-arguments-still-reached-dispatch).
+The local classic renderer binds resolved Tier 1 storage views without
+re-resolving their synthetic token. The archived classic host also builds
+the fix for Apple A10 and iOS 16.1 with the installed 60.175 guest
+sections, engine exports and shader chain preserved. The original token's
+retirement remains open.
+
+On the A10X iPad, 60.178 was installed with the original Pokopia ROMFS
+intact. The recovered host hit the older 3.42 GiB no-copy pool failure
+before reaching the GPU startup tested on 60.175. The follow-up build
+ports the demand-mapped logical pool windows from the classic renderer
+so that the 1 GiB per-buffer limit applies to each actual view. It
+retains the six signed guest sections and the original shader chain.
+The temporary settings were restored and the game library was reopened.
+
+60.179 passed logical pool registration on the A10X device. It then
+rejected the installed companion manifest because the restored host
+checked the build-default chain instead of the title's selected chain.
+60.180 checks the title's chain, passed that startup boundary and reached
+at least frame 900 with the two candidate shaders. The remaining
+`9b2f28c9920548aa_b` SIMD ballot failed to compile, and the GPU reported
+three address faults before the app returned to SpringBoard. Gameplay
+on the A10X remains open. The temporary shader settings were restored.
 
 ## Found on this game
 

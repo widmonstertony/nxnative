@@ -451,6 +451,7 @@ static void guest_file_bss_untrack(void *base) {
     pthread_mutex_unlock(&g_gf_bss_mu);
 }
 static void guest_file_init(void) {
+    atomic_store(&g_gf_stop, 0);
     if (!guest_file_decide()) return;
     int n = 0; size_t chunk = guest_file_chunk_for(g_reserve, &n);
     char why[1400]; struct statfs fs;
@@ -586,8 +587,12 @@ static void mem_init_once(void) {
     size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
     size_t padding = alignment ? alignment - pg : 0;
 #if TARGET_OS_IPHONE
+#if defined(DM_OOT_LEGACY_RENDERER)
+    int expand_stack = 0, expand_alias = 0;
+#else
     int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
     int expand_alias = ios_alias_expand_allowed(getenv("DM_ALIAS_SIZE"), DM_GAME_SYS_RESOURCE, base_alias);
+#endif
 #else
     int expand_stack = 0, expand_alias = 0;
 #endif
@@ -614,7 +619,12 @@ static void mem_init_once(void) {
     }
     if (padding) {
         // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
-        size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
+#if defined(DM_OOT_LEGACY_RENDERER)
+        size_t alias_alignment_offset = 0x10000000;   // retained guest's alias-first partition
+#else
+        size_t alias_alignment_offset = alias_offset;
+#endif
+        size_t before = -(uintptr_t)(g_as + alias_alignment_offset) & (alignment - 1);
         size_t after = padding - before;
         if ((before && munmap(g_as, before)) ||
             (after && munmap(g_as + before + g_reserve, after)))
@@ -631,15 +641,23 @@ static void mem_init_once(void) {
     //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
     //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
     // The alias and stack sizes come from the platform sizing above (or the game profile's mem_alias / mem_stack); the heap takes the rest of the profile's mem_reserve.
+#if defined(DM_OOT_LEGACY_RENDERER)
+    // Match the low alias and stack addresses used by the retained iPadOS build.
+    g_alias = g_as + 0x10000000; g_alias_cap = alias;
+    g_stack = g_alias + g_alias_cap; g_stack_cap = stack;
+    g_heap = g_stack + g_stack_cap;
+    g_heap_cap = g_reserve - (size_t)(g_heap - g_as);
+    if (g_heap_cap < 0x10000000) die("classic address-space partitions exhausted the heap");
+#else
     g_heap  = g_as + 0x10000000; g_heap_cap = heap_cap;
     g_stack = g_heap + g_heap_cap; g_stack_cap = stack;
     g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
+#endif
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
     if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
     // The watcher's dirty-page scan reads the guest layout and file-backed module .bss spans, and its sweep reads the alias bitmaps.
     if (dm_guest_file_active()) {
-        atomic_store(&g_gf_stop, 0);
         int rc = pthread_create(&g_gf_th, NULL, guest_file_thread, NULL);
         if (!rc) g_gf_th_on = 1;
         else LOG("[RED] [mem] guest file: no thread to watch it (error %d): no 10-s line, and nothing stops the game when its disk fills", rc);

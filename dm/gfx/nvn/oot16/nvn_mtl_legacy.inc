@@ -54,7 +54,7 @@ _Static_assert(C2_TEX + 8 * C2_TEX_SLOTS == C2_SEPTEX &&
                NVN_SEPTEX_SLOT0 + 128 == NTEX,
                "NVN driver handle tables");
 static int c0_ssbo_base(int stage) {
-    return stage == 0 ? 0x110 : stage == 1 ? 0x510 : stage == 2 ? 0x410 : stage == 5 ? 0x310 : stage == 3 ? 0x610 : stage == 4 ? 0x710 : -1;
+    return stage == 0 ? 0x110 : stage == 1 ? 0x510 : stage == 2 ? 0x410 : stage == 5 ? 0x310 : stage == 3 ? 0x670 : stage == 4 ? 0x770 : -1;
 }
 #include "nvn_hmap.h"
 #include "../../host/dm.h"
@@ -85,6 +85,67 @@ static _Atomic uint32_t g_prepare_total, g_prepare_done, g_prepare_failed, g_pre
 static pthread_mutex_t g_prepare_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_prepare_cv = PTHREAD_COND_INITIALIZER;
 static int g_prepare_active = 1;
+static int g_compile_stopping;
+static dispatch_group_t g_compile_tasks;
+// Metal command completion is not proof that all host callbacks have returned.
+// Track them before submission, including callbacks that consume guest pointers.
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+static dispatch_group_t classic_gpu_callbacks(void) {
+    static dispatch_once_t once;
+    static dispatch_group_t group;
+    dispatch_once(&once, ^{ group = dispatch_group_create(); });
+    return group;
+}
+typedef void (^classic_command_callback)(id<MTLCommandBuffer>);
+static classic_command_callback classic_track_command(classic_command_callback work) {
+    dispatch_group_t group = classic_gpu_callbacks();
+    dispatch_group_enter(group);
+    return ^(id<MTLCommandBuffer> buffer) {
+        work(buffer);
+        dispatch_group_leave(group);
+    };
+}
+#if !TARGET_OS_SIMULATOR
+typedef void (^classic_drawable_callback)(id<MTLDrawable>);
+static classic_drawable_callback classic_track_drawable(classic_drawable_callback work) {
+    dispatch_group_t group = classic_gpu_callbacks();
+    dispatch_group_enter(group);
+    return ^(id<MTLDrawable> drawable) {
+        work(drawable);
+        dispatch_group_leave(group);
+    };
+}
+#endif
+#else
+#define classic_track_command(...) (__VA_ARGS__)
+#define classic_track_drawable(...) (__VA_ARGS__)
+#endif
+
+static int classic_compile_async(dispatch_queue_t queue, dispatch_block_t work) {
+    pthread_mutex_lock(&g_prepare_mu);
+    int accepted = !g_compile_stopping;
+    if (accepted) {
+        if (!g_compile_tasks) g_compile_tasks = dispatch_group_create();
+        dispatch_group_async(g_compile_tasks, queue, work);
+    }
+    pthread_mutex_unlock(&g_prepare_mu);
+    return accepted;
+}
+// Call after the submit thread has stopped making synchronous renderer calls.
+// A timeout is a teardown failure: the host must keep this session allocated.
+int mtl_classic_compile_stop(uint64_t timeout_ns) {
+    pthread_mutex_lock(&g_prepare_mu);
+    g_compile_stopping = 1;
+    g_prepare_active = 1;
+    dispatch_group_t pending = g_compile_tasks;
+    pthread_cond_broadcast(&g_prepare_cv);
+    pthread_mutex_unlock(&g_prepare_mu);
+    if (pending && dispatch_group_wait(pending, dispatch_time(DISPATCH_TIME_NOW, (int64_t)MIN(timeout_ns, INT64_MAX)))) return 0;
+    pthread_mutex_lock(&g_prepare_mu);
+    g_compile_tasks = nil;
+    pthread_mutex_unlock(&g_prepare_mu);
+    return 1;
+}
 void mtl_prepare_active(int active) {
     pthread_mutex_lock(&g_prepare_mu); g_prepare_active = active;
     pthread_cond_broadcast(&g_prepare_cv); pthread_mutex_unlock(&g_prepare_mu);
@@ -92,7 +153,7 @@ void mtl_prepare_active(int active) {
 static void prepare_foreground_wait(void) {
     if (!atomic_load(&g_prepare_frontend)) return;
     pthread_mutex_lock(&g_prepare_mu);
-    while (!g_prepare_active) pthread_cond_wait(&g_prepare_cv, &g_prepare_mu);
+    while (!g_prepare_active && !g_compile_stopping) pthread_cond_wait(&g_prepare_cv, &g_prepare_mu);
     pthread_mutex_unlock(&g_prepare_mu);
 }
 void mtl_prepare_snapshot(nvn_prepare_status *out) {
@@ -123,7 +184,7 @@ static int g_oot_visibility_credit = -1;
 static uint64_t g_oot_visibility_fences[ALLOC_VIS_TRANSIENT];
 static int g_vbuf_cache = 1, g_buffer_offset_cache = 1;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_buffer_offset_calls;
-static id<MTLBuffer> g_present_uv[3];
+static id<MTLBuffer> g_present_uv[6];
 static NSString *g_shmap_path;
 static void pso_pend_harvest(void);
 int g_bloom_q = -1;   // Bloom 1/4 starting point (non-static: real-device same-process alternation sets it to 0 / 1 directly)
@@ -148,6 +209,10 @@ static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to th
 // Under g_pq_mu: claim the layer before attaching a display link, and keep each
 // classic frame protected from dequeue until its scheduled present call returns.
 static int g_link_owns_layer, g_classic_pending;
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static pthread_t g_classic_worker;
+static int g_classic_worker_started, g_classic_worker_stop, g_classic_worker_done;
+#endif
 int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
 static int g_present_latency = 1;
 static uint64_t g_pq_done;
@@ -172,6 +237,7 @@ static _Atomic uint64_t g_cut_committed_diag;    // Host segments committed so f
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t g_done;                         // Highest completed fence value (written by the completion callback)
+static _Atomic(uint32_t *) g_oot_mesh_scr;              // Shared mesh scratch header (DMSH_MESH_SCRATCH_DONE updated when g_done advances)
 static uint64_t g_arena_made;
 static int g_allocprof = -1; static uint64_t g_ap_bytes[64], g_ap_fn[8];
 #define AP_B uint64_t _ap0 = g_allocprof > 0 ? g_dev.currentAllocatedSize : 0
@@ -593,10 +659,12 @@ void mtl_init(void) {
     if (!g_q) MDIE("【红】Cannot create the iOS 17 command queue");
     g_alloc_n = 3;
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 6; i++) {
         g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("建立出图 UV 缓冲[%d] 失败", i);
         res_add(g_present_uv[i]);
+    }
+    for (int i = 0; i < 3; i++) {
         g_bloomq_const[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_bloomq_const[i]) MDIE("建立泛光 1/4 常量缓冲[%d] 失败", i);
         res_add(g_bloomq_const[i]);
@@ -682,17 +750,28 @@ void dm_oot_pool_addressed(const void *base, uint64_t length) {
     pthread_mutex_unlock(&g_mu);
 }
 typedef struct { uintptr_t lo, hi, base; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; } pc_ent;
-static __thread struct { uint64_t gen; unsigned n, next; pc_ent e[8]; } t_pc;
+enum { PC_HASH_SIZE = 64, PC_RING_SIZE = 16 };
+static __thread struct { uint64_t gen; pc_ent last; pc_ent h[PC_HASH_SIZE]; unsigned n, next; pc_ent e[PC_RING_SIZE]; } t_pc;
+static inline uint32_t pc_hash(uint64_t addr) { return (((uint32_t)(addr >> 20) * 2654435761u) >> 26) & (PC_HASH_SIZE - 1); }
 static inline const pc_ent *pc_get(uint64_t addr, uint64_t len) {
     if (t_pc.gen != atomic_load_explicit(&g_pool_gen, memory_order_acquire)) return NULL;
-    for (unsigned k = 0; k < t_pc.n; k++) { const pc_ent *c = &t_pc.e[k]; if (addr >= c->lo && addr + len <= c->hi) return c; }
+    const uint64_t end = addr + len;
+    if (addr >= t_pc.last.lo && end <= t_pc.last.hi) return &t_pc.last;
+    const pc_ent *hc = &t_pc.h[pc_hash(addr)];
+    if (addr >= hc->lo && end <= hc->hi) { t_pc.last = *hc; return hc; }
+    for (unsigned k = 0; k < t_pc.n; k++) {
+        const pc_ent *c = &t_pc.e[k];
+        if (addr >= c->lo && end <= c->hi) { t_pc.last = *c; t_pc.h[pc_hash(addr)] = *c; return c; }
+    }
     return NULL;
 }
-static void pc_put(int i) {   // caller holds g_mu, pool i is resident
+static void pc_put(int i, uint64_t addr) {   // caller holds g_mu, pool i is resident
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);
-    if (t_pc.gen != gen) { t_pc.gen = gen; t_pc.n = 0; t_pc.next = 0; }
-    pc_ent *c = &t_pc.e[t_pc.n < 8 ? t_pc.n++ : t_pc.next++ % 8];
-    *c = (pc_ent){g_pools[i].lo, g_pools[i].hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu};
+    if (t_pc.gen != gen) { memset(&t_pc, 0, sizeof t_pc); t_pc.gen = gen; }
+    const pc_ent ent = {g_pools[i].lo, g_pools[i].hi, g_pools[i].base, g_pools[i].buf, g_pools[i].gpu};
+    t_pc.last = ent;
+    t_pc.h[pc_hash(addr)] = ent;
+    t_pc.e[t_pc.n < PC_RING_SIZE ? t_pc.n++ : t_pc.next++ % PC_RING_SIZE] = ent;
 }
 static _Atomic uint64_t g_reg_gen = 1;   // Change generation of memory pool / texture / sampler registration: one of the invalidation conditions for argument buffer reuse
 static _Atomic uint64_t g_legacy_texture_registry_gen = 1;
@@ -813,7 +892,7 @@ static id<MTLBuffer> pool_wrap(const void *mem, uint64_t size, uintptr_t a, uint
     return buf;
 }
 
-enum { OOT_SHARED_POOL_MAX = 256u << 10 };
+enum { OOT_DEFERRED_POOL_MAX = 256u << 10, OOT_SHARED_BUFFER_MAX = 2u << 20 };
 
 static bool oot_shared_pool_buffers_on(void) {
     static _Atomic int mode;
@@ -831,7 +910,7 @@ static void pool_add(const void *mem, uint64_t size, bool ordinary) {
     if (!journal) legacy_registry_changed(false);
     uintptr_t pg = (uintptr_t)getpagesize(), lo = (uintptr_t)mem, hi = lo + size;
     uintptr_t a = lo & ~(pg - 1), b = (hi + pg - 1) & ~(pg - 1);
-    const bool defer = ordinary && size && b > a && b - a <= OOT_SHARED_POOL_MAX &&
+    const bool defer = ordinary && size && b > a && b - a <= OOT_DEFERRED_POOL_MAX &&
         oot_shared_pool_buffers_on();
     id<MTLBuffer> buf = defer ? nil : pool_wrap(mem, size, a, b, pg);
     pthread_mutex_lock(&g_mu);
@@ -941,7 +1020,7 @@ static void pool_require_buffer(int index) {
     for (int n = lo + 1; n < g_npool; ++n) {
         const pool_ent *next = &g_pools[g_pidx[n]];
         const uintptr_t next_end = (next->hi + mask) & ~mask;
-        if (next->buf || next->base > end || next_end - start > OOT_SHARED_POOL_MAX) break;
+        if (next->buf || next->base > end || next_end - start > OOT_SHARED_BUFFER_MAX) break;
         const uintptr_t joined_end = MAX(end, next_end);
         if (!vm_end) vm_end = pool_single_vm_end(start, joined_end);
         if (joined_end > vm_end) break;
@@ -985,7 +1064,7 @@ int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     int ok = 0;
     pthread_mutex_lock(&g_mu);
     int i = pool_find(addr, len);
-    if (i >= 0) { pool_res(i); pc_put(i); *buf = (__bridge void *)g_pools[i].buf; *off = addr - g_pools[i].base; ok = 1; }
+    if (i >= 0) { pool_res(i); pc_put(i, addr); *buf = (__bridge void *)g_pools[i].buf; *off = addr - g_pools[i].base; ok = 1; }
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
@@ -995,7 +1074,7 @@ int mtl_gpu_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off, uint64_
     int ok = 0;
     pthread_mutex_lock(&g_mu);
     int i = pool_find(addr, len);
-    if (i >= 0) { pool_res(i); pc_put(i); *buf = (__bridge void *)g_pools[i].buf; *off = addr - g_pools[i].base; *gpu = g_pools[i].gpu + *off; ok = 1; }
+    if (i >= 0) { pool_res(i); pc_put(i, addr); *buf = (__bridge void *)g_pools[i].buf; *off = addr - g_pools[i].base; *gpu = g_pools[i].gpu + *off; ok = 1; }
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
@@ -1217,12 +1296,23 @@ static void rc_override_note(const p_render_cond *rc, int would_skip, int known,
 // Metal: every render pass attaches a visibility result buffer; draws during counting use counting mode, with a new slot per pass (no reliance on accumulation across passes); a reset empties the 'slot table since the reset',
 // and a report hands the slot table together with its buffer (retained) to the completion callback to sum and write back; after a report a new slot is used, so later draws are not counted into the reported value.
 // (Previously always wrote 0: occlusion query = 'fully occluded', campfires / light sources got culled - the character select screen calls ResetCounter 21 times per frame)
-typedef struct { void *buf; uint32_t slot; } vis_slot;
+typedef struct { void *buf; uint32_t slot; int ring_slot; } vis_slot;
 typedef struct { uint64_t completed; int n; vis_slot s[]; } vis_list;
 #define VIS_SLOTS 8192
 // Share the allocator's fence. A segment cut keeps its allocator and slot
 // offsets until the logical submission's final command buffer completes.
 static id<MTLBuffer> g_vis_ring[ALLOC_MAX];
+// A report can hold visibility data written by an earlier in-flight submission.
+// Keep both kinds of leases independent of the allocator for image-atomic data.
+typedef struct {
+    id<MTLBuffer> buffer;
+    uint64_t write_fence, report_fence;
+} oot_visibility_lease;
+// The oldest counted draw can be one full flight window ahead of its
+// report, which can remain pending for another window.
+static oot_visibility_lease g_oot_visibility_ring[2 * ALLOC_FENCE_LIMIT];
+static int g_oot_visibility_ring_count;
+static int g_oot_visibility_ring_slot = -1;
 static id<MTLBuffer> g_vis; static uint32_t g_vis_n;   // This submission's visibility buffer and number of slots used
 static int g_vis_on, g_vis_counting, g_vis_cur = -1; static uint64_t g_vis_cur_pass;
 static vis_slot *g_vs; static int g_nvs, g_vscap;      // Slots since the last reset
@@ -1240,20 +1330,25 @@ static void vis_clear(void) {
     g_nvs = 0;
     g_vis_cur = -1;
 }
-static void vis_fold_completed(id<MTLBuffer> buffer) {
+static int vis_fold_slots(id<MTLBuffer> buffer, vis_slot *slots, int count, uint64_t *completed) {
     const uint64_t *samples = buffer.contents;
     const void *identity = (__bridge void *)buffer;
     int kept = 0;
-    for (int i = 0; i < g_nvs; i++) {
-        const vis_slot slot = g_vs[i];
+    for (int i = 0; i < count; ++i) {
+        const vis_slot slot = slots[i];
         if (slot.buf == identity) {
-            g_vis_completed_samples += samples[slot.slot];
+            *completed += samples[slot.slot];
             CFRelease(slot.buf);
         } else {
-            g_vs[kept++] = slot;
+            slots[kept++] = slot;
         }
     }
-    g_nvs = kept;
+    return kept;
+}
+static void oot_visibility_fold_inactive_queues(id<MTLBuffer> buffer);
+static void vis_fold_completed(id<MTLBuffer> buffer) {
+    g_nvs = vis_fold_slots(buffer, g_vs, g_nvs, &g_vis_completed_samples);
+    oot_visibility_fold_inactive_queues(buffer);
 }
 static uint64_t vis_snapshot_sum(const vis_list *list) {
     uint64_t sum = list->completed;
@@ -1267,8 +1362,23 @@ static uint64_t vis_snapshot_sum(const vis_list *list) {
 static vis_list *vis_snapshot(void) {
     vis_list *l = malloc(sizeof *l + g_nvs * sizeof(vis_slot));
     l->completed = g_vis_completed_samples;
-    l->n = g_nvs;
-    for (int i = 0; i < g_nvs; i++) { l->s[i] = g_vs[i]; CFRetain(g_vs[i].buf); }
+    l->n = 0;
+    const uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    const uint64_t report_fence = atomic_load_explicit(&g_fence, memory_order_relaxed) + 1;
+    for (int i = 0; i < g_nvs; i++) {
+        const vis_slot slot = g_vs[i];
+        if (slot.ring_slot >= 0) {
+            oot_visibility_lease *lease = &g_oot_visibility_ring[slot.ring_slot];
+            if (slot.ring_slot != g_oot_visibility_ring_slot && lease->write_fence <= done) {
+                id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)slot.buf;
+                l->completed += ((const uint64_t *)buffer.contents)[slot.slot];
+                continue;
+            }
+            lease->report_fence = report_fence;
+        }
+        l->s[l->n++] = slot;
+        CFRetain(slot.buf);
+    }
     return l;
 }
 // Target ranges of buffer writes (copies / inline uniform updates) already encoded in this submission but not yet executed on the GPU: reading these addresses on the CPU side at encode time yields old values (uv_proof avoids them when reading uniforms)
@@ -1381,11 +1491,22 @@ static bool g_oot_foliage_watch_active;
 @end
 static OotFoliageRawHistory *g_oot_foliage_raw_history;
 
+static bool oot_retained_material_default(void) {
+    return DM_GAME_PROGRAM_ID == UINT64_C(0x0400486024DEC000) &&
+        !strcmp(TONTON_SHADER_CHAIN, "70fa6008c58d");
+}
+
+static bool oot_material_option(const char *name) {
+    const char *value = getenv(name);
+    return value ? !strcmp(value, "1") : oot_retained_material_default();
+}
+
 static void oot_foliage_watch_reset(uint64_t generation) {
     const char *option = getenv("DM_NVN_OOT_FOLIAGE_RANGE_PROOF");
     const uint64_t sparse_generation = nvn_sparse_gen();
     const bool check_logs = option && !strcmp(option, "2");
-    g_oot_foliage_watch_active = option && (check_logs || !strcmp(option, "1")) &&
+    const bool enabled = option ? check_logs || !strcmp(option, "1") : oot_retained_material_default();
+    g_oot_foliage_watch_active = enabled &&
         !nvn_sparse_alias(0, UINT64_MAX) && sparse_generation == nvn_sparse_gen();
     g_oot_foliage_raw_history = g_oot_foliage_watch_active && check_logs ? [OotFoliageRawHistory new] : nil;
     if (!g_oot_foliage_watch_active || generation != g_oot_foliage_watch_pool ||
@@ -1425,8 +1546,7 @@ static void oot_foliage_watch_write(uint64_t address, uint64_t size,
 }
 
 static bool oot_foliage_bounds_on(void) {
-    const char *setting = getenv("DM_NVN_OOT_FOLIAGE_PRODUCER_BOUNDS");
-    return setting && !strcmp(setting, "1");
+    return oot_material_option("DM_NVN_OOT_FOLIAGE_PRODUCER_BOUNDS");
 }
 
 static void oot_material_queue_checkpoint(uint64_t frame) {
@@ -1649,10 +1769,10 @@ static void legacy_hold_descriptor_table(__unsafe_unretained id<MTLBuffer> buffe
             initWithKeyOptions:NSPointerFunctionsObjectPointerPersonality
                   valueOptions:NSPointerFunctionsStrongMemory capacity:16];
         NSMapTable<id<MTLBuffer>, NSArray *> *retained = g_pool_ref_tables;
-        [g_cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> completed) {
             (void)completed;
             [retained removeAllObjects];
-        }];
+        })];
         tables = retained;
     }
     if (![tables objectForKey:buffer])
@@ -1716,7 +1836,45 @@ static void log_function_errors(id<MTLCommandBuffer> cb, const char *kind, uint6
         MLOG("[RED] Shader validation %s fence=%llu encoder=%s function=%s source=%s:%lu:%lu detail=%s", kind, (unsigned long long)fence, (item.encoderLabel ?: @"-").UTF8String, (loc.functionName ?: item.function.name ?: @"-").UTF8String, (loc.URL.path ?: @"-").UTF8String, (unsigned long)loc.line, (unsigned long)loc.column, item.description.UTF8String);
     }
 }
+typedef struct {
+    uint64_t min_lo, max_hi;
+    uint64_t bloom[4];
+    bool has_zero;
+} oot_post_filter;
+static inline void oot_post_filter_reset(oot_post_filter *f) {
+    f->min_lo = UINT64_MAX; f->max_hi = 0;
+    f->bloom[0] = f->bloom[1] = f->bloom[2] = f->bloom[3] = 0;
+    f->has_zero = false;
+}
+static inline uint32_t oot_post_page_bit(uint64_t page) {
+    return (uint32_t)((page * UINT64_C(0x9e3779b97f4a7c15)) >> 56);
+}
+static inline void oot_post_filter_add(oot_post_filter *f, const post_op *op) {
+    const uint64_t start = op->kind == 1 ? (uintptr_t)op->val : op->addr;
+    const unsigned bytes = op->kind == 1 ? sizeof *op->val : 16;
+    if (!start || start > UINT64_MAX - bytes) { f->has_zero = true; return; }
+    const uint64_t end = start + bytes;
+    if (start < f->min_lo) f->min_lo = start;
+    if (end > f->max_hi) f->max_hi = end;
+    const uint64_t p0 = start >> 12, p1 = (end - 1) >> 12;
+    const uint32_t b0 = oot_post_page_bit(p0);
+    f->bloom[b0 >> 6] |= UINT64_C(1) << (b0 & 63);
+    if (p1 != p0) {
+        const uint32_t b1 = oot_post_page_bit(p1);
+        f->bloom[b1 >> 6] |= UINT64_C(1) << (b1 & 63);
+    }
+}
+static inline bool oot_post_filter_may_hit(const oot_post_filter *f, uint64_t address, uint64_t end) {
+    if (f->has_zero) return true;
+    if (end <= f->min_lo || address >= f->max_hi) return false;
+    if (address < end && (address >> 12) == ((end - 1) >> 12)) {
+        const uint32_t b = oot_post_page_bit(address >> 12);
+        if (!(f->bloom[b >> 6] & (UINT64_C(1) << (b & 63)))) return false;
+    }
+    return true;
+}
 static post_op *g_post; static int g_npost, g_postcap;
+static oot_post_filter g_post_filter = {UINT64_MAX, 0, {0, 0, 0, 0}, false};
 
 // The ordered GPU path can consume writes from other GPU encoders directly.
 // Only the host callbacks need a separate overlap check. Register their actual
@@ -1724,21 +1882,48 @@ static post_op *g_post; static int g_npost, g_postcap;
 typedef struct oot_host_post_batch {
     const post_op *ops;
     int count;
+    oot_post_filter filter;
     struct oot_host_post_batch *next;
 } oot_host_post_batch;
 static pthread_mutex_t g_oot_host_post_lock = PTHREAD_MUTEX_INITIALIZER;
 static oot_host_post_batch *g_oot_host_post_batches;
 static unsigned g_oot_host_post_unknown;
 static _Atomic unsigned g_oot_host_post_count;
+static _Atomic uint64_t g_oot_host_post_seq;
+static oot_post_filter g_oot_host_post_agg = {UINT64_MAX, 0, {0, 0, 0, 0}, false};
+
+static void oot_host_post_publish_agg_locked(void) {
+    oot_post_filter agg;
+    oot_post_filter_reset(&agg);
+    agg.has_zero = g_oot_host_post_unknown != 0;
+    for (const oot_host_post_batch *b = g_oot_host_post_batches; b; b = b->next) {
+        agg.has_zero |= b->filter.has_zero;
+        if (b->filter.min_lo < agg.min_lo) agg.min_lo = b->filter.min_lo;
+        if (b->filter.max_hi > agg.max_hi) agg.max_hi = b->filter.max_hi;
+        for (int k = 0; k < 4; ++k) agg.bloom[k] |= b->filter.bloom[k];
+    }
+    uint64_t seq = atomic_load_explicit(&g_oot_host_post_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_oot_host_post_seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    g_oot_host_post_agg = agg;
+    atomic_store_explicit(&g_oot_host_post_seq, seq + 2, memory_order_release);
+}
 
 static oot_host_post_batch *oot_host_post_queue(const post_op *ops, int count) {
     if (!count || DM_GAME_PROGRAM_ID != 0x0400486024DEC000ull) return NULL;
     oot_host_post_batch *entry = malloc(sizeof *entry);
+    if (entry) {
+        entry->ops = ops;
+        entry->count = count;
+        oot_post_filter_reset(&entry->filter);
+        for (int i = 0; i < count; ++i) oot_post_filter_add(&entry->filter, &ops[i]);
+    }
     pthread_mutex_lock(&g_oot_host_post_lock);
     if (entry) {
-        *entry = (oot_host_post_batch){ops, count, g_oot_host_post_batches};
+        entry->next = g_oot_host_post_batches;
         g_oot_host_post_batches = entry;
     } else ++g_oot_host_post_unknown;
+    oot_host_post_publish_agg_locked();
     atomic_fetch_add_explicit(&g_oot_host_post_count, 1, memory_order_release);
     pthread_mutex_unlock(&g_oot_host_post_lock);
     return entry;
@@ -1752,6 +1937,7 @@ static void oot_host_post_done(oot_host_post_batch *entry, int count) {
         while (*link != entry) link = &(*link)->next;
         *link = entry->next;
     } else --g_oot_host_post_unknown;
+    oot_host_post_publish_agg_locked();
     atomic_fetch_sub_explicit(&g_oot_host_post_count, 1, memory_order_release);
     pthread_mutex_unlock(&g_oot_host_post_lock);
     free(entry);
@@ -1797,14 +1983,24 @@ static bool oot_material_has_post_write(uint64_t address, unsigned size) {
     if (g_oot_material_exact_posts && g_oot_material_alias_free &&
         g_oot_material_checkpoint_sparse == nvn_sparse_gen()) {
         const uint64_t end = address + size;
-        if (oot_material_post_ops_overlap(g_post, g_npost, address, end)) return true;
+        if (g_npost && oot_post_filter_may_hit(&g_post_filter, address, end) &&
+            oot_material_post_ops_overlap(g_post, g_npost, address, end)) return true;
         if (!atomic_load_explicit(&g_oot_host_post_count, memory_order_acquire)) return false;
+        const uint64_t seq0 = atomic_load_explicit(&g_oot_host_post_seq, memory_order_acquire);
+        if (!(seq0 & 1)) {
+            const oot_post_filter agg = g_oot_host_post_agg;
+            atomic_thread_fence(memory_order_acquire);
+            if (atomic_load_explicit(&g_oot_host_post_seq, memory_order_relaxed) == seq0 &&
+                !oot_post_filter_may_hit(&agg, address, end))
+                return false;
+        }
         // The callback publishes its exact ranges when queued and keeps
         // them visible until every host-side write has finished.
         pthread_mutex_lock(&g_oot_host_post_lock);
         bool pending = g_oot_host_post_unknown != 0;
         for (const oot_host_post_batch *batch = g_oot_host_post_batches; batch && !pending; batch = batch->next)
-            pending = oot_material_post_ops_overlap(batch->ops, batch->count, address, end);
+            if (oot_post_filter_may_hit(&batch->filter, address, end))
+                pending = oot_material_post_ops_overlap(batch->ops, batch->count, address, end);
         pthread_mutex_unlock(&g_oot_host_post_lock);
         return pending;
     }
@@ -1814,7 +2010,8 @@ static bool oot_material_has_post_write(uint64_t address, unsigned size) {
         const gpu_write_range *write = &g_gpu_write[i];
         if (write->cpu_post && address < write->hi && write->lo < end) return true;
     }
-    return oot_material_post_ops_overlap(g_post, g_npost, address, end);
+    return g_npost && oot_post_filter_may_hit(&g_post_filter, address, end) &&
+        oot_material_post_ops_overlap(g_post, g_npost, address, end);
 }
 // One autorelease pool per submission: submissions run on a guest thread (long-lived, no run loop, never drains the implicit pool), so objects autoreleased in the Metal replay
 // (command buffers, encoders, pass descriptors, etc.) are never released unless put in a pool. Measured on the character select screen of a real iOS device: the host heap grows by about 47 objects per frame, 0.22 MiB/s.
@@ -1833,8 +2030,7 @@ static bool oot_material_completion_reads(void) {
     static bool enabled;
     const uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
     if (checked_frame != frame) {
-        const char *value = getenv("DM_NVN_OOT_MATERIAL_COMPLETION");
-        enabled = value && !strcmp(value, "1");
+        enabled = oot_material_option("DM_NVN_OOT_MATERIAL_COMPLETION");
         checked_frame = frame;
     }
     return enabled;
@@ -1941,8 +2137,14 @@ static bool legacy_take_allocator(bool wait) {
     return true;
 }
 
+static int oot_visibility_ring_slot(void) {
+    const int slot = g_oot_visibility_ring_slot;
+    return slot >= 0 && g_vis == g_oot_visibility_ring[slot].buffer ? slot : -1;
+}
+
 static bool legacy_ring_visibility(void) {
-    return g_alloc_cur >= 0 && g_vis == g_vis_ring[g_alloc_cur];
+    return oot_visibility_ring_slot() >= 0 ||
+        (g_alloc_cur >= 0 && g_vis == g_vis_ring[g_alloc_cur]);
 }
 
 static id<MTLBuffer> legacy_new_visibility_buffer(void) {
@@ -1952,7 +2154,26 @@ static id<MTLBuffer> legacy_new_visibility_buffer(void) {
     return buffer;
 }
 
+static id<MTLBuffer> oot_visibility_buffer(void) {
+    const uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    for (int i = 0; i < g_oot_visibility_ring_count; ++i) {
+        oot_visibility_lease *lease = &g_oot_visibility_ring[i];
+        if (lease->write_fence > done || lease->report_fence > done) continue;
+        vis_fold_completed(lease->buffer);
+        g_oot_visibility_ring_slot = i;
+        return lease->buffer;
+    }
+    id<MTLBuffer> buffer = legacy_new_visibility_buffer();
+    if (!buffer) MDIE("Could not allocate a visibility buffer");
+    if (g_oot_visibility_ring_count < (int)(sizeof g_oot_visibility_ring / sizeof *g_oot_visibility_ring)) {
+        g_oot_visibility_ring_slot = g_oot_visibility_ring_count++;
+        g_oot_visibility_ring[g_oot_visibility_ring_slot].buffer = buffer;
+    }
+    return buffer;
+}
+
 static id<MTLBuffer> legacy_visibility_buffer(void) {
+    if (g_oot_allocator_mode == 3) return oot_visibility_buffer();
     if (g_oot_allocator_mode == 2 && !legacy_take_allocator(false)) {
         const uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
         for (int i = 0; i < ALLOC_VIS_TRANSIENT; ++i) {
@@ -1970,7 +2191,7 @@ static id<MTLBuffer> legacy_visibility_buffer(void) {
     id<MTLBuffer> buffer = g_vis_ring[g_alloc_cur];
     if (buffer) {
         // A guest can read accumulated samples across submissions.
-        if (g_nvs) vis_fold_completed(buffer);
+        vis_fold_completed(buffer);
     } else {
         buffer = legacy_new_visibility_buffer();
         if (!buffer) MDIE("Could not allocate a visibility buffer");
@@ -1989,22 +2210,22 @@ void mtl_sub_begin(void) {
         checked_dirty_summary = summary_frame;
         const char *setting = getenv("DM_NVN_OOT_DIRTY_SUMMARY");
         nvn_dirty_summary_enable(setting && !strcmp(setting, "1"));
-        const char *material = getenv("DM_NVN_OOT_MATERIAL_JOB_READS");
-        g_oot_material_job_reads = material && !strcmp(material, "1");
-        const char *exact_posts = getenv("DM_NVN_OOT_MATERIAL_EXACT_POSTS");
-        g_oot_material_exact_posts = g_oot_material_job_reads && exact_posts && !strcmp(exact_posts, "1");
+        g_oot_material_job_reads = oot_material_option("DM_NVN_OOT_MATERIAL_JOB_READS");
+        g_oot_material_exact_posts = g_oot_material_job_reads && oot_material_option("DM_NVN_OOT_MATERIAL_EXACT_POSTS");
         const char *gpu_scope = getenv("DM_NVN_OOT_MATERIAL_GPU_SCOPE");
         g_oot_material_gpu_scope = g_oot_material_exact_posts && gpu_scope && !strcmp(gpu_scope, "1");
         const char *journal = getenv("DM_NVN_OOT_MATERIAL_WRITE_JOURNAL");
-        const int mode = g_oot_material_exact_posts && journal && journal[0] >= '1' &&
-            journal[0] <= '7' && !journal[1] ? journal[0] - '0' : 0;
+        int mode = 0;
+        if (g_oot_material_exact_posts) {
+            if (!journal && oot_retained_material_default()) mode = 4;
+            else if (journal && journal[0] >= '1' && journal[0] <= '7' && !journal[1]) mode = journal[0] - '0';
+        }
         g_oot_track_resolved_writes = (mode & 1) != 0;
         g_oot_large_write_journal = (mode & 2) != 0;
         g_oot_want_write_index = (mode & 4) != 0;
         const char *report = getenv("DM_NVN_OOT_MATERIAL_READ_PROFILE");
         g_oot_material_read_profile = report && !strcmp(report, "1");
-        const char *shadow_words = getenv("DM_NVN_OOT_SHADOW_WORDS");
-        g_oot_shadow_word_proof = g_oot_material_exact_posts && shadow_words && !strcmp(shadow_words, "1");
+        g_oot_shadow_word_proof = g_oot_material_exact_posts && oot_material_option("DM_NVN_OOT_SHADOW_WORDS");
         if (summary_frame && summary_frame % 240 == 0) {
             if (g_oot_material_read_profile)
                 MLOG("Ocarina material proof through frame %llu: no-checkpoint=%u pending-uniform=%u pending-GPU=%u material-ready=%u shadow-ready=%u same-job=%u inline-uniform=%u deferred-uniform=%u blocked-deferred=%u blocked-post=%u",
@@ -2103,8 +2324,8 @@ void mtl_sub_begin(void) {
         const char *ring = getenv("DM_NVN_OOT_ALLOCATOR_RING");
         const char *mode = ocarina ? getenv("DM_NVN_OOT_LAZY_ALLOCATOR") : NULL;
         g_alloc_limit = ocarina && ring && !strcmp(ring, "12") ? ALLOC_MAX : ALLOC_DEFAULT;
-        g_oot_allocator_mode = mode && mode[0] && !mode[1] && (mode[0] == '1' || mode[0] == '2')
-            ? (unsigned)(mode[0] - '0') : 0;
+        g_oot_allocator_mode = ocarina && !mode ? 3 :
+            mode && mode[0] >= '0' && mode[0] <= '3' && !mode[1] ? (unsigned)(mode[0] - '0') : 0;
         limit_frame = frame;
     }
 
@@ -2129,8 +2350,9 @@ void mtl_sub_begin(void) {
     if (g_vis && !legacy_ring_visibility()) defer_obj_release(g_vis);
     g_alloc_cur = -1;
     g_oot_visibility_credit = -1;
+    g_oot_visibility_ring_slot = -1;
     if (!g_oot_allocator_mode) legacy_take_allocator(true);
-    g_npost = 0; g_vis = nil; g_vis_n = 0; g_vis_cur = -1; g_npend = 0; g_pend_over = 0;
+    g_npost = 0; oot_post_filter_reset(&g_post_filter); g_vis = nil; g_vis_n = 0; g_vis_cur = -1; g_npend = 0; g_pend_over = 0;
     zskip_clear(); g_zskip_count = 0;
     void pg_sub_begin_ext(uint64_t fence); pg_sub_begin_ext(g_fence + 1);
     void arena_begin(void); arena_begin();
@@ -2510,10 +2732,20 @@ static void legacy_use_resource_stages(id<MTLCommandEncoder> en, id<MTLResource>
             g_sample_heap_defer_blocked = true;
     }
     uint64_t requested = (uint32_t)usage | ((uint64_t)stages << 32), combined;
+    const int dedup = legacy_use_dedup_on();
+    const uintptr_t key = (uintptr_t)(__bridge void *)r;
+    const uint32_t pos = oot_usage_slot(&g_legacy_use, key, false);
+    if (dedup && pos != OOT_USAGE_UNKNOWN) {
+        const nvn_resource_usage_entry *item = &oot_page_usage[pos];
+        if (item->epoch == g_legacy_use.epoch && item->usage && !(item->usage & OOT_HEAP_READ_ONLY) &&
+            (item->usage & requested) == requested) {
+            g_legacy_use_skipped++;
+            return;
+        }
+    }
     requested |= oot_heap_explicit_access(r);
     int skip;
-    if (!oot_accumulate_usage(&g_legacy_use, oot_usage_slot(&g_legacy_use, (uintptr_t)(__bridge void *)r, false), (uintptr_t)(__bridge void *)r, requested,
-                                legacy_use_dedup_on(), &combined, &skip))
+    if (!oot_accumulate_usage(&g_legacy_use, pos, key, requested, dedup, &combined, &skip))
         MDIE("resource-usage union allocation failed; refusing an incomplete GPU declaration");
     if (skip) { g_legacy_use_skipped++; return; }
     usage = (uint32_t)combined;
@@ -2601,7 +2833,18 @@ static inline void enc_c_end(id e) { m4_end(e); }
 static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [e setComputePipelineState:p]; }
 static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { NSUInteger off; id<MTLBuffer> b = legacy_buffer_at(gpu, &off); if (gpu && !b) MDIE("【红】Unregistered compute argument address"); [e setBuffer:b offset:off atIndex:i]; }
 static inline void enc_c_dispatch(id e, MTLSize n, MTLSize t) { [e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
-static inline id enc_b_begin(id cb) { if (on_sub_thread()) oot_end_dispatch_batch(); id e = [cb blitCommandEncoder]; legacy_order_begin(e, 3, cb, false, false); return e; }
+static MTLBlitPassDescriptor *pg_blit_descriptor(void);
+static inline id<MTLBlitCommandEncoder> enc_b_begin(id<MTLCommandBuffer> cb) {
+    MTLBlitPassDescriptor *sampled = nil;
+    if (on_sub_thread()) {
+        oot_end_dispatch_batch();
+        if (cb == g_cb) sampled = pg_blit_descriptor();
+    }
+    id<MTLBlitCommandEncoder> encoder = sampled ? [cb blitCommandEncoderWithDescriptor:sampled]
+                                               : [cb blitCommandEncoder];
+    legacy_order_begin(encoder, 3, cb, false, false);
+    return encoder;
+}
 static inline void enc_b_end(id e) { m4_end(e); }
 static inline void enc_b_copy_buffer(id e, id<MTLBuffer> s, NSUInteger so, id<MTLBuffer> d, NSUInteger doff, NSUInteger n) {
     if (on_sub_thread() && g_rc_collect) oot_foliage_buffer_written(d, doff, n);
@@ -2766,6 +3009,7 @@ static void post(post_op o) {
     if (g_npost == g_postcap) { g_postcap = g_postcap ? g_postcap * 2 : 64; g_post = realloc(g_post, g_postcap * sizeof *g_post); }
     if (o.kind == 2 || o.kind == 3) oot_cut_vis_note(o.addr, (unsigned)g_npost);
     g_post[g_npost++] = o;
+    oot_post_filter_add(&g_post_filter, &o);
 }
 void mtl_sub_event(volatile uint32_t *val, uint32_t mode, uint32_t v) { post((post_op){1, val, mode, v, 0, 0, NULL}); }
 void mtl_sub_counter(uint64_t addr, uint32_t type) { post((post_op){2, NULL, 0, 0, addr, type, NULL}); }
@@ -2857,7 +3101,7 @@ static void gpu_tag_done(uint64_t f, double g0, double g1) {
     }
     atomic_fetch_sub(&g_gpu[k].pending, 1);
 }
-static void gpu_tag_f(id<MTLCommandBuffer> cb, uint64_t f) { gpu_tag_begin(f); [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { gpu_tag_done(f, c.GPUStartTime, c.GPUEndTime); }]; }
+static void gpu_tag_f(id<MTLCommandBuffer> cb, uint64_t f) { gpu_tag_begin(f); [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { gpu_tag_done(f, c.GPUStartTime, c.GPUEndTime); })]; }
 void gpu_tag(id<MTLCommandBuffer> cb) { gpu_tag_f(cb, atomic_load(&g_cur_frame)); }
 double mtl_gpu_ms(uint64_t f) {
     unsigned k = f % GRING;
@@ -2896,15 +3140,17 @@ static bool legacy_oot_queue_waits(void) {
 static MTLCommandBufferHandler pg_take_completion(id<MTLCommandBuffer> cb);
 static void oot_sample_command_commit(id<MTLCommandBuffer> command, const char *kind) {
     uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
-    if (!frame || frame % 240 || !oot_texture_read_heaps_on()) return;
+    if (!frame || frame % OOT_TRACE_FRAME_INTERVAL || !oot_texture_read_heaps_on()) return;
     uint64_t submission = g_sub_serial;
     double commit = CACurrentMediaTime();
-    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status == MTLCommandBufferStatusCompleted && done.GPUStartTime >= commit)
-            MLOG("[oot-commit] frame=%llu submission=%llu kind=%s cpu=%.6f gpu=%.6f end=%.6f",
-                 (unsigned long long)frame, (unsigned long long)submission, kind,
-                 commit, done.GPUStartTime, done.GPUEndTime);
-    }];
+    [command addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted) return;
+        // Empty and earlier-timestamped buffers still occupy a submission
+        // in the trace. Dropping them makes a gap in the log look like GPU idle.
+        MLOG("[oot-commit] frame=%llu submission=%llu kind=%s cpu=%.6f gpu=%.6f end=%.6f kernel=%.6f kernel_end=%.6f",
+             (unsigned long long)frame, (unsigned long long)submission, kind, commit,
+             done.GPUStartTime, done.GPUEndTime, done.kernelStartTime, done.kernelEndTime);
+    })];
 }
 uint64_t mtl_sub_commit(void) {
     defer_fallback();   // Deferred merged pass: at the end of the submission there are still P draws not replayed (the normal path never gets here)
@@ -2920,7 +3166,7 @@ uint64_t mtl_sub_commit(void) {
     NSArray<dispatch_block_t> *commit_blocks = [g_commit_blocks copy];
     __block NSArray<id<MTLSamplerState>> *sampler_refs = g_sub_samplers.allObjects;
 
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> f) { (void)f; for (dispatch_block_t block in commit_blocks) block(); sampler_refs = nil; }];
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> f) { (void)f; for (dispatch_block_t block in commit_blocks) block(); sampler_refs = nil; })];
     uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
     NSString *sample_notes = [g_sub_sample_notes copy];
@@ -2928,7 +3174,7 @@ uint64_t mtl_sub_commit(void) {
     const bool queued = legacy_oot_queue_waits();
     const uint64_t material_epoch = oot_material_commit_epoch();
     MTLCommandBufferHandler pass_counters = pg_take_completion(g_cb);
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> cb) {
         if (pass_counters) pass_counters(cb);
         // The diagnostic reads run in this callback before g_done advances,
         // so an arena cannot be legitimately recycled before the comparison.
@@ -2957,9 +3203,11 @@ uint64_t mtl_sub_commit(void) {
         free(ops);
         oot_material_complete_writes(cb, material_epoch);
         pthread_mutex_lock(&g_mu); if (fence > g_done) g_done = fence; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+        uint32_t *mscr = atomic_load_explicit(&g_oot_mesh_scr, memory_order_relaxed);
+        if (mscr) __atomic_store_n(mscr + DMSH_MESH_SCRATCH_DONE, (uint32_t)atomic_load_explicit(&g_done, memory_order_relaxed), __ATOMIC_RELAXED);
         if (queued) nvn_queue_gpu_progress();
         defer_drain();
-    }];
+    })];
     void arena_commit(uint64_t fence); arena_commit(fence);
     res_commit();
     [g_cb encodeSignalEvent:g_ev value:fence];
@@ -2972,10 +3220,13 @@ uint64_t mtl_sub_commit(void) {
     if (g_alloc_cur >= 0) g_alloc_fence[g_alloc_cur] = fence;
     if (g_oot_visibility_credit >= 0)
         g_oot_visibility_fences[g_oot_visibility_credit] = fence;
+    if (g_oot_visibility_ring_slot >= 0)
+        g_oot_visibility_ring[g_oot_visibility_ring_slot].write_fence = fence;
     if (gpu_f && gpu_f % 240 == 0 && DM_GAME_PROGRAM_ID == UINT64_C(0x0400486024DEC000))
-        MLOG("[allocator-lease] frame=%llu submission=%llu fence=%llu slot=%d transient=%d wait=%llu command=%llu",
+        MLOG("[allocator-lease] frame=%llu submission=%llu fence=%llu slot=%d transient=%d visibility=%d wait=%llu command=%llu",
              (unsigned long long)gpu_f, (unsigned long long)g_sub_serial, (unsigned long long)fence,
-             g_alloc_cur, g_oot_visibility_credit, (unsigned long long)g_oot_allocator_wait_ns,
+             g_alloc_cur, g_oot_visibility_credit, g_oot_visibility_ring_slot,
+             (unsigned long long)g_oot_allocator_wait_ns,
              (unsigned long long)g_oot_allocator_cb_ns);
     legacy_set_replay_command(nil);
     g_defer_cut_active = 0;
@@ -3044,8 +3295,8 @@ void mtl_drain(void) { pso_learning_drain_timeout(100); present_drop_for_suspend
 
 // ================= Render replay =================
 #include "../../host/front.h"
-static int g_red_once[128];
-#define RED_ONCE(k, ...) do { if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+static int g_red_once[183];   // Ocarina uses diagnostics 178 and 182.
+#define RED_ONCE(k, ...) do { _Static_assert((unsigned)(k) < sizeof(g_red_once) / sizeof(*g_red_once), "diagnostic id"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
 #define VB_SLOT(st) ((st) < 14 ? 16 + (st) : (st))
@@ -4008,7 +4259,7 @@ static void up_flush(void) {
     static int lost_at = -2; static uint64_t batch_n; if (lost_at == -2) { const char *e = getenv("DM_TEST_UP_LOST"); lost_at = e ? atoi(e) : -1; } int fake_lost = dsts.count && lost_at > 0 && (int)++batch_n == lost_at;
 
     atomic_fetch_add(&g_up_pending, 1);
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> f) {
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> f) {
         if (f.error) MLOG("【红】上传命令缓冲执行出错：%s", f.error.description.UTF8String);
         if (f.error || fake_lost) {
             os_unfair_lock_lock(&g_up_lost_lk); if (!g_up_lost) g_up_lost = [NSHashTable weakObjectsHashTable]; for (id d in dsts) [g_up_lost addObject:d]; int n = (int)g_up_lost.allObjects.count; atomic_store(&g_up_lost_n, n); os_unfair_lock_unlock(&g_up_lost_lk);
@@ -4032,7 +4283,7 @@ static void up_flush(void) {
         atomic_store(&g_up_alloc_busy[slot], 0);
         atomic_fetch_sub(&g_up_pending, 1);
         up_wake();
-    }];
+    })];
     res_commit();
     [cb commit];
     g_up_cb = nil;
@@ -4199,6 +4450,8 @@ static bool oot_sample_heap_member(id<MTLResource> resource) {
     return heap && objc_getAssociatedObject(heap, &oot_asset_heap_key);
 }
 
+static uint64_t g_oot_selected_heap_mask;
+static bool g_oot_selected_heap_mask_exact;
 static void oot_sample_heap_begin(id<MTLCommandEncoder> encoder, bool compute,
         NSArray<id<MTLHeap>> *needed, bool regular_only) {
     MTLRenderStages stages = compute ? 0 : MTLRenderStageFragment;
@@ -4207,6 +4460,8 @@ static void oot_sample_heap_begin(id<MTLCommandEncoder> encoder, bool compute,
     // plan owns its exact list. Subsequent plans on this encoder declare
     // any additional allocations explicitly, preserving earlier writes.
     NSMutableIndexSet *selected = needed || regular_only ? [NSMutableIndexSet indexSet] : nil;
+    uint64_t mask = 0;
+    bool mask_exact = true;
     if (!needed) pthread_mutex_lock(&g_asset_heap_lock);
     for (id<MTLHeap> heap in (needed ?: g_asset_heaps)) {
         if (regular_only && objc_getAssociatedObject(heap, &oot_bc4_heap_key)) continue;
@@ -4214,7 +4469,10 @@ static void oot_sample_heap_begin(id<MTLCommandEncoder> encoder, bool compute,
         else [(id<MTLRenderCommandEncoder>)encoder useHeap:heap stages:stages];
         if (selected) {
             NSNumber *identity = objc_getAssociatedObject(heap, &oot_asset_heap_key);
-            [selected addIndex:identity.unsignedIntValue];
+            const uint32_t hid = identity.unsignedIntValue;
+            [selected addIndex:hid];
+            if (hid < 64) mask |= UINT64_C(1) << hid;
+            else mask_exact = false;
         }
     }
     if (!needed) {
@@ -4222,6 +4480,8 @@ static void oot_sample_heap_begin(id<MTLCommandEncoder> encoder, bool compute,
         pthread_mutex_unlock(&g_asset_heap_lock);
     }
     g_oot_selected_heaps = selected;
+    g_oot_selected_heap_mask = mask;
+    g_oot_selected_heap_mask_exact = selected != nil && mask_exact;
     g_oot_first_heap_list = regular_only ? nil : needed;
     if (needed) {
         static unsigned reports;
@@ -4239,9 +4499,10 @@ static uint32_t oot_sample_heap_id(id<MTLTexture> texture) {
     return identity.unsignedIntValue;
 }
 
-static bool oot_encoder_has_heap(uint32_t heap_id) {
-    return heap_id && (g_oot_selected_heaps ? [g_oot_selected_heaps containsIndex:heap_id] :
-        heap_id <= g_encoder_heap_id);
+static inline bool oot_encoder_has_heap(uint32_t heap_id) {
+    if (!heap_id) return false;
+    if (g_oot_selected_heap_mask_exact) return heap_id < 64 && ((g_oot_selected_heap_mask >> heap_id) & 1u) != 0;
+    return g_oot_selected_heaps ? [g_oot_selected_heaps containsIndex:heap_id] : heap_id <= g_encoder_heap_id;
 }
 
 static bool oot_heap_covers_page(uint32_t last_heap, uint64_t epoch, uint64_t usage) {
@@ -5397,10 +5658,11 @@ static void pass_dims(MTLRenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w,
 }
 
 // ---------- DM_NVN_PASSGPU=<file>: per-pass GPU time (stage-boundary timestamp counters) ----------
-// Each render pass samples 4 points (vertex start/end, fragment start/end), a compute pass 2 points; resolved after the command buffer completes and accumulated by 'index of the pass within the frame'.
-// Each line: frame idx kind gpu_ms inc_ms w h fmt0 dfmt load draws t0_ns t1_ns (kind: R render / C compute; load: L load / C clear for each color attachment + depth)
+// A render pass samples vertex and fragment start/end; compute and replay blits sample encoder start/end.
+// Each line: frame idx kind gpu_ms inc_ms w h fmt0 dfmt load draws t0_ns t1_ns (kind: R render / C compute / B blit; load: L load / C clear for each color attachment + depth)
 // On TBDR passes overlap in the pipeline (the later pass's vertex stage is earlier than the end of the earlier pass's fragment stage): gpu_ms = this pass's start-to-end span (including queueing) and cannot be summed;
 // attribution uses the timeline increment inc_ms = t1 − max(t0, latest t1 of the passes completed so far); the sum of the increments of all passes = total time the GPU is busy (command buffers complete in submission order)
+enum pg_kind { PG_RENDER = 'R', PG_COMPUTE = 'C', PG_BLIT = 'B' };
 typedef struct { uint64_t frame, pass; int idx, kind, w, h, draws, slot; uint32_t cfmt0, dfmt; char load[12], compute_key[17]; uint64_t submission, wide_vertex_elements; unsigned segment, wide_vertex_draws; } pg_pass;   // pass: global pass number (same as the pass number in the DM_NVN_PASSDUMP lines, for joining the two records)
 #define PG_SLOTS 4096   // Counter sample buffer limit 32768 bytes = 4096 timestamps (measured from the error on this machine)
 #define PG_RING 8
@@ -5441,7 +5703,7 @@ static void pg_sub_begin(uint64_t fence) {
     g_pg_isolate = available && (!g_pg_passdump_only || passdump());
     const uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
     const char *sample = available && !g_pg_isolate && DM_GAME_PROGRAM_ID == UINT64_C(0x0400486024DEC000) &&
-        frame && !(frame % 240) ? getenv("DM_NVN_OOT_SAMPLE_PASS_TIMING") : NULL;
+        frame && !(frame % OOT_TRACE_FRAME_INTERVAL) ? getenv("DM_NVN_OOT_SAMPLE_PASS_TIMING") : NULL;
     // Sample the usual graph. Explicit pass dumps retain their former draw
     // isolation and unbatched dispatches for operation-level debugging.
     g_pg_capture = g_pg_isolate || (sample && !strcmp(sample, "1"));
@@ -5457,7 +5719,7 @@ static void pg_sub_begin(uint64_t fence) {
     [g_pg_prior[g_pg_b] waitUntilCompleted];
     g_pg_prior[g_pg_b] = nil;
 }
-static pg_pass *pg_new(int kind, int nslot) {
+static pg_pass *pg_new(enum pg_kind kind, int nslot) {
     if (!g_pg_capture || g_pg_used + nslot > PG_SLOTS) return NULL;
     uint64_t f = atomic_load(&g_cur_frame); if (f != g_pg_frame) { g_pg_frame = f; g_pg_idx = 0; }
     if (g_pg_np == g_pg_cap) {
@@ -5479,7 +5741,7 @@ static pg_pass *pg_new(int kind, int nslot) {
     return p;
 }
 static void pg_render(MTLRenderPassDescriptor *pd, NSUInteger nc) {
-    pg_pass *p = pg_new(0, 4); if (!p) return;
+    pg_pass *p = pg_new(PG_RENDER, 4); if (!p) return;
     p->pass = g_stat_pass + 1;  // rp_begin labels this pass after allocating the encoder.
     MTLRenderPassSampleBufferAttachmentDescriptor *a = pd.sampleBufferAttachments[0];
     a.sampleBuffer = g_pg_buf[g_pg_b];
@@ -5496,7 +5758,7 @@ static void pg_render(MTLRenderPassDescriptor *pd, NSUInteger nc) {
 }
 static MTLComputePassDescriptor *pg_attach_compute(MTLComputePassDescriptor *descriptor) {
     if (!g_pg_capture || descriptor.sampleBufferAttachments[0].sampleBuffer) return descriptor;
-    pg_pass *p = pg_new(1, 2);
+    pg_pass *p = pg_new(PG_COMPUTE, 2);
     if (!p) return descriptor;
     MTLComputePassDescriptor *sampled = descriptor ?: [MTLComputePassDescriptor computePassDescriptor];
     MTLComputePassSampleBufferAttachmentDescriptor *attachment = sampled.sampleBufferAttachments[0];
@@ -5505,6 +5767,17 @@ static MTLComputePassDescriptor *pg_attach_compute(MTLComputePassDescriptor *des
     attachment.endOfEncoderSampleIndex = p->slot + 1;
     p->draws = 0;
     return sampled;
+}
+static MTLBlitPassDescriptor *pg_blit_descriptor(void) {
+    pg_pass *p = pg_new(PG_BLIT, 2);
+    if (!p) return nil;
+    MTLBlitPassDescriptor *descriptor = [MTLBlitPassDescriptor blitPassDescriptor];
+    MTLBlitPassSampleBufferAttachmentDescriptor *attachment = descriptor.sampleBufferAttachments[0];
+    attachment.sampleBuffer = g_pg_buf[g_pg_b];
+    attachment.startOfEncoderSampleIndex = p->slot;
+    attachment.endOfEncoderSampleIndex = p->slot + 1;
+    p->draws = 0;
+    return descriptor;
 }
 static id<MTLComputeCommandEncoder> pg_compute_key(const char *key) {
     ser_gate();
@@ -5545,11 +5818,11 @@ static MTLCommandBufferHandler pg_take_completion(id<MTLCommandBuffer> cb) {
         for (int i = 0; i < n; i++) {
             const pg_pass *p = &ps[i]; uint64_t a, b;
             #define OK(x) ((x) != MTLCounterErrorValue && (x) != 0)
-            if (p->kind == 0) { a = OK(ts[p->slot].timestamp) ? ts[p->slot].timestamp : ts[p->slot + 2].timestamp; b = OK(ts[p->slot + 3].timestamp) ? ts[p->slot + 3].timestamp : ts[p->slot + 1].timestamp; }
+            if (p->kind == PG_RENDER) { a = OK(ts[p->slot].timestamp) ? ts[p->slot].timestamp : ts[p->slot + 2].timestamp; b = OK(ts[p->slot + 3].timestamp) ? ts[p->slot + 3].timestamp : ts[p->slot + 1].timestamp; }
             else { a = ts[p->slot].timestamp; b = ts[p->slot + 1].timestamp; }
             if (!OK(a) || !OK(b) || b < a) continue;
             double vertex_ms = 0, fragment_ms = 0;
-            if (!p->kind) {
+            if (p->kind == PG_RENDER) {
                 const uint64_t vs = ts[p->slot].timestamp, ve = ts[p->slot + 1].timestamp;
                 const uint64_t fs = ts[p->slot + 2].timestamp, fe = ts[p->slot + 3].timestamp;
                 if (OK(vs) && OK(ve) && ve >= vs) vertex_ms = (ve - vs) / 1e6;
@@ -5560,7 +5833,7 @@ static MTLCommandBufferHandler pg_take_completion(id<MTLCommandBuffer> cb) {
             double ms = (b - a) / 1e6;   // Timestamps are in ns, same as the CPU (measured 1:1 via sampleTimestamps on this machine)
             double inc = b > prev_end ? (b - (a > prev_end ? a : prev_end)) / 1e6 : 0;
             if (b > prev_end) prev_end = b;
-            fprintf(g_pg_f, "%llu\t%d\t%c\t%.4f\t%.4f\t%d\t%d\t%u\t%u\t%s\t%d\t%llu\t%llu\t%llu\t%s\t%llu\t%u\t%.4f\t%.4f\t%u\t%llu\n", (unsigned long long)p->frame, p->idx, p->kind ? 'C' : 'R', ms, inc,
+            fprintf(g_pg_f, "%llu\t%d\t%c\t%.4f\t%.4f\t%d\t%d\t%u\t%u\t%s\t%d\t%llu\t%llu\t%llu\t%s\t%llu\t%u\t%.4f\t%.4f\t%u\t%llu\n", (unsigned long long)p->frame, p->idx, p->kind, ms, inc,
                     p->w, p->h, p->cfmt0, p->dfmt, p->load, p->draws, (unsigned long long)a, (unsigned long long)b, (unsigned long long)p->pass, p->compute_key,
                     (unsigned long long)p->submission, p->segment, vertex_ms, fragment_ms,
                     p->wide_vertex_draws, (unsigned long long)p->wide_vertex_elements);
@@ -5683,8 +5956,14 @@ static BOOL g_oot_probe_storeable, g_oot_probe_force_store;
 static unsigned g_oot_scene_cut_draws;
 static uint64_t g_oot_scene_cut_start;
 static uint64_t g_draw_probe_pass = UINT64_MAX;
+static int rt_same(const p_set_rt *, const p_set_rt *);
+#include "nvn_oot_targets.h"
 static bool g_oot_scene_prefix_enabled;
-static void oot_scene_submit_prefix(void);
+static bool g_oot_scene_prefix_mesh;
+static bool g_oot_reflection_cut;
+static bool g_oot_cube_trace, g_oot_cube_trace_background;
+static uint64_t g_oot_cube_trace_start;
+static void oot_scene_submit_prefix(const char *boundary);
 
 static unsigned oot_scene_cut_interval(void) {
     if (DM_GAME_PROGRAM_ID != UINT64_C(0x0400486024DEC000)) return 0;
@@ -5694,7 +5973,7 @@ static unsigned oot_scene_cut_interval(void) {
     if (checked_frame != frame) {
         const char *value = getenv("DM_NVN_OOT_SCENE_CUT");
         const char *prefix = getenv("DM_NVN_OOT_SCENE_PREFIX");
-        g_oot_scene_prefix_enabled = prefix && !strcmp(prefix, "1");
+        g_oot_scene_prefix_enabled = !prefix || !strcmp(prefix, "1");
         interval = 0;
         if (value && (!strcmp(value, "64") || !strcmp(value, "96") || !strcmp(value, "128")))
             interval = (unsigned)atoi(value);
@@ -5745,7 +6024,7 @@ static void defer_fallback(void);
 // the encoder track and the GPU interval table carry this name directly, and shader_map.tsv maps it back to the shader; off by default (one string allocation per pass)
 static unsigned g_el_clear_triangles;
 static int g_el_w, g_el_h, g_el_draws; static char g_el_key[12], g_el_attachment[112];
-static int enc_label_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ENC_LABEL"); v = e ? atoi(e) : 1; } return v; }
+static int enc_label_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ENC_LABEL"); v = e ? atoi(e) : 0; } return v; }
 static void ghost_flush(void);
 static void za_atomic_sync_end(void);
 static void zero_image_sync_end(void);
@@ -6112,7 +6391,36 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
                    (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
     }
     if (natt && nload == natt) g_pass_full_rw++;
+    g_oot_cube_trace = false;
+    g_oot_reflection_cut = false;
     g_oot_scene_cut_draws = 0;
+    if (oot_raw_game() && !tbdr_on() && !clear_only && !diag_c0 && !bare &&
+        !g_enc_dual && !pd.stencilAttachment.texture && layer_count <= 1 && R.rt.n == 1 &&
+        R.rt.color[0] && R.rt.color[0]->d.target == NVN_TEXTURE_TARGET_CUBEMAP) {
+        MTLRenderPassColorAttachmentDescriptor *color = pd.colorAttachments[0];
+        MTLRenderPassDepthAttachmentDescriptor *depth = pd.depthAttachment;
+        id<MTLTexture> c = color.texture, d = depth.texture;
+        if (c.pixelFormat == MTLPixelFormatRG11B10Float &&
+            d.pixelFormat == MTLPixelFormatDepth32Float && c.width == 128 && c.height == 128 &&
+            d.width == 128 && d.height == 128 && color.level == 0 && depth.level == 0 &&
+            c.storageMode == MTLStorageModePrivate && d.storageMode == MTLStorageModePrivate &&
+            oot_probe_attachment_ok(color) && oot_probe_attachment_ok(depth)) {
+            if (g_pg_isolate) {
+                const char *trace = getenv("DM_NVN_OOT_CUBE_TRACE");
+                if (trace && !strcmp(trace, "1")) {
+                    g_oot_cube_trace = true;
+                    g_oot_cube_trace_background = false;
+                    g_oot_cube_trace_start = g_stat_draw;
+                }
+            } else if (depth.loadAction == MTLLoadActionLoad) {
+                // Long reflection faces otherwise reach the GPU only after
+                // the host has encoded all of their material bindings.
+                g_oot_reflection_cut = true;
+                g_oot_scene_cut_draws = 64;
+                g_oot_scene_cut_start = g_stat_draw;
+            }
+        }
+    }
     const unsigned scene_cut = oot_scene_cut_interval();
     if (scene_cut && !tbdr_on() && !clear_only && !diag_c0 && !bare &&
         !g_enc_dual && !pd.stencilAttachment.texture && layer_count <= 1 && R.rt.n == 1) {
@@ -6120,7 +6428,7 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
         MTLRenderPassDepthAttachmentDescriptor *depth = pd.depthAttachment;
         id<MTLTexture> c = color.texture, d = depth.texture;
         if (c.pixelFormat == MTLPixelFormatRG11B10Float && d.pixelFormat == MTLPixelFormatDepth32Float &&
-            c.width == 960 && c.height == 540 && d.width == c.width && d.height == c.height &&
+            oot_handheld_scene(c.width, c.height) && d.width == c.width && d.height == c.height &&
             c.textureType == MTLTextureType2D && d.textureType == MTLTextureType2D &&
             c.storageMode == MTLStorageModePrivate && d.storageMode == MTLStorageModePrivate &&
             color.level == 0 && depth.level == 0 && !color.slice && !depth.slice &&
@@ -6128,7 +6436,8 @@ static id<MTLRenderCommandEncoder> rp_begin_ex_(int clear_only) {
             oot_probe_attachment_ok(color) && oot_probe_attachment_ok(depth)) {
             g_oot_scene_cut_draws = scene_cut;
             g_oot_scene_cut_start = g_stat_draw;
-            if (g_oot_scene_prefix_enabled) oot_scene_submit_prefix();
+            if (g_oot_scene_prefix_enabled)
+                oot_scene_submit_prefix(g_oot_scene_prefix_mesh ? "village mesh" : NULL);
         }
     }
     g_oot_probe_storeable = NO;
@@ -6262,7 +6571,7 @@ static int clear_rect_zero(int i) {
 // ================= Shaders / descriptor pool / pipelines / draws =================
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 // ---------- Shader mapping table: Switch control section hash → PC metallib (produced by dm/gfx/tools/shader_map.py) ----------
-static NSMutableDictionary<NSString *, NSArray *> *g_shmap;
+static NSMutableDictionary<NSString *, NSString *> *g_shmap;
 static NSString *g_msl_dir;
 static NSString *exe_rel(const char *rel) {
     char buf[4096]; uint32_t n = sizeof buf;
@@ -6305,15 +6614,18 @@ static void shmap_load(void) {
 
 typedef struct {
     uint8_t argument, offsets;
-} oot_fragment_pool_argument;
+} oot_material_pool_argument;
 
 typedef struct {
     const char *key;
     __unsafe_unretained NSString *library, *reflection;
-    oot_fragment_pool_argument pools[2];
+    oot_material_pool_argument pools[2];
     uint8_t storage_register;  // zero denotes the retained storage-1 proof
     bool use_exact_residency;
-} oot_fragment_pool_proof;
+    bool select_material_rows;
+    __unsafe_unretained NSString *nonpoint_source;
+    bool zero_texture;
+} oot_material_pool_proof;
 
 @interface NvShader : NSObject { @public bool oot_heap_sample, oot_uniform_material, oot_shadow_texture_table, oot_cube_opaque, oot_foliage_writer_bounds; uint8_t oot_foliage_readonly_binding; id<MTLFunction> fn, tf_fn, fn_d, fn_u, geo_fn; uint16_t tf_stride[4]; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; uint8_t mesh_kind, mesh_notask, checked_mesh, light_trace, checked_fragment; uint16_t mesh_threads, mesh_payload; int compute_atomic,compute_atomic_aid,compute_atomic_reg; int stage, range_ro, afr, depth_out, has_dual, specialized, slice_variant, zero_image_variant, zero_image_aid, zero_image_reg, zero_image_format; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
     uint32_t tg_spill_bytes, bc4_image_slots;
@@ -6321,11 +6633,17 @@ typedef struct {
     uint16_t texture_prepare_bindings[24];
     uint16_t texture_prepare_count, raw_map_count, raw_log_count, raw_write_count;
     bool texture_prepare_scan_all;
-    const oot_fragment_pool_proof *oot_pool_proof;
+    const oot_material_pool_proof *oot_pool_proof;
+    int oot_pool_arg[2];
+    _Atomic bool oot_unverified_nonpoint_pool;
     uint8_t oot_pass_access;
     uint8_t oot_dense_handles;
     id oot_task_companion; BOOL oot_task_companion_checked;
     id<MTLFunction> nonpoint_fn; id<MTLLibrary> nonpoint_lib; NSError *nonpoint_error; int nonpoint_tried;
+    id<MTLFunction> fn_border, nonpoint_border_fn;
+    id<MTLLibrary> v2_lib, v2_bx_lib; NSString *v2_entry_u, *v2_bx_path;
+    NSMutableDictionary<NSNumber *, id<MTLFunction>> *v2_u_cache;
+    id<MTLFunction> mesh_obj; uint8_t mesh_native;
     id<MTLFunction> primitive_fn, primitive_u_fn; NSSet<NSString *> *primitive_pixels;
     id<MTLFunction> min_reduction_fn; id<MTLLibrary> min_reduction_lib; int min_reduction_tried, min_reduction_last, min_reduction_notes;
     int min_reduction_bound, min_reduction_sid, min_reduction_tid, min_reduction_pso_failed;
@@ -6461,11 +6779,47 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
     return lib_from_file_checked(path, err, nil, NULL);
 }
 
+// These variants only bound the search for a row of the host raw-address map.
+// They retain the original row validation and resource argument layout.
+static id<MTLLibrary> oot_raw_directory_library(NSString *path, id<MTLLibrary> stock) {
+    const char *option = getenv("DM_NVN_OOT_RAW_DIRECTORY");
+    if (!option || strcmp(option, "1") || !oot_raw_game() ||
+        strcmp(TONTON_SHADER_CHAIN, "70fa6008c58d")) return stock;
+    static const struct { const char *key, *original, *alternate; } programs[] = {
+        {"183428b7ad33a3e4_b", "00ac969891346cd35e55c26c62721beabad522c7590dde8ac9d2309ec395ec5f", "af5cd3e407632fa05096771cfc9ab78ac0d7e1391a5ee9748f217a515cb301bd"},
+        {"50d3050cfa7cded5_b", "6ca2c3942afb5a49f616f261e27c068622895fa301b6cc420094dcf4d0e794c3", "ff811ad404e0710ae7bb5e12d2f987158b8217f45e7ad80e48f80109c32be03f"},
+        {"65a079a285d693a0_bk", "9a9eae26dfdd4f3a69c024cf749e3cb1af0abdfe6bb6a58007dcac618ba0fc80", "a6e7fd04f24fae405e0212f4c8bfa40c40219ea16db0b1f377f41242ad690902"},
+        {"6b4b3e31a3a939de_b", "4a824ecc8898eb827a0d19b9917596c02eca133df43481e27ee109fec6a6761b", "303f5c86b148f176a723ff6eb805b6bb1c5282281c451727e7f52bc1ac542686"},
+        {"9e0fe6dcac81a741_b", "1735c689c6ccbe5ba5188f8234844b1098b31e10ce5de01b463e8eaf8fec041b", "e2d744b3421cc04598c449f84459233876d50b1e08bc060082644199b0ca6855"},
+        {"9e6b00b050e30801_b", "50570da2e870ecce94cfd1677de1cb971754bd8342b713275a885b396b3551fc", "498328dbadcb8dd37a450e824e59d2fda16e8a8b79f7807ffd7643e24a01a71c"},
+        {"b1f06157308e3b22_b", "b379bd89cdfa885a15ae914cd7304ea765bf310604a9758b5bc84430c3b021bf", "35f885aad117f0d9d48c3b9bfac47a3ef1e910b4f85977937e27f78fa9c81f91"},
+        {"d3bcaa28dad87c2b_b", "cb1ca4db7090293acdce5de1cdb652ab91c0694207976367f4d69ad30006656b", "2bc17364508810957ef46a4b8a8e78ac141b51dc58307c9c25f7c1f7668a379d"},
+        {"e2f938970dea2872_b", "0db63ece12275d289bd71f9df3c912c586a11759643880a72024314b984ee3d1", "0e5bfe76592ece4e24870528d41f0bda3ff957ce4c05a808e33eec414fc15457"},
+        {"eb021183bf9b0092_bk", "b5e561a4cbbcff7deecd08c08a9942ba8930e89c68977aa3acbfb47dbce38099", "e4cda07f2079b6f35bb895f52465463f6dce53e5f5773ba9d22fa45355bf3e36"},
+    };
+    NSString *base = path.stringByDeletingPathExtension;
+    NSString *key = base.lastPathComponent;
+    for (size_t i = 0; i < sizeof programs / sizeof *programs; ++i) {
+        if (![key isEqualToString:@(programs[i].key)]) continue;
+        NSData *original = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        if (!original || ![@(programs[i].original) isEqual:nonpoint_digest(original)]) return stock;
+        NSString *companion = [base stringByAppendingString:@"_directory.metallib"];
+        bool verified = false;
+        id<MTLLibrary> alternate = lib_from_file_checked(companion, NULL, @(programs[i].alternate), &verified);
+        if (!verified || !alternate || ![stock.functionNames count] ||
+            ![[NSSet setWithArray:stock.functionNames] isEqualToSet:[NSSet setWithArray:alternate.functionNames]])
+            return stock;
+        MLOG("Ocarina raw address directory active for %s", programs[i].key);
+        return alternate;
+    }
+    return stock;
+}
+
 // The archived source for each exact library below uses sampling operations
 // on the dynamic fragment texture tables. An unfamiliar build uses explicit
 // declarations. Match the bytes being given to Metal before enabling the path.
-static NSString *oot_heap_sample_digest(NSString *key, int stage) {
-    if (stage != 1 || !oot_sample_heap_on() || strcmp(TONTON_SHADER_CHAIN, "70fa6008c58d"))
+static NSString *oot_heap_sample_digest(NSString *key, int stage, bool allow_overlay) {
+    if (stage != 1 || !oot_sample_heap_on() || (!allow_overlay && strcmp(TONTON_SHADER_CHAIN, "70fa6008c58d")))
         return nil;
     static const struct { const char *key, *digest; } known[] = {
         { "01fb30494148820b_b", "e2f076ee140425711cee63bfb4a690dd3e83ebf4cfa5a109505b143e47413382" },
@@ -6580,7 +6934,7 @@ static NSDictionary *tonton_m2_oot_cas(NSString *key, int stage, NSString **libr
 }
 // Both entries in each program read the same material texture handles.
 // Require the program and the argument layout used to verify those reads.
-static NSString *oot_uniform_material_digest(NSString *key, NSData *reflection, int stage) {
+static NSString *oot_uniform_material_digest(NSString *key, NSData *reflection, int stage, bool allow_overlay) {
     if (stage != 1 || DM_GAME_PROGRAM_ID != 0x0400486024DEC000ull || !reflection) return nil;
     static const struct { __unsafe_unretained NSString *key, *reflection, *library; } shaders[] = {
         { @"0ea778b936ef88f5_b", @"15a43b725116b09af6e6619e812309763531bd3e947af4d5560f09b95ced8d54", @"b6bc9efa72dbd8e3679db6c3a42e7d92e07a0f5807bff4d4de8c494202b8bbe3" },
@@ -6617,35 +6971,39 @@ static NSString *oot_uniform_material_digest(NSString *key, NSData *reflection, 
         { @"e49b1d302b2d7664_b", @"081955398ea13dfedfba0c2e0c8586e8a4ec40a2fb2b562365164ac69dddcefd", @"2c66b0662a030304861ac46e72d18722949f61710a071d3f4a4440104d6c9b20" },
     };
     for (unsigned i = 0; i < sizeof shaders / sizeof *shaders; ++i)
-        if ([key isEqual:shaders[i].key] && [shaders[i].reflection isEqual:nonpoint_digest(reflection)])
+        if ([key isEqual:shaders[i].key] && (allow_overlay || [shaders[i].reflection isEqual:nonpoint_digest(reflection)]))
             return shaders[i].library;
     return nil;
 }
 
-static NSString *oot_shadow_texture_digest(NSString *key, NSData *reflection, int stage) {
+static NSString *oot_shadow_texture_digest(NSString *key, NSData *reflection, int stage, bool allow_overlay) {
     if (stage != 1 || DM_GAME_PROGRAM_ID != 0x0400486024DEC000ull || !reflection) return nil;
     // Each fragment reads every dynamic depth texture ID from word zero
     // of a 96-byte light record in storage binding 1.
     // This library's ordinary and compatible entry points read every
     // dynamic texture index from the first word of a 96-byte light row.
     if ([key isEqual:@"e463cac4c0d5cd27_b"] &&
-        [@"0966779a08e4605a4f89ca694a7554f6b61ac334dda07c55be41eeed21379dea" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"0966779a08e4605a4f89ca694a7554f6b61ac334dda07c55be41eeed21379dea" isEqual:nonpoint_digest(reflection)]))
         return @"24b518b3a849d2005fdd2bc632284b2502f0bf7a671e5613c665a34eb70cf2ba";
     if ([key isEqual:@"fa20be590aae1d99_b"] &&
-        [@"63f36c0ba95db53b237009da355e90147180de53e8c3fa8873405722ad83f118" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"63f36c0ba95db53b237009da355e90147180de53e8c3fa8873405722ad83f118" isEqual:nonpoint_digest(reflection)]))
         return @"448c5b9915a88a309b9ab5f5a6df0b92cac17fe0b84171b84ba7b4428b2ed7a4";
     if ([key isEqual:@"01fb30494148820b_b"] &&
-        [@"73408f20669e65a3b29a7700e9697cc5a0eae2e91473a34ebaaea60eb76247b6" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"73408f20669e65a3b29a7700e9697cc5a0eae2e91473a34ebaaea60eb76247b6" isEqual:nonpoint_digest(reflection)]))
         return @"e2f076ee140425711cee63bfb4a690dd3e83ebf4cfa5a109505b143e47413382";
     if ([key isEqual:@"74a006f0005b2f7a_b"] &&
-        [@"a76c5892856238e9cbd413e2f30b5de427eeb0b69bbf30c10d13643c066b169f" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"a76c5892856238e9cbd413e2f30b5de427eeb0b69bbf30c10d13643c066b169f" isEqual:nonpoint_digest(reflection)]))
         return @"7e06096524d814d85514af8eae20dd45c5cf6335527dfbb8411febf18685a677";
     if ([key isEqual:@"e2f868a2799ed178_b"] &&
-        [@"d1240cc814629b7fdfdcc641f34613f536e2eb13925f35814c3130650cad0a77" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"d1240cc814629b7fdfdcc641f34613f536e2eb13925f35814c3130650cad0a77" isEqual:nonpoint_digest(reflection)]))
         return @"b9639ee30400ac32077789b0d3c8b61f94ebef9f63a998946390ace1eafd9921";
     if ([key isEqual:@"f8c0632b903406a8_b"] &&
-        [@"713092e15a2163d9972e564c951768a0d3169978f75af83bd44936dc3d32162f" isEqual:nonpoint_digest(reflection)])
+        (allow_overlay || [@"713092e15a2163d9972e564c951768a0d3169978f75af83bd44936dc3d32162f" isEqual:nonpoint_digest(reflection)]))
         return @"3d7577e2d8e5e91eef638f2564d2c658b0e73439be174d1d2d308dc7c433dcc7";
+    if (allow_overlay && [key isEqual:@"cecf164164f89670_b"])
+        return @"overlay-shadow";
+    if (allow_overlay && [key isEqual:@"fa998d0ed212944a_b"])
+        return @"overlay-shadow";
     return nil;
 }
 
@@ -6714,44 +7072,91 @@ static NSString *oot_cube_opaque_digest(NSString *pc, int stage) {
 // uniforms 1:132/136 and 2:748. Include every branch of each address phi.
 // Mask bits 0/1 and 2/3 are words 4/6 for the corresponding handle.
 // Bits 4/5 are the explicit fallback words 4/6.
-static const oot_fragment_pool_proof *oot_fragment_pool_lookup(NSString *pc, NSData *reflection, int stage) {
-    if (stage != 1 || !oot_raw_game()) return NULL;
-    static const oot_fragment_pool_proof verified[] = {
+static const oot_material_pool_proof *oot_material_pool_lookup(NSString *pc, NSData *reflection, int stage, bool allow_overlay) {
+    if (!oot_raw_game()) return NULL;
+    if (stage == 0) {
+        // main0, main0_z and main0_gs use only words 4 and 6 from
+        // the vertex storage 1 row selected by uniform 1:136 and 2:748.
+        static const oot_material_pool_proof vertex[] = {
+            {"28e8373c40eb7337_b", @"cc8e3367d60e641abdb4481330a0bf35a090780e9fa907001c718f82c9f0cd7b", @"fb30a6bd3853b96712d8d12c5c915bab97e3791c4eebb8d4cb2c2b630f3b1653", {{6, 0x3c}}, 1, true, true,
+                @"798d2c1e7b5c7c56004c63f75f48cbd8d6eff5fd1c476b215265a710d2109e46"},
+            {"42909d4a4330e070_b", @"1b5d927f2095c36512da1019815374ada86dbaf4853c99231bfb3299407a7eed", @"fa338d5458e46c8829bf6d730f3205c7aa3e5311340cc342914669b0cc3efb7b", {{6, 0x3c}}, 1, true, true,
+                @"a997d8e2197f78c38c14f84638d8dfa4482b7d27a409a0158ff9e6fe116a666c"},
+            {"496d5d3ad387be51_b", @"46c7f22ee5237ff4681a00be9c8c6a7c734f1f2fdd4b64f7def5a09e4eeeb395", @"dae70d09a3b1f1460e44afb113d4958e54ea546c24445c7f245eec969db04c68", {{6, 0x3c}}, 1, true, true,
+                @"89beb8b07b119c62bbe9ab87a3c6b50c589ff752332982706c7422c02e8ace6e"},
+            {"a387970e249ebde1_b", @"6c714b306b50264fec1aca5002920498239f4ca26cdb772e5c90f195bdd6f4a2", @"f4ef6c8d16dbbcc4bd537485d1cd1179549f39bf607479334e26992f406d47d6", {{6, 0x3c}}, 1, true, true,
+                @"cac81ff66b2888c8f22dced7b8cec05b2bf49883a2f494ecba153ae765a52b66"},
+            {"c40f47ebcba38cce_b", @"2549a5520990017a7cdfead5be9d08a6804417ae13840130c7c46bbf1782132d", @"053e0857e4b8f542f50cb2c21d58f974b93f93aa216a29c7c37a46a609c0a174", {{6, 0x3c}}, 1, true, true,
+                @"9c6113e7e3aff8c868cf3e1b2f3056ddc8f38caac3524fe4c9e9895ac8beb5e0"},
+            {"d07754029e594dc0_b", @"a542cd661a5b3dae3c22526bd2914a5bb1dd2042ac50f42eaa5e83f8be2917ef", @"e342d5a2384ba95bbe622cf2d3ded4a584a940072370dec3936962204674c5a5", {{6, 0x3c}}, 1, true, true,
+                @"3f8abf6779181457b6e18067f1cde6d3ed078f0af800bbf75d1fbaff7c2c4ea2"},
+            {"44e3cf147916da7f_b", @"b9f76ec1a8639966c2036796b772646cff05e0f92bd3a29ad9b600874e1fc654", @"cdd7baa79281b4370acccc7f00f5103f359042eec5e99ef466d202e5c6df280d", {{6, 0x3c}}, 1, true, true,
+                @"661fd839e4417ea6f377bcc6759e98892d694aa3156fb89030a6a09f18a344a5"},
+            {"d13b90bdeeb8b4b3_b", @"5d1f82c749674382fbddf0aeff8e11a6aab4f7aaeb7c933d3202e8baf0af944f", @"a5b017f1356e7ffd1891c46649e84b9a7cb17c720159f61d4bbb7fc46af9c48d", {{6, 0x3c}}, 1, true, true,
+                @"556983518a223dc669db1199709f663482b01ee09a25daf439f88bd822c01525", .zero_texture = true},
+            {"dccc90caa186d792_b", nil, nil, {{7, 0x3c}}, 1, true, true, nil, .zero_texture = true},
+            {"a0ee5487921dd991_b", nil, nil, {{7, 0x3c}}, 1, true, true, nil, .zero_texture = true},
+        };
+        for (unsigned i = 0; i < sizeof vertex / sizeof *vertex; ++i)
+            if (!strcmp(pc.UTF8String, vertex[i].key))
+                return (allow_overlay || (vertex[i].reflection && [vertex[i].reflection isEqual:nonpoint_digest(reflection)])) ? &vertex[i] : NULL;
+        return NULL;
+    }
+    if (stage != 1) return NULL;
+    static const oot_material_pool_proof verified[] = {
+        {"4eab410ee68df73d_b", @"3fcd45e4db3cba2fa3e03148ff7f380ff7929273e805799acfdd692f7cd60171", @"8feba5a637a1ba931c786e02472deaad9979f47dd437256ccd2b076f71c3a4be", {{26, 0x11}, {24, 0x3c}}, 1, true, true},
+        {"5ea5395ea03140a5_b", @"84c579925cffd173e43a37910f3acdae6f04e6d8ce911ca99fbdc2552c6085b5", @"f50764a1f71afbd03e5ffc5bd5dc04b40630133b9caa6d46cf6806123b1a32de", {{33, 0x11}, {31, 0x3c}}, 3, true, true},
+        {"89b5b90d99c93d09_b", @"d5df82193c0af208a0942edbd6a599b91721020fc35361100d28c91aa0ca7e5a", @"0a3af5b9d4d02adb099ed9a6c0fe57502aa3762e46f2aad30bdc22528d40ee18", {{24, 0x11}, {22, 0x3c}}, 1, true, true},
+        {"90a0132cb7fb4a0f_b", @"7b5dd3e7b77a7e5d9d747d0daf81e50ea3adda92a44a491736d3715102183274", @"6a82195bae2d37cd62a11a7e29182ecce67cd582b4d3feb2b0b562a6643f36c7", {{35, 0x11}, {33, 0x3c}}, 3, true, true},
+        {"adf8e445d5025010_b", @"1875bf1c2ffe198d7d942d275ea87760ac0d784e5e1a67968acdab7f9b4fb7af", @"5b9cde0717d871d9d3c2480f1e294d202e39a7a6a2aec0fde85e07104388cccb", {{30, 0x11}, {28, 0x3c}}, 1, true, true},
+        {"bfce8840448447c7_b", @"7c754f8cb6b0d2231f9200f6ab3a2a66e6963bf5c2712b8df3afca8b3711f122", @"62f4f71ef5870b4e5a7042f81b906cd4bd15eaca87456316679b538317166846", {{37, 0x11}, {35, 0x3c}}, 3, true, true},
+        {"d2e3a471b2a33958_b", @"8fb9e23ca42ac1234cfdf19b312e589d510a3373f76ca5c3f439b98d6f1971d9", @"af5a721a4bf343d785bd5468cabd6d8e4940a99abd020d454cb5f269234282d5", {{34, 0x11}, {32, 0x3c}}, 1, true, true, .zero_texture = true},
         {"f5b8ae3386caee5d_b", @"9968ea36bb6b78edc2230e75e16926b39d1eb79eb77110013d98b16729b69931", @"6454a288bd24c595d814c201bb74627f37a95a6c25e534cc4cdb19e5918f8e11", {{35, 0x11}}, 3, true},
         {"06391f2e8fb464d4_b", @"a655a84114a9e691d562cde2694325f9dfea4eb6c09125c17c17f4fb7ec39fae", @"da871ed1b8e490e162ff146665a5c3de997e68902c541f62f4a2996e521d14e2", {{39, 0x11}}, 3, true},
         {"0e78a972eb6a45ef_b", @"ba7fd1fc2be7062faa60ae4601bd4c257af11979a833c91a0e30b76ccc4e0f48", @"7aeb3add4a8652180ea5783c41661c312de47f26b841b15f485add36004e7cea", {{30, 0x11}}, 1, true},
-        {"27a4ab655dce8200_b", @"8bd9820222eabebf2630c4f7850a9320d03f77c7998aa8d9a58ddeed99809cfa", @"20c50306e40e6347216f977eb9ea9197fd0500fd4112b842d1718d8fba922032", {{35, 0x11}, {37, 0x3c}}, 3, true},
+        {"27a4ab655dce8200_b", @"8bd9820222eabebf2630c4f7850a9320d03f77c7998aa8d9a58ddeed99809cfa", @"20c50306e40e6347216f977eb9ea9197fd0500fd4112b842d1718d8fba922032", {{35, 0x11}, {37, 0x3c}}, 3, true, true},
         // Profiled dense village programs declare about 6,000 textures per
         // encoder on the broad path. Their verified library and reflection
         // identify the only material words read by every supported entry.
+        {"25ca99897e07294a_b", @"855cdc0c0703dd4e7934e837f7bb61ac440e195cd4ad1e7eb9adc9e00db1ec8b", @"a8d8e20f12dd1ca224fd73610e9f14c7ff24080a044f5e31f6b348e6a560f80a", {{30, 0x11}}, 1, true, true},
+        {"381bc55f6af6defa_b", @"cc79bfb4c2e7c83d8f41171b3feb0e3dd8017c04668ec74a7c2539b45cc3ae26", @"8d8c8fc998ddcf88e86020d2a4fa362e4f41b0d1d74f6fbd70c461492f8bdc24", {{33, 0x11}, {35, 0x3c}}, 3, true, true},
         {"62841c7f67199896_b", @"2f258ce8210a1a602eecbcaca6e8f1031efee19065551889a82d39b2a83bd94c", @"d63f973b53beee19927e031b2853c52358283929d67dc02327ce1d77944525a1", {{35, 0x11}, {37, 0x3c}}, 3, true},
         {"d46980760138add4_b", @"f33c7f8d6eb99e2b7c24573e0397e4b100ede25c06df0914ca28a2da2420995a", @"28f9caa0234599b9926d31635ec92c669ba982fdf6a401761c289c2d91033eb6", {{33, 0x11}, {35, 0x3c}}, 3, true},
         {"7f846afab2207192_b", @"f42dd19e6ccbfbfe9834076cbdce489036358965e13fa66a5577be537f2b86f6", @"67b09f30cdd8ac632879e59b28153fe0d4f6ec96269e9b726006e4dfbfd827b8", {{34, 0x11}}, 1, true},
         {"9f36b8ee91e736c6_b", @"6f5de50d0a6cf92ad5b566744e2bb7271feac502800e45d4c323ebe095eb57e9", @"edd06000c117f5f39de87815bcdcb067f51f89217cbccea2d9335f62f69197c8", {{43, 0x11}, {45, 0x3c}}, 3, true},
+        // The treehouse view uses the same storage-3 rows in ordinary and
+        // integer-output raster entries, including the mesh raster fallback.
+        {"0762b69fe4e86282_b", @"98e90c780ed543a3672bec6943b47164d63def89bf2ece2f6e07fe4deb6aa9b8", @"5225065e22a71283ca1f4079f8bfe9c8bd2bcd0559e014d343953dccc5e42271", {{39, 0x11}, {41, 0x3c}}, 3, true, true, .zero_texture = true},
+        {"175468670d435fc6_b", @"0c21dc1622125c66ee4117f598fda74fc4eed43a944fceb6878d2c758f6fdcf5", @"70293b5afe09ccbcd5b13ad6417d4d7a07fdb3e5ea6dfecc6b278366d10f6239", {{39, 0x11}, {41, 0x3c}}, 3, true, true, .zero_texture = true},
+        {"489886478ebd2d3b_b", @"2c66b0662a030304861ac46e72d18722949f61710a071d3f4a4440104d6c9b20", @"e836d21ae6e94760f8d6eeb8ed511520265cd208978a3aee2d8052ef91b411b3", {{41, 0x11}, {43, 0x3c}}, 3, true, true, .zero_texture = true},
+        {"80af5c7eaad5601b_b", @"c36dbd7fe501df59f9af82fd8bc532cce0ddcb938d59fbaf8ea590f78ee75254", @"e818c64edbd7f9f623e0d46a4294f95cad4bc7ff3b6865c9ef0f70cb56985986", {{35, 0x11}}, 3, true, true, .zero_texture = true},
+        {"97d1ebad3ec71489_b", @"8bd9820222eabebf2630c4f7850a9320d03f77c7998aa8d9a58ddeed99809cfa", @"1ddba1961f70f233e0410d2c00464a28211e025b8f9c06c49a8aacef1811302d", {{35, 0x11}, {37, 0x3c}}, 3, true, true, .zero_texture = true},
+        {"e67fe25f6a518a17_b", @"f59141b9ea77ac3d24c39704cf8effcdec33552456c5b45aaaffc809d971644e", @"1f62be2a7ddd7afd05fc38da2597377a2c206ed8d438ccf459bb70cd8fd033aa", {{37, 0x11}}, 3, true, true, .zero_texture = true},
+        {"fb46ac21db7ab722_b", @"48a66bbca18773bf7cdc20567d68a4ff02bcb4db108db30fe713a3b0d9c5d1b2", @"17fbe5db87356e70ad8e576d2adf280c860da5e281f1b49371ab150b9c093f4a", {{33, 0x11}, {35, 0x3c}}, 3, true, true, .zero_texture = true},
         {"08787bca78625ace_b", @"7c66ae31c126a3a10bec84f43ec4c9c259355e0d288b0de87e4416f29add6090", @"6387ab7494b936a1e742284c18f0919e7f86d1a66c30f7cdb78a73088ba504ad", {{33, 0x11}, {35, 0x3c}}, 3},
-        {"09bdc3e13d9f2461_b", @"3fff723aeb9e73f3592472106c654931a32c5bfbf4461f81be8e4cc0d79f21f1", @"14ea6a922b5c21a184d98c1f49508b92318dfd43d44f490e1e6c38c732aae585", {{27, 0x11}, {29, 0x3c}}, 3},
+        {"09bdc3e13d9f2461_b", @"3fff723aeb9e73f3592472106c654931a32c5bfbf4461f81be8e4cc0d79f21f1", @"14ea6a922b5c21a184d98c1f49508b92318dfd43d44f490e1e6c38c732aae585", {{27, 0x11}, {29, 0x3c}}, 3, true, true},
         {"0ea778b936ef88f5_b", @"b6bc9efa72dbd8e3679db6c3a42e7d92e07a0f5807bff4d4de8c494202b8bbe3", @"15a43b725116b09af6e6619e812309763531bd3e947af4d5560f09b95ced8d54", {{33, 0x11}, {35, 0x3c}}, 3},
         {"1446f1dace440062_b", @"0f61e1bc3aef582a67fb0ebe192c1687ec1b3fcc36bd5477368600aed26f6d54", @"60c727f674230aab7f9be6a62f9b21950b157663a9360f3f66bfb238352ab147", {{35, 0x11}, {37, 0x3c}}, 3},
         {"185d371b6c9475b2_b", @"95981f3bf644c15c9bcb5829edfc7a1e897ae9a057dfffde898da7763db83be1", @"ed20c3ed67ed08eab17e82d0663c23a0a7d0c596b375d64941a662941410c535", {{31, 0x11}, {33, 0x3c}}, 3},
-        {"3f2e276c49aca699_b", @"ea14cfe8be202e1dcfc12d144b6db0ca86c79f76e3d489ab31beaecdc18594e2", @"b15b5f88c4b18ee046958beaa78f94f0893093b72d6661855a558dd47508edcf", {{31, 0x11}, {33, 0x3c}}, 3},
+        {"3f2e276c49aca699_b", @"ea14cfe8be202e1dcfc12d144b6db0ca86c79f76e3d489ab31beaecdc18594e2", @"b15b5f88c4b18ee046958beaa78f94f0893093b72d6661855a558dd47508edcf", {{31, 0x11}, {33, 0x3c}}, 3, true, true},
         {"98c750a8e0bd6403_b", @"407ad08b958c01bc1744b3eb267f5ff3f116389d22d200540c8143b37960ea72", @"abf409056198cbf7c868867d434295c88d5eca2605d72419ea507edaa7724b2b", {{35, 0x11}, {37, 0x3c}}, 3},
         {"9dcb6e8cf9685f40_b", @"4384b0b1f8d179a6629225f5ac0d408ea6170473c13fb7b0de0a4d9444fcb4a2", @"2dcdc01152a67d0f581fc4be3e562b334082ad83ca5e387cbc937a9b459513d6", {{41, 0x11}, {43, 0x3c}}, 3},
         {"a0b63553ce5ada4f_b", @"5de7e80a7124e4e5adf760a926fb0bba98c172ba300b88f9262033370fa7d7a9", @"df09454ca2476ebb3c3b7a99f988f7a1df77048a5f8eb5ad9f2ee4ba4a94aad6", {{31, 0x11}}, 3},
-        {"a1c546f8e6814bda_b", @"08c006d85faf5114711418832bdbdfde8a226e9c8e22676fa99857e33b6112e1", @"e168e0d0a3c278185bd02a52505871d9b8d844a51d4b23c8b226a186a4a06cd9", {{37, 0x11}, {39, 0x3c}}, 3},
-        {"b80b9104de0a3073_b", @"5393fcf563e4d021607fba862a9be51f08c95f7a5e3472aca4a347b167aa009c", @"fc5932bb69090d8ba939419c601b6ba04e1bfafc39010477b56dc4b7bdca816e", {{41, 0x11}}, 3},
+        {"a1c546f8e6814bda_b", @"08c006d85faf5114711418832bdbdfde8a226e9c8e22676fa99857e33b6112e1", @"e168e0d0a3c278185bd02a52505871d9b8d844a51d4b23c8b226a186a4a06cd9", {{37, 0x11}, {39, 0x3c}}, 3, true, true, .zero_texture = true},
+        {"b80b9104de0a3073_b", @"5393fcf563e4d021607fba862a9be51f08c95f7a5e3472aca4a347b167aa009c", @"fc5932bb69090d8ba939419c601b6ba04e1bfafc39010477b56dc4b7bdca816e", {{41, 0x11}}, 3, true, true, .zero_texture = true},
         {"dcbd3a48715040c6_b", @"a6c95f233463d5219b979ce9bacf218f849ed08aadd4bc0e4e19108d1777bfdc", @"8ed9b898797e231c5ca9d40357df14ff6e699cf3366f10b2d5417eed9b60b992", {{39, 0x11}, {41, 0x3c}}, 3},
         {"e24ce1faeaf61b11_b", @"834ed8ba93da212e7f41d79f2914f2a27b15996a1741e019cb21adec8a95c4d6", @"60492f128d9f70ddf3bc0b64aa49830fa113b4c39be82fc9db688bac04d93560", {{39, 0x11}, {41, 0x3c}}, 3},
         {"e49b1d302b2d7664_b", @"2c66b0662a030304861ac46e72d18722949f61710a071d3f4a4440104d6c9b20", @"081955398ea13dfedfba0c2e0c8586e8a4ec40a2fb2b562365164ac69dddcefd", {{41, 0x11}, {43, 0x3c}}, 3},
         {"e6a4db77aa3a9b15_b", @"5139ef3c858c6a98a2537200dc4efaf21883178170b23477fe0738374c8e477e", @"63b0f4354004ed9af839d71c105e6779adeffd9d1d9dd1d496b6ea3571b48b70", {{41, 0x11}, {43, 0x3c}}, 3},
         {"ef8780c1414b7911_b", @"2a733060451b02228488f4e8de282a3397066b161bdae643fe0e93bc7f4e120a", @"10ee59def5104d5aa156593917190969acf57c4add63bf27155206980ffbc4b1", {{29, 0x11}, {31, 0x3c}}, 3},
         {"38b6bb6815fef774_b", @"512c4c6e88b75960da28a20c040c8a076ea330211e25557fcff84ba4c1766bbb", @"834a50ee90a4b425e943d8bf65efb54f038ec6b8dd63a7cc040a5ea097251e02", {{28, 0x3c}, {30, 0x11}}},
-        {"5490496d71e49df2_b", @"82e425a919c4e1d82dae7a928b05b9f2beaef56f6927868a0dd646df8b68fdf0", @"8940a4af29cd7c0866c191497d7a6f4417950d06f3c2fe7eb673f45b9580734d", {{30, 0x3c}, {32, 0x11}}},
+        {"5490496d71e49df2_b", @"82e425a919c4e1d82dae7a928b05b9f2beaef56f6927868a0dd646df8b68fdf0", @"8940a4af29cd7c0866c191497d7a6f4417950d06f3c2fe7eb673f45b9580734d", {{30, 0x3c}, {32, 0x11}}, 1, true, true},
         {"5df49ce591dec1f6_b", @"3fcd45e4db3cba2fa3e03148ff7f380ff7929273e805799acfdd692f7cd60171", @"6b0ffdc52ef6aefbdf5ef6aaeb507f9a3e4922f10cbf8a260262ce17eb703d1e", {{24, 0x3c}, {26, 0x11}}},
         {"5f21072fa29cd526_b", @"38455e851d7e7e9156f6c3df12d7f3038ffdfb4d0981d31f6fb50448e4018265", @"bebb06746e458053df15ed51869d88aad00668939870fea6ad0b9d24cf8be434", {{22, 0x3c}, {24, 0x11}}},
         {"5fcff4b4a6aa8d71_b", @"b51280c1f0760bb1109e2219c784e0243ee6f77418e07ad8e06d4c1e0c9992d4", @"6b4629c450f5f9f93586390c28788005264603a56cb42d4583e68e55f6b7661d", {{24, 0x3c}, {26, 0x11}}},
         {"60ae5d8c0d5d5a09_b", @"56c6536a6667bc7be76fafea42af593a6141adc3fed76142bed9f3167a208216", @"812d84a8c53dcb1154bf4e73f345f91481556da90b95b21964fd2c6452ed40a1", {{34, 0x3c}, {36, 0x11}}},
         {"64622c94260b2bc6_b", @"16836caf9082a766a2ed791d32a71003bf3735240261094694348b87c6bc2418", @"d208814e724ba2227e03d7a93428580c301f2961a938721d1d87619598598c8b", {{28, 0x11}}},
-        {"8c9918f14dc7b061_b", @"1e7e0366b08e064ee1b04ad80bf71ae4541f43ed1dbda47b5b7ce2997d4e7bcd", @"14c9c8415379d63227af374edf5c395ace4534c9fa732607f9c3eaf69dbf0c16", {{32, 0x11}}},
+        {"8c9918f14dc7b061_b", @"1e7e0366b08e064ee1b04ad80bf71ae4541f43ed1dbda47b5b7ce2997d4e7bcd", @"14c9c8415379d63227af374edf5c395ace4534c9fa732607f9c3eaf69dbf0c16", {{32, 0x11}}, 1, true, true},
         {"9807d9d6d119e9be_b", @"03a6305cdb2bc59e3e26d9a439eef59e389b7e14c6a0657c8b36834467d459c3", @"12939c85e0b0085fdfca190556dd40c552fbb41cf47db48f351cdb5ee0122e05", {{22, 0x3c}, {24, 0x11}}},
         {"9bade863af443e02_b", @"d2caada0df463694d2b3b58d18244db7c4499da167c00210b50ae105fe5343b0", @"1cd119c4b8b6b6ec9e7db42369e612b7ea8f194cb7d1a52bf5d17391ff8ed7e5", {{32, 0x3c}, {34, 0x11}}},
         {"a0fcac5b97dfc785_b", @"bfee93bbd5d1c602bbf741f1389d6c6ba65101708105eb13e59ee9c4261a8f3e", @"3d017e5034916968f4398cd949c1046f95479fa6d57cfcfaf58296ab4049b4da", {{30, 0x3c}, {32, 0x11}}},
@@ -6766,17 +7171,147 @@ static const oot_fragment_pool_proof *oot_fragment_pool_lookup(NSString *pc, NSD
         {"f80eba2f6f1ff29b_b", @"82133a0bd912e493d50dbe49a19cd5b34627ecc91a69bc21a78e7ba0c812a3f9", @"ecb026c3a29cec47eabd1c5e056a7cd40326a1851cf76774efc0f6f09787300f", {{19, 0x11}, {21, 0x3c}}},
         {"f906b8026cdd7c4b_b", @"a3b53d46aba659705cbd875b1e249285368e9a4fe51763a4df49a2762298903a", @"2b70d4631f4f00e16b299a37236863366652dc31951018e1ef50646fd7c599f1", {{34, 0x11}}},
         {"fe6fd9006fc3d3b0_b", @"5146343da0cba5fc3a1b94aaaeaf9f1951ea4786ab2c906fdaaface6cfc189b5", @"6afc0f43c6e42062750e582a767f06affb802f763b7a0a4ecb0d23b5ecc1866b", {{28, 0x3c}, {30, 0x11}}},
+        // Additional Kokiri 00210975976c material fragment shaders (verified against MSL).
+        {"1e4d2630d24846d0_b", nil, nil, {{33, 0x11}, {35, 0x3c}}, 3, true, true, nil, .zero_texture = true},
+        {"1229d0191cb854df_b", nil, nil, {{39, 0x11}, {41, 0x3c}}, 3, true, true, nil, .zero_texture = true},
+        {"19f99e925937b038_b", nil, nil, {{43, 0x11}}, 3, true, true, nil, .zero_texture = true},
+        {"bd75f2962d28d424_b", nil, nil, {{43, 0x11}}, 3, true, true, nil, .zero_texture = true},
     };
     for (unsigned i = 0; i < sizeof verified / sizeof *verified; ++i)
         if (!strcmp(pc.UTF8String, verified[i].key))
-            return [verified[i].reflection isEqual:nonpoint_digest(reflection)] ? &verified[i] : NULL;
+            return (allow_overlay || (verified[i].reflection && [verified[i].reflection isEqual:nonpoint_digest(reflection)])) ? &verified[i] : NULL;
     return NULL;
+}
+
+static NSString *oot_chain_overlay_dir(void) {
+    if (DM_GAME_PROGRAM_ID != 0x0400486024DEC000ull || !g_msl_dir) return nil;
+    static int checked;
+    static NSString *dir;
+    if (!checked) {
+        checked = 1;
+        const char *env = getenv("DM_NVN_OOT_CHAIN_OVERLAY");
+        if (!env || strcmp(env, "0")) {
+            NSString *cand = [[g_msl_dir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"b-00210975976c"];
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:cand isDirectory:&isDir] && isDir) {
+                dir = cand;
+                MLOG("Ocarina 00210975976c shader overlay active: %s", dir.UTF8String);
+            }
+        }
+    }
+    return dir;
+}
+
+static bool oot_v2_pool_mark_off_setting(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_OOT_POOL_MARK_SKIP");
+        v = (!e || strcmp(e, "0")) ? 1 : 0;
+    }
+    return v != 0;
+}
+
+static id<MTLFunction> oot_v2_fn(id<MTLLibrary> lib, NSString *name, bool border_off, bool pool_mark_off,
+        bool is_u, uint8_t uint_mask, uint8_t sint_mask, bool has_depth, NSError **error) {
+    if (!lib || !name) return nil;
+    id<MTLFunction> raw = [lib newFunctionWithName:name];
+    if (!raw) return nil;
+    NSDictionary<NSString *, MTLFunctionConstant *> *fc = raw.functionConstantsDictionary;
+    if (!fc.count) return raw;
+    MTLFunctionConstantValues *vals = [MTLFunctionConstantValues new];
+    for (MTLFunctionConstant *c in fc.allValues) {
+        NSUInteger idx = c.index;
+        bool val = false;
+        if (idx == DMSH_BORDER_FC) val = border_off;
+        else if (idx == DMSH_BLEND_OFF_FC) val = true;
+        else if (idx == DMSH_POOL_MARK_FC) val = pool_mark_off;
+        else if (idx == DMSH_MWA_FC) val = false;
+        else if (is_u && idx >= DMSH_UINT_FC && idx < DMSH_UINT_FC + 8) val = ((uint_mask >> (idx - DMSH_UINT_FC)) & 1) != 0;
+        else if (is_u && idx >= DMSH_SINT_FC && idx < DMSH_SINT_FC + 8) val = ((sint_mask >> (idx - DMSH_SINT_FC)) & 1) != 0;
+        else if (is_u && idx == DMSH_TYPED_DEPTH_FC) val = has_depth;
+        [vals setConstantValue:&val type:MTLDataTypeBool atIndex:idx];
+    }
+    return [lib newFunctionWithName:name constantValues:vals error:error];
+}
+
+static id<MTLBuffer> oot_v2_loop_buf(void) {
+    static id<MTLBuffer> buf;
+    if (!buf) {
+        buf = [g_dev newBufferWithLength:DMSH_LOOP_BYTES options:MTLResourceStorageModeShared];
+        if (!buf) MDIE("[RED] Cannot allocate Ocarina v2 compute loop state");
+        uint32_t *w = (uint32_t *)buf.contents;
+        w[0] = 0; w[1] = 0; w[2] = UINT32_MAX; w[3] = 0;
+        res_add(buf);
+    }
+    return buf;
+}
+
+static bool oot_rt_continue_on(void) {
+    if (DM_GAME_PROGRAM_ID != 0x0400486024DEC000ull) return false;
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_OOT_RT_CONTINUE");
+        v = (!e || strcmp(e, "0")) ? 1 : 0;
+        if (v) MLOG("Ocarina same-target render-pass continuation enabled");
+    }
+    return v != 0;
+}
+
+static int oot_native_mesh_mode(void) {
+    static int v = -1;
+    if (v < 0) {
+        if (!oot_chain_overlay_dir()) { v = 0; }
+        else {
+            const char *e = getenv("DM_NVN_OOT_NATIVE_MESH");
+            v = !e ? 3 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : !strcmp(e, "2") ? 2 : 3;
+            if (v) MLOG("Ocarina native Metal 3 task/mesh overlay enabled (mode=%d)", v);
+        }
+    }
+    return v;
+}
+static inline bool oot_native_mesh_on(void) { return oot_native_mesh_mode() != 0; }
+static bool oot_v2_mesh_allowed(NSString *pc, int stage, NSData *ojd) {
+    int mode = oot_native_mesh_mode();
+    if (stage != 3 && stage != 4) return true;
+    if (!mode) return false;
+    if (mode == 1) return true;
+    if (mode == 2) {
+        if (stage == 3) return false;
+        NSDictionary *oj = ojd ? [NSJSONSerialization JSONObjectWithData:ojd options:0 error:nil] : nil;
+        NSDictionary *ms = [oj[@"mesh_stage"] isKindOfClass:NSDictionary.class] ? oj[@"mesh_stage"] : nil;
+        return ms && ![ms[@"task"] boolValue] && ![ms[@"prim"] boolValue];
+    }
+    // mode == 3: keep M2 iOS 16.1 faulting task family a5288d0a6c4971fd and its _bk compute meshes
+    // on the retained compute-companion ABI; run foliage, efaa4fa6, and all no-task/other meshes natively.
+    if (stage == 3) return ![pc hasPrefix:@"a5288d0a6c4971fd"];
+    if ([pc hasPrefix:@"65a079a285d693a0"] || [pc hasPrefix:@"eb021183bf9b0092"] ||
+        [pc hasPrefix:@"066f5daf12e43c71"] || [pc hasPrefix:@"3500af98dd8372cb"])
+        return true;
+    NSString *key16 = pc.length >= 16 ? [pc substringToIndex:16] : pc;
+    NSString *bk = [NSString stringWithFormat:@"%@/%@_bk.metallib", g_msl_dir, key16];
+    return ![[NSFileManager defaultManager] isReadableFileAtPath:bk];
 }
 
 static NvShader *shader_load(NSString *pc, int stage) {
     NSError *e = nil;
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", g_msl_dir, pc];
     NSData *jd = [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/%@.json", g_msl_dir, pc]];
+    bool from_overlay = false;
+    NSString *overlay_dir = ((stage != 3 && stage != 4) || oot_native_mesh_on()) ? oot_chain_overlay_dir() : nil;
+    if (overlay_dir) {
+        NSString *ojp = [NSString stringWithFormat:@"%@/%@.json", overlay_dir, pc];
+        NSString *olp = [NSString stringWithFormat:@"%@/%@.metallib", overlay_dir, pc];
+        NSData *ojd = [NSData dataWithContentsOfFile:ojp];
+        if (ojd && [[NSFileManager defaultManager] fileExistsAtPath:olp] && oot_v2_mesh_allowed(pc, stage, ojd)) {
+            jd = ojd;
+            lp = olp;
+            from_overlay = true;
+            static _Atomic unsigned overlay_loaded;
+            unsigned count = atomic_fetch_add_explicit(&overlay_loaded, 1, memory_order_relaxed) + 1;
+            if (count <= 8 || count % 100 == 0)
+                MLOG("Ocarina 00210975976c overlay loaded %u shaders (latest: %s stage=%d)", count, pc.UTF8String, stage);
+        }
+    }
     NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
     NSDictionary *cas = j ? nil : tonton_m2_oot_cas(pc, stage, &lp, &jd);
     if (cas) j=cas;
@@ -6793,7 +7328,8 @@ static NvShader *shader_load(NSString *pc, int stage) {
         NSString *reason=nvn_compute_atomic_record_error(j,nonpoint_digest(bytes));
         if(stage!=5 || !bytes || reason) { MLOG("[RED] Compute atomic-image library rejected: %s",reason.UTF8String ?: "missing library or wrong stage");return nil; }
     }
-    NSString *sample_digest = oot_heap_sample_digest(pc, stage);
+    const bool v2_verified = from_overlay && [j[@"chain"] isEqual:@"00210975976c"] && DM_GAME_PROGRAM_ID == 0x0400486024DEC000ull;
+    NSString *sample_digest = oot_heap_sample_digest(pc, stage, v2_verified);
     // Both pool pointers were eliminated from the shipped fragment program.
     // Verify the exact program and reflection that gave those pointers their slots.
     NSString *dead_pool_digest = nil;
@@ -6806,20 +7342,22 @@ static NvShader *shader_load(NSString *pc, int stage) {
     if (stage == 1 && [pc isEqualToString:@"2de775822c08b025_b"] &&
         [@"fe4b94da7972a0d99bde180579873fa594968c2a1b354ab5cd511fc707144f11" isEqual:nonpoint_digest(jd)])
         dead_pool_digest = @"963947e02bfa7ef8b5c369b2532d29fd998d880420990d36c4c087e57b5a26f5";
-    NSString *material_digest = oot_uniform_material_digest(pc, jd, stage);
-    NSString *shadow_digest = oot_shadow_texture_digest(pc, jd, stage);
+    NSString *material_digest = oot_uniform_material_digest(pc, jd, stage, v2_verified);
+    NSString *shadow_digest = oot_shadow_texture_digest(pc, jd, stage, v2_verified);
     NSString *cube_digest = oot_cube_opaque_digest(pc, stage);
-    const oot_fragment_pool_proof *fragment_pool = oot_fragment_pool_lookup(pc, jd, stage);
-    NSString *pool_digest = fragment_pool ? fragment_pool->library : nil;
+    const oot_material_pool_proof *pool_proof = oot_material_pool_lookup(pc, jd, stage, v2_verified);
+    NSString *pool_digest = pool_proof ? pool_proof->library : nil;
     NSString *writer_digest = stage == 5 && oot_raw_game() && [pc isEqual:@"5a2e37058f21c8a5_b"]
         ? @"12d285a7b3dce8a21d23e41d58aa145178a013ecd5b664c8c6ff53176407a4ae" : nil;
-    NSString *expected_digest = dead_pool_digest ?: material_digest ?: shadow_digest ?: sample_digest ?: cube_digest ?: pool_digest ?: writer_digest;
+    NSString *expected_digest = from_overlay ? nil : (dead_pool_digest ?: material_digest ?: shadow_digest ?: sample_digest ?: cube_digest ?: pool_digest ?: writer_digest);
     bool original_verified = false;
     id<MTLLibrary> lib = lib_from_file_checked(lp, &e, expected_digest, &original_verified);
-    const bool heap_sample_verified = original_verified && sample_digest && [sample_digest isEqual:expected_digest];
-    id<MTLLibrary> original_library = original_verified ? lib : nil;
+    const bool heap_sample_verified = (!from_overlay && original_verified && sample_digest && [sample_digest isEqual:expected_digest]) || (v2_verified && sample_digest != nil);
     if (!lib || !j) { MLOG("【红】加载着色器失败 %s：%s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "无反射 json"); return nil; }
-    if (!cas && ![j[@"chain"] isEqual:@(TONTON_SHADER_CHAIN)]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], TONTON_SHADER_CHAIN); return nil; }
+    if (!cas && !from_overlay && ![j[@"chain"] isEqual:@(TONTON_SHADER_CHAIN)]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], TONTON_SHADER_CHAIN); return nil; }
+    if (from_overlay && ![j[@"chain"] isEqual:@"00210975976c"]) { MLOG("[RED] Overlay shader %s has unexpected chain %s", pc.UTF8String, [[j[@"chain"] description] UTF8String]); return nil; }
+    if (!cas && !from_overlay) lib = oot_raw_directory_library(lp, lib);
+    id<MTLLibrary> original_library = original_verified ? lib : nil;
     // Older NVN2 maps name the package slot (vertex/domain), not the shader's
     // translated task/mesh execution model. The chain-matched reflection owns
     // that model; resolve it before stage-specific loading and argument setup.
@@ -6831,7 +7369,7 @@ static NvShader *shader_load(NSString *pc, int stage) {
         if (!lib) { MLOG("[RED] Compute scratch companion %s rejected: %s", pc.UTF8String, e.localizedDescription.UTF8String); return nil; }
     }
     if(j[@"compute_image_atomic"]) { o->compute_atomic=1;o->compute_atomic_aid=[j[@"compute_image_atomic"][@"image_aid"] intValue];o->compute_atomic_reg=[j[@"compute_image_atomic"][@"image_reg"] intValue]; }
-    if (stage == 1) {
+    if (stage == 1 && !from_overlay) {
         NSDictionary *manifest = nonpoint_sources_manifest();
         NSDictionary *record = manifest[@"fragment_depth_outputs"][pc];
         if (record && [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@(TONTON_SHADER_CHAIN)]) {
@@ -6842,6 +7380,8 @@ static NvShader *shader_load(NSString *pc, int stage) {
             }
             o->depth_out = 1;
         }
+    } else if (stage == 1 && from_overlay && [j[@"oot_depth_out"] boolValue]) {
+        o->depth_out = 1;
     }
     if (!g_layered_native) {
         lib = layered_slice_library(pc, lib, jd, &o->slice_variant, &e);
@@ -6911,12 +7451,13 @@ static NvShader *shader_load(NSString *pc, int stage) {
             MLOG("Ocarina shader %s skips two descriptor tables absent from the compiled program", pc.UTF8String);
         }
     }
-    o->oot_uniform_material = material_digest && original_verified && lib == original_library &&
-        !o->specialized && g_legacy_direct_arguments;
+    o->oot_uniform_material = material_digest &&
+        ((original_verified && lib == original_library && !o->specialized) || v2_verified) &&
+        g_legacy_direct_arguments;
     if (o->oot_uniform_material) o->oot_dense_handles = oot_dense_material_handles(pc.UTF8String);
     o->oot_shadow_texture_table = (shadow_digest || (material_digest && [pc isEqual:@"0234f634ed411a85_b"])) &&
-        original_verified && lib == original_library && [(shadow_digest ?: material_digest) isEqual:expected_digest] &&
-        !o->specialized && g_legacy_direct_arguments;
+        ((original_verified && lib == original_library && [(shadow_digest ?: material_digest) isEqual:expected_digest] && !o->specialized) || v2_verified) &&
+        g_legacy_direct_arguments;
     if (rt_range_on()) o->range_ro=rt_range_bindings_ro(j);
     NSString *entry = j[@"entry"];
     if (stage == 0) {
@@ -6933,6 +7474,15 @@ static NvShader *shader_load(NSString *pc, int stage) {
         o->mesh_notask = o->mesh_kind == 2 && ![mesh[@"task"] boolValue];
         if (!o->mesh_kind || !o->mesh_threads) MDIE("[RED] Invalid mesh reflection for %s",pc.UTF8String);
         if (o->mesh_kind == 2 && atomic_load(&g_depth_zero) && j[@"entry_z"]) entry = j[@"entry_z"];
+        if (o->rf.chain_v2) {
+            o->mesh_native = 1;
+            if (o->mesh_kind == 2 && j[@"entry_object"]) {
+                o->mesh_obj = [lib newFunctionWithName:j[@"entry_object"]];
+                if (o->mesh_obj.functionConstantsDictionary.count)
+                    o->mesh_obj = oot_v2_fn(lib, j[@"entry_object"], true, oot_v2_pool_mark_off_setting(), false, 0, 0, false, &e);
+                if (!o->mesh_obj) MLOG("[RED] Overlay no-task mesh %s missing object entry %s", pc.UTF8String, [j[@"entry_object"] UTF8String]);
+            }
+        }
     }
     o->fn = [lib newFunctionWithName:entry]; o->stage = stage; strlcpy(o->key, pc.UTF8String, sizeof o->key);
     o->checked_fragment = stage == 1 && [lib.functionNames containsObject:@"dm_checked_fragment_v1"];
@@ -6959,7 +7509,7 @@ static NvShader *shader_load(NSString *pc, int stage) {
         for (NSUInteger b = 0; b < 4 && b < strides.count; b++) o->tf_stride[b] = (uint16_t)[strides[b] unsignedIntValue];
         if (!o->tf_fn) MLOG("[RED] shader %s has no transform-feedback entry point %s in its library", pc.UTF8String, [j[@"entry_tf"] UTF8String]);
     }
-    if (stage == 1) {
+    if (stage == 1 && !o->rf.chain_v2) {
         o->has_dual = j[@"entry_d"] != nil || nonpoint_sources_manifest()[@"fragment_dual_sources"][pc] != nil;
         if (j[@"entry_d"]) o->fn_d = [lib newFunctionWithName:j[@"entry_d"]];
         if (o->fn_d.functionConstantsDictionary.count)
@@ -6973,7 +7523,39 @@ static NvShader *shader_load(NSString *pc, int stage) {
         }
     }
     int primitive_conflict = o->specialized || o->depth_out || o->has_dual || o->zero_image_variant;
-    if (o->fn.functionConstantsDictionary.count) {
+    if (o->rf.chain_v2) {
+        const bool pm_off = oot_v2_pool_mark_off_setting();
+        o->v2_lib = lib;
+        if (stage == 1 && j[@"entry_u"]) {
+            o->v2_entry_u = j[@"entry_u"];
+            if (overlay_dir) o->v2_bx_path = [NSString stringWithFormat:@"%@/%@x.metallib", overlay_dir, pc];
+        }
+        NSError *v2err = nil;
+        id<MTLFunction> fast_fn = oot_v2_fn(lib, entry, true, pm_off, false, 0, 0, false, &v2err);
+        if (!fast_fn) { MLOG("[RED] Overlay shader %s specialization failed: %s", pc.UTF8String, v2err.localizedDescription.UTF8String); return nil; }
+        o->fn = fast_fn;
+        o->specialized = 1;
+        if (o->rf.border) {
+            o->fn_border = oot_v2_fn(lib, entry, false, pm_off, false, 0, 0, false, &v2err);
+        }
+        if (stage == 0 && overlay_dir) {
+            NSString *np_path = [NSString stringWithFormat:@"%@/%@_np.metallib", overlay_dir, pc];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:np_path]) {
+                NSError *nperr = nil;
+                id<MTLLibrary> nplib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:np_path] error:&nperr];
+                id<MTLFunction> npfn = oot_v2_fn(nplib, entry, true, pm_off, false, 0, 0, false, &nperr);
+                if (npfn) {
+                    o->nonpoint_lib = nplib;
+                    o->nonpoint_fn = npfn;
+                    o->nonpoint_tried = 1;
+                    if (o->rf.border)
+                        o->nonpoint_border_fn = oot_v2_fn(nplib, entry, false, pm_off, false, 0, 0, false, &nperr);
+                } else {
+                    MLOG("[RED] Overlay non-point VS %s failed: %s", pc.UTF8String, nperr.localizedDescription.UTF8String ?: "missing entry");
+                }
+            }
+        }
+    } else if (o->fn.functionConstantsDictionary.count) {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
         NSError *functionError = nil;
         id<MTLFunction> specialized = [lib newFunctionWithName:entry constantValues:values error:&functionError];
@@ -7028,17 +7610,45 @@ static NvShader *shader_load(NSString *pc, int stage) {
         }
         o->oot_foliage_writer_bounds = matching == 7;
     }
-    o->oot_cube_opaque = cube_digest && original_verified && [cube_digest isEqual:expected_digest] &&
-        lib == original_library && !o->specialized && !o->depth_out && !o->checked_fragment;
-    const bool verified_integer_fragment = fragment_pool && fragment_pool->storage_register == 3 &&
+    o->oot_cube_opaque = cube_digest &&
+        ((original_verified && [cube_digest isEqual:expected_digest] && lib == original_library && !o->specialized) || v2_verified) &&
+        !o->depth_out && !o->checked_fragment;
+    const bool verified_integer_fragment = stage == 1 && pool_proof && pool_proof->storage_register == 3 &&
         [o->fn_u.name isEqualToString:@"main0_u"];
-    if (fragment_pool && original_verified && [pool_digest isEqual:expected_digest] &&
-        lib == original_library && stage == 1 && !o->specialized && !o->checked_fragment &&
+    const bool verified_pool_entry = [o->fn.name isEqualToString:@"main0"] ||
+        (stage == 0 && [o->fn.name isEqualToString:@"main0_z"]);
+    o->oot_pool_arg[0] = -1;
+    o->oot_pool_arg[1] = -1;
+    if (pool_proof && (stage == 0 || stage == 1) && !o->checked_fragment &&
         !o->zero_image_variant && !o->has_dual && !o->fn_d &&
-        (!o->fn_u || verified_integer_fragment) && [o->fn.name isEqualToString:@"main0"])
-        o->oot_pool_proof = fragment_pool;
-    o->oot_heap_sample = heap_sample_verified && stage == 1 && !o->specialized
-        && !o->checked_fragment && !o->depth_out && lib == original_library;
+        (!o->fn_u || verified_integer_fragment) && verified_pool_entry) {
+        if (v2_verified) {
+            bool resolved_ok = true;
+            for (unsigned a = 0; a < 2; ++a) {
+                const unsigned off_mask = pool_proof->pools[a].offsets;
+                if (!off_mask) continue;
+                const int want_dtt = off_mask == 0x11 ? MTLTextureType2D : off_mask == 0x3c ? MTLTextureType2DArray : -1;
+                int found_aid = -1, matches = 0;
+                for (int bi = 0; bi < o->rf.nb; ++bi) {
+                    if (o->rf.b[bi].kind == NVN_RB_TEXP && o->rf.b[bi].dtt == want_dtt) {
+                        found_aid = o->rf.b[bi].aid;
+                        ++matches;
+                    }
+                }
+                if (matches == 1 && found_aid >= 0) o->oot_pool_arg[a] = found_aid;
+                else resolved_ok = false;
+            }
+            if (resolved_ok) o->oot_pool_proof = pool_proof;
+        } else if (original_verified && [pool_digest isEqual:expected_digest] &&
+                   lib == original_library && !o->specialized) {
+            o->oot_pool_arg[0] = pool_proof->pools[0].argument;
+            o->oot_pool_arg[1] = pool_proof->pools[1].argument;
+            o->oot_pool_proof = pool_proof;
+        }
+    }
+    o->oot_heap_sample = heap_sample_verified && stage == 1 &&
+        ((!o->specialized && lib == original_library) || v2_verified) &&
+        !o->checked_fragment && !o->depth_out;
     if (oot_bc4_lazy_writers() || oot_split_package_decode()) {
         for (int i = 0; i < o->rf.nb; ++i) {
             const nvn_rbind *binding = &o->rf.b[i];
@@ -7256,6 +7866,7 @@ static _Atomic uint64_t g_tser[1 << 20];
 static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; static uint64_t *g_srid; static int g_nsreg;   // g_sview: sampler ID → MTLSamplerState (retained)
 static NSMutableDictionary<NSNumber *, id<MTLSamplerState>> *g_border_mask_samplers;
 static void **g_sview_w; static uint64_t *g_srid_w; static float (*g_sbk)[4];
+static _Atomic int g_oot_border_sampler_any;
 // Memory pool Finalize: for texture IDs whose registered texture lives on this pool, drop the cached MTLTexture (view or base texture). The cache used to be released only when the ID was registered again,
 // so a linear texture built directly on a pool kept the whole pool buffer alive (6 to 17 finalized 16 MB pool buffers stayed alive in Engage's title demo). If the ID is still used, the next lookup rebuilds it on the slow path
 static void treg_drop_ar(treg_t *r) { if (r->ar) { defer_replay_view_unref((__bridge id)r->ar); CFRelease(r->ar); r->ar = r->ar_of = NULL; r->ar_rid = 0; } }
@@ -7719,7 +8330,7 @@ static id<MTLTexture> tex_promote_2d_cube(int tid, id<MTLTexture> t, uint64_t *r
         }
     }
     [b endEncoding];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { if (done.error) MLOG("【红】2D→Cube 提升拷贝失败（贴图号 %d）：%s", tid, done.error.description.UTF8String); }];
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> done) { if (done.error) MLOG("【红】2D→Cube 提升拷贝失败（贴图号 %d）：%s", tid, done.error.description.UTF8String); })];
     res_commit(); [cb commit];
 
     id<MTLTexture> v = [base newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureTypeCube
@@ -7850,6 +8461,7 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
         g_sview_w[sid] = (void *)CFBridgingRetain(t);
         g_srid_w[sid] = legacy_sampler_rid(t);
         memcpy(g_sbk[sid], k, sizeof k);
+        atomic_store_explicit(&g_oot_border_sampler_any, 1, memory_order_release);
     }
     return s;
 }
@@ -8160,6 +8772,7 @@ static id<MTLFunction> g_oot_indexed_vertex;
 static bool g_oot_wide_vertex_enabled, g_oot_wide_vertex_failed;
 static bool g_oot_indexed_vertex_enabled, g_oot_indexed_vertex_failed;
 static bool g_oot_cached_fragments_enabled, g_oot_packed_fragments_enabled;
+static bool g_oot_model_pool_cache_enabled;
 static unsigned g_oot_cached_fragments_rejected;
 static bool oot_indexed_raw_companions_on(void);
 
@@ -8190,6 +8803,12 @@ static void oot_wide_vertex_options(void) {
     const bool packed = cached_fragments && packed_option && !strcmp(packed_option, "1");
     if (g_oot_packed_fragments_enabled != packed) {
         g_oot_packed_fragments_enabled = packed;
+        g_pso_dirty = 1;
+    }
+    const char *model_option = getenv("DM_NVN_OOT_MODEL_POOL_CACHE");
+    const bool model_cache = model_option && !strcmp(model_option, "1");
+    if (g_oot_model_pool_cache_enabled != model_cache) {
+        g_oot_model_pool_cache_enabled = model_cache;
         g_pso_dirty = 1;
     }
 }
@@ -8278,6 +8897,59 @@ static id<MTLFunction> legacy_dual_function(NvShader *fs) {
         return fn;
     }
 }
+static uint32_t ubo_handle(int stage, int reg, int off);
+static int ubo_samp_id(const nvn_rbind *b, uint32_t h);
+static bool oot_border_need(NvShader *sh, int nvn_stage) {
+    if (!sh || !sh->rf.border || !atomic_load_explicit(&g_oot_border_sampler_any, memory_order_acquire))
+        return false;
+    pthread_mutex_lock(&g_rmu);
+    bool need = false;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        if (!b->bw) continue;
+        int sid = b->kind == NVN_RB_SAMPU ? ubo_samp_id(b, ubo_handle(nvn_stage, b->reg, b->off)) :
+                  b->kind == NVN_RB_SAMPI ? b->reg : b->kind == NVN_RB_SAMPT ? (b->reg < NTEX ? (int)(S.tex[nvn_stage][b->reg] >> 20) : 0) :
+                  b->reg < 128 ? (int)(S.samp[nvn_stage][b->reg] >> 20) : 0;
+        if (sid > 0 && sid < g_nsreg && g_sview_w[sid]) { need = true; break; }
+    }
+    pthread_mutex_unlock(&g_rmu);
+    return need;
+}
+
+static id<MTLFunction> oot_v2_typed_fragment(NvShader *fs, const pso_key *k, int merged, bool border_off) {
+    if (!fs || !fs->rf.chain_v2 || !fs->v2_lib || !fs->v2_entry_u) return nil;
+    uint8_t umask = 0, smask = 0;
+    for (int i = 0; i < 8; i++) {
+        if (!k->cfmt[i]) continue;
+        int l = merged ? k->lmap[i] : i;
+        if (l == 0xff || (fs->rf.color_known && !(fs->rf.color_mask >> l & 1))) continue;
+        int kind = pf_int_kind((MTLPixelFormat)k->cfmt[i]);
+        if (kind == 1) umask |= (uint8_t)(1u << l);
+        else if (kind == 2) smask |= (uint8_t)(1u << l);
+    }
+    const bool drop_depth = fs->depth_out && k->dfmt == MTLPixelFormatInvalid;
+    if (!umask && !smask && !drop_depth) return nil;
+    const bool has_depth = fs->depth_out && k->dfmt != MTLPixelFormatInvalid;
+    uint32_t ck = (uint32_t)umask | ((uint32_t)smask << 8) | (has_depth ? (1u << 16) : 0u) | (border_off ? (1u << 17) : 0u);
+    @synchronized (fs) {
+        if (!fs->v2_u_cache) fs->v2_u_cache = [NSMutableDictionary dictionary];
+        id<MTLFunction> fn = fs->v2_u_cache[@(ck)];
+        if (fn) return fn;
+        if (!fs->v2_bx_lib && fs->v2_bx_path && [[NSFileManager defaultManager] fileExistsAtPath:fs->v2_bx_path]) {
+            NSError *bxerr = nil;
+            fs->v2_bx_lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:fs->v2_bx_path] error:&bxerr];
+        }
+        id<MTLLibrary> ulib = fs->v2_bx_lib ?: fs->v2_lib;
+        NSError *err = nil;
+        fn = oot_v2_fn(ulib, fs->v2_entry_u, border_off, oot_v2_pool_mark_off_setting(),
+                       true, umask, smask, has_depth, &err);
+        if (fn) fs->v2_u_cache[@(ck)] = fn;
+        else MLOG("[RED] Overlay typed fragment %s failed (u=%#x s=%#x d=%d): %s",
+                  fs->key, umask, smask, has_depth, err.localizedDescription.UTF8String ?: "unknown");
+        return fn;
+    }
+}
+
 static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged) {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.label = [NSString stringWithFormat:@"vs=%s fs=%s topology=%u", vs->key, fs ? fs->key : "-", k->topology];
@@ -8293,6 +8965,11 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
     if (hi >= 0 && g_hilite_fs[hi]) {
         d.fragmentFunction = g_hilite_fs[hi];
         if (g_hilite_full && g_hilite_vs) d.vertexFunction = g_hilite_vs;
+    }
+    if (fs && fs->rf.chain_v2 && (!fsfn || fsfn == fs->fn_border) &&
+        (d.fragmentFunction == fs->fn || d.fragmentFunction == fs->fn_border)) {
+        id<MTLFunction> typed = oot_v2_typed_fragment(fs, k, merged, fsfn != fs->fn_border);
+        if (typed) d.fragmentFunction = typed;
     }
     if (fs && fs->fn_u && !fsfn && d.fragmentFunction == fs->fn && legacy_pso_all_uint(k, fs, merged))
         d.fragmentFunction = fs->fn_u;
@@ -8409,6 +9086,8 @@ static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
                 && [record[@"source_sha256"] isEqual:nonpoint_digest(source)]
                 && [record[@"library_sha256"] isEqual:nonpoint_digest(library)];
             if (valid) source = guarded_index_source(key, source, library, &e);
+            if (vs->oot_pool_proof && ![vs->oot_pool_proof->nonpoint_source isEqual:nonpoint_digest(source)])
+                atomic_store_explicit(&vs->oot_unverified_nonpoint_pool, true, memory_order_release);
             NSString *src = valid ? [[NSString alloc] initWithData:source encoding:NSUTF8StringEncoding] : nil;
             if (!src || ![src containsString:@"[[point_size]]"]) {
                 if (!e) e = [NSError errorWithDomain:@"NVNNonPoint" code:1 userInfo:@{NSLocalizedDescriptionKey:
@@ -8496,32 +9175,59 @@ static bool oot_indexed_vertex_available(NvShader *shader) {
 }
 
 static id<MTLFunction> oot_cached_fragment_function(NvShader *shader, unsigned *variant) {
-    if (!g_oot_cached_fragments_enabled || !shader || shader->specialized ||
+    if ((!g_oot_cached_fragments_enabled && !g_oot_model_pool_cache_enabled) || !shader || shader->specialized ||
         ![shader->fn.name isEqualToString:@"main0"]) return nil;
+    enum fragment_cache { GUARDED_WORDS, PACKED_WORDS, MODEL_POOL };
     static const struct {
         const char *key;
         __unsafe_unretained NSString *reflection, *original, *companion;
-        bool packed;
+        enum fragment_cache kind;
     } verified[] = {
         {"178b41384764ba46_b", @"d3768aec40c6242043f53ca7e4e23dd49905c685054d70b17b1ce46cdf714813",
          @"dc96137b1b638f8694d76f6773d2ce54b8fe9be45c53bfd50080167d12f4cf2d",
-         @"088f8c594af126899a72359d67ace97aca6915a7d113348babda5d250f334ccc", true},
+         @"088f8c594af126899a72359d67ace97aca6915a7d113348babda5d250f334ccc", PACKED_WORDS},
         {"178b41384764ba46_b", @"d3768aec40c6242043f53ca7e4e23dd49905c685054d70b17b1ce46cdf714813",
          @"dc96137b1b638f8694d76f6773d2ce54b8fe9be45c53bfd50080167d12f4cf2d",
-         @"eec0f7a5d5c17a5cfc386cb529ab7a0529acec2fd3d0633caa0e15805a4cca81", false},
+         @"eec0f7a5d5c17a5cfc386cb529ab7a0529acec2fd3d0633caa0e15805a4cca81", GUARDED_WORDS},
         {"eac11c8140d0b809_b", @"32ebbf66970ffe4f99e634e52e46471e81d1cefb6a3166ede2e0297e30f81400",
          @"c025645e68b94452619208a4a40d035e86f18f7aa6d7427cecf0fcc1a2dc50a5",
-         @"e16ce96f3f5ad3df410d270b74266d90249d2e917fc1baf46be283d0d6a8bd1b", true},
+         @"e16ce96f3f5ad3df410d270b74266d90249d2e917fc1baf46be283d0d6a8bd1b", PACKED_WORDS},
         {"eac11c8140d0b809_b", @"32ebbf66970ffe4f99e634e52e46471e81d1cefb6a3166ede2e0297e30f81400",
          @"c025645e68b94452619208a4a40d035e86f18f7aa6d7427cecf0fcc1a2dc50a5",
-         @"d3c47cdc484b17adf72276c8f92038ce9c8fff3ebf031b5cff3a2b1d9ca2478e", false},
+         @"d3c47cdc484b17adf72276c8f92038ce9c8fff3ebf031b5cff3a2b1d9ca2478e", GUARDED_WORDS},
+        // These model libraries share one read-only pool argument and 253
+        // aligned raw lookups. The alternative retains the load and caches
+        // just the searched row for addresses inside its original range.
+        {"9e0fe6dcac81a741_b", @"fa7a9244af2da2606c0e7aa73395788af2f4d0a14cbd856996e78347dd0cfd4b",
+         @"1735c689c6ccbe5ba5188f8234844b1098b31e10ce5de01b463e8eaf8fec041b",
+         @"a672af344b690ecfb8131b49e392a68436a7adc6797c8def43a19018a1bbccbf", MODEL_POOL},
+        {"d3bcaa28dad87c2b_b", @"8c270e9c8d2f41d6344afb19d915baa63c5b79b9408f038de8f735b532ab97ca",
+         @"cb1ca4db7090293acdce5de1cdb652ab91c0694207976367f4d69ad30006656b",
+         @"6b3ee54cc4e523c9b4d155560626f5ada04cfae2274ea5618dcbd0ec9db98144", MODEL_POOL},
+        {"183428b7ad33a3e4_b", @"76b26ab95bf2925c2c272be7b97c32536d426d5cb1315743c567a43562604aed",
+         @"00ac969891346cd35e55c26c62721beabad522c7590dde8ac9d2309ec395ec5f",
+         @"ae06d1b7e2591e1fdbe334f5a73930ed6eb4bb0d9d85899fb5836b37d756d517", MODEL_POOL},
+        {"6b4b3e31a3a939de_b", @"23a79f4a764a81c3b91af824b1b26d7a171498650e157f947830f1a8d435c69a",
+         @"4a824ecc8898eb827a0d19b9917596c02eca133df43481e27ee109fec6a6761b",
+         @"913916c430ccb739e3179002d4d035cde9fa20f3ea820a310b23ba18e88d0f1e", MODEL_POOL},
+        {"e2f938970dea2872_b", @"a7ae69a842db234fbfa7551c4f527f5a0c9f670106f988d348dc8199d5a58a93",
+         @"0db63ece12275d289bd71f9df3c912c586a11759643880a72024314b984ee3d1",
+         @"bdf56f70e3e528bed0e93d60289c254296ddf1b49d876f1bc8023b99b0605177", MODEL_POOL},
     };
     static id<MTLFunction> functions[sizeof verified / sizeof *verified];
     static unsigned tried;
     for (unsigned i = 0; i < sizeof verified / sizeof *verified; ++i) {
-        const bool packed = verified[i].packed;
-        if (strcmp(shader->key, verified[i].key) || (packed && !g_oot_packed_fragments_enabled))
-            continue;
+        if (strcmp(shader->key, verified[i].key)) continue;
+        enum fragment_cache kind = verified[i].kind;
+        if (kind == MODEL_POOL) {
+            if (!g_oot_model_pool_cache_enabled || shader->raw_map_count != 1 ||
+                shader->raw_log_count || shader->raw_write_count ||
+                g_pass.dfmt != MTLPixelFormatDepth32Float || R.rt.n != 1 || !R.rt.color[0] ||
+                R.rt.color[0]->d.target != NVN_TEXTURE_TARGET_CUBEMAP) continue;
+        } else if (!g_oot_cached_fragments_enabled ||
+                   (kind == PACKED_WORDS && !g_oot_packed_fragments_enabled)) continue;
+        static NSString *const suffix[] = {@"_cached.metallib", @"_packed.metallib", @"_model_cached.metallib"};
+        static const char *const descriptions[] = {"cached guarded reads", "packed guarded reads", "model pool cache"};
         const unsigned bit = 1u << i;
         if (g_oot_cached_fragments_rejected & bit) continue;
         if (tried & bit) {
@@ -8531,7 +9237,7 @@ static id<MTLFunction> oot_cached_fragment_function(NvShader *shader, unsigned *
         }
         tried |= bit;
         NSString *base = [g_msl_dir stringByAppendingPathComponent:@(shader->key)];
-        NSString *file = [base stringByAppendingString:packed ? @"_packed.metallib" : @"_cached.metallib"];
+        NSString *file = [base stringByAppendingString:suffix[kind]];
         NSData *reflection = [NSData dataWithContentsOfFile:[base stringByAppendingString:@".json"]];
         NSData *original = [NSData dataWithContentsOfFile:[base stringByAppendingString:@".metallib"]];
         NSData *companion = [NSData dataWithContentsOfFile:file];
@@ -8545,11 +9251,11 @@ static id<MTLFunction> oot_cached_fragment_function(NvShader *shader, unsigned *
             functions[i] = function;
         if (functions[i]) {
             *variant = bit;
-            MLOG("Ocarina fragment %s loaded %s guarded reads", shader->key, packed ? "packed" : "cached");
+            MLOG("Ocarina fragment %s loaded %s", shader->key, descriptions[kind]);
             return functions[i];
         }
-        MLOG("Ocarina fragment %s rejected %s guarded reads (%s)", shader->key,
-             packed ? "packed" : "cached", error.localizedDescription.UTF8String ?: "argument layout mismatch");
+        MLOG("Ocarina fragment %s rejected %s (%s)", shader->key,
+             descriptions[kind], error.localizedDescription.UTF8String ?: "argument layout mismatch");
     }
     return nil;
 }
@@ -8586,7 +9292,9 @@ static id<MTLRenderPipelineState> pso_build(const pso_key *k, NvShader *vs, NvSh
     // Metal to validate the descriptor: a different validation error can mask
     // the point-size conflict, and parallel prediction can finish the variant
     // only after that first failure has already been cached permanently.
-    if (nonpoint && nonpoint_sources_manifest()[@"shaders"][@(vs->key)]) {
+    if (nonpoint && vs->rf.chain_v2 && vs->nonpoint_fn) {
+        d.vertexFunction = vs->nonpoint_fn;
+    } else if (nonpoint && nonpoint_sources_manifest()[@"shaders"][@(vs->key)]) {
         NSError *variant_error = nil;
         id<MTLFunction> fn = nonpoint_vertex(vs, &variant_error);
         if (!fn) { if (error) *error = variant_error; return nil; }
@@ -8621,6 +9329,9 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) k->blend[i] = S.blend[i];
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
+    // Use the same key as pso_skey_parse during startup. Otherwise unused
+    // channels or disabled blend factors make a prewarmed draw miss again.
+    pso_key_norm(k, lmap);
 }
 // ---- Parallel precompile: pipelines met for the first time used to be compiled synchronously one by one on the submit thread; 9 misses in a row in one frame = 284 ms (heavy scene on a real device).
 // Now: on the first pipeline miss in a submission, scan ahead once along the remaining commands (replaying state only, no drawing) and kick all the normal-pass pipelines that will also miss later to the background to compile in parallel;
@@ -8650,7 +9361,7 @@ static void pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs) {   // C
     pthread_mutex_unlock(&g_pp_mu);
     if (at >= 0 || slot < 0) return;
     pso_key pk = *k; g_pp_kicked++;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    classic_compile_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *e = nil; id<MTLRenderPipelineState> ps = pso_build(&pk, vs, fs, nil, 0, vs->specialized || (fs && fs->specialized), &e);
         pthread_mutex_lock(&g_pp_mu); g_pp[slot].ps = ps; g_pp[slot].done = 1; pthread_cond_broadcast(&g_pp_cv); pthread_mutex_unlock(&g_pp_mu);
     });
@@ -8710,6 +9421,8 @@ static __unsafe_unretained id<MTLRenderPipelineState> pso_get_(NvProg *pr, MTLRe
         k.cfmt[0] == MTLPixelFormatRG11B10Float;
     id<MTLFunction> fragment_fn = offscreen ? oot_cached_fragment_function(fs, &fragment_variant) : nil;
     if (fragment_fn) k.fsfn = (__bridge void *)fragment_fn;
+    id<MTLFunction> v2_border_fn = (!k.fsfn && !g_pso_lmap && fs && fs->rf.chain_v2 && fs->fn_border && oot_border_need(fs, 1)) ? fs->fn_border : nil;
+    if (v2_border_fn) k.fsfn = (__bridge void *)v2_border_fn;
     __unsafe_unretained id<MTLRenderPipelineState> cached = hm_get_id(&g_pso, &k);
     if (cached) return cached;
     pso_pend_harvest();
@@ -8727,11 +9440,11 @@ static __unsafe_unretained id<MTLRenderPipelineState> pso_get_(NvProg *pr, MTLRe
     }
     id<MTLRenderPipelineState> ps;
     NSError *e = nil; uint64_t bt = bp_now();
-    ps = g_pso_lmap || ms_fn || min_fn || wide || fragment_fn ? nil : pso_pend_take(&k);
+    ps = g_pso_lmap || ms_fn || min_fn || wide || fragment_fn || v2_border_fn ? nil : pso_pend_take(&k);
     if (ps) g_pp_taken++;
     else {
         if (pso_parallel_on() && g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }   // First miss in this submission: first kick the later ones out to compile in parallel, then synchronously compile the one at hand
-        id<MTLFunction> override = ms_fn ?: min_fn ?: fragment_fn ?: g_pso_fsfn;
+        id<MTLFunction> override = ms_fn ?: min_fn ?: fragment_fn ?: v2_border_fn ?: g_pso_fsfn;
         ps = pso_build(&k, vs, fs, override, g_pso_lmap != NULL,
                        k.fsfn != NULL || vs->specialized || (fs && fs->specialized), &e);
     }
@@ -8754,7 +9467,7 @@ static __unsafe_unretained id<MTLRenderPipelineState> pso_get_(NvProg *pr, MTLRe
             MLOG("Min-reduction %s pipeline rejected; disabling its companion and retrying the ordinary pipeline", fs->key);
             return pso_get_(pr, unused); }
         return nil; }
-    if (!ms_fn && !min_fn && !wide && !fragment_fn) { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
+    if (!ms_fn && !min_fn && !wide && !fragment_fn && !v2_border_fn) { pso_skey sk; char shex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, g_pso_lmap != NULL, g_pso_lmap ? &g_pso_fz : NULL, &sk); pso_skey_hex(&sk, shex);
         pso_record("R\t%s\n", shex);
         pso_user_record("R\t%s\n", shex); }
     hm_put_id(&g_pso, &k, ps);
@@ -8764,8 +9477,35 @@ static NSString *warm_key(const char *s, size_t n) {
     size_t z = strnlen(s, n);
     return [[NSString alloc] initWithBytes:s length:z encoding:NSUTF8StringEncoding];
 }
+// A classic compute mesh feeds an ordinary raster pass through main0_kv.
+// Its generated reader has no reflection JSON. Build the same vertex object
+// in the private warmup dictionary and on replay, keyed by the companion.
+static NvShader *oot_make_mesh_reader(NSString *name, id<MTLLibrary> library) {
+    id<MTLFunction> fn = [library newFunctionWithName:@"main0_kv"];
+    if (!fn || fn.functionType != MTLFunctionTypeVertex) return nil;
+    NvShader *reader = [NvShader new];
+    reader->fn = reader->nonpoint_fn = fn;
+    reader->nonpoint_tried = 1;
+    strlcpy(reader->key, name.UTF8String, sizeof reader->key);
+    return reader;
+}
 static NvShader *warm_shader(NSMutableDictionary<NSString *, NvShader *> *dict, NSString *key, int stage) {
     NvShader *sh = dict[key];
+    if (DM_GAME_PROGRAM_ID == 0x0400486024DEC000ull && [key hasSuffix:@"_bk"]) {
+        const char *name = key.UTF8String;
+        if (stage != 0 || !name || key.length != 19 ||
+            strspn(name, "0123456789abcdef") != 16 || strcmp(name + 16, "_bk")) return nil;
+        if (!sh) {
+            NSString *path = [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
+            id<MTLLibrary> lib = lib_from_file(path, NULL);
+            if (lib && (!strncmp(name, "65a079a285d693a0", 16) || !strncmp(name, "eb021183bf9b0092", 16)))
+                lib = oot_raw_directory_library(path, lib);
+            sh = oot_make_mesh_reader(key, lib);
+            if (!sh) { MLOG("[RED] Cannot prewarm mesh vertex reader %s", name); return nil; }
+            dict[key] = sh;
+        }
+        return sh;
+    }
     if (!sh) { sh = shader_load(key, stage); if (sh) dict[key] = sh; }
     return sh;
 }
@@ -8877,13 +9617,13 @@ static void warm_start(void) {
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
     atomic_store(&g_warm_running, 1);
     if (atomic_load(&g_prepare_frontend)) warm_worker(paths);
-    else dispatch_async(q, ^{ warm_worker(paths); });
+    else classic_compile_async(q, ^{ warm_worker(paths); });
 }
 void mtl_prepare_start(void) {
     int expected = NVN_PREP_IDLE;
     if (!atomic_compare_exchange_strong(&g_prepare_state, &expected, NVN_PREP_LOADING)) return;
     atomic_store(&g_prepare_frontend, 1);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    classic_compile_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
             prepare_foreground_wait();
             const char *map = getenv("DM_NVN_SHMAP"), *msl = getenv("DM_MSL_DIR");
@@ -9697,10 +10437,10 @@ static bool oot_uniform_material_ids(NvShader *shader, uint32_t ids[3]);
 typedef struct {
     uint8_t argument, count;
     uint32_t values[6];
-} oot_fragment_pool_ids;
+} oot_material_pool_ids;
 
 static unsigned oot_exact_fragment_pool_mode(void);
-static bool oot_fragment_pool_ids_read(NvShader *shader, oot_fragment_pool_ids ids[2]);
+static bool oot_material_pool_ids_read(NvShader *shader, int stage, oot_material_pool_ids ids[2]);
 
 typedef struct {
     uint64_t frame;
@@ -9743,7 +10483,7 @@ static const legacy_pool_snapshot *oot_sparse_texture_table(const nvn_rbind *bin
         legacy_pool_snapshot snapshot;
         uint32_t length, used, ids[OOT_SPARSE_TEXTURE_IDS];
         uint64_t rid[OOT_SPARSE_TEXTURE_IDS], dummy;
-    } entries[48];
+    } entries[256];
     static unsigned next;
     for (unsigned i = 0; i < sizeof entries / sizeof *entries; ++i) {
         const typeof(entries[0]) *entry = &entries[i];
@@ -9770,8 +10510,10 @@ static const legacy_pool_snapshot *oot_sparse_texture_table(const nvn_rbind *bin
         return NULL;
     }
     memset(bytes, 0, DMSH_POOL_HEAD);
-    *(uint32_t *)bytes = (uint32_t)count;
-    ((uint32_t *)bytes)[1] = (uint32_t)base;
+    ((uint32_t *)bytes)[0] = (uint32_t)count;
+    ((uint32_t *)bytes)[1] = 0;
+    ((uint32_t *)bytes)[2] = (uint32_t)count;
+    ((uint32_t *)bytes)[3] = (uint32_t)base;
     uint64_t *table = (uint64_t *)(bytes + DMSH_POOL_HEAD);
     memset_pattern8(table, &dummy_rid, ((size_t)count + 1) * sizeof(uint64_t));
     table[count + 1] = 0;
@@ -9845,10 +10587,10 @@ static void prepare_argument_textures(NvShader *sh, int stage) {
     uint32_t material_ids[3], shadow_ids[OOT_SPARSE_TEXTURE_IDS];
     unsigned shadow_count = 0;
     const int mode = stage == 1 && !g_res_check_on ? oot_uniform_material_mode() : 0;
-    oot_fragment_pool_ids exact_ids[2];
+    oot_material_pool_ids exact_ids[2];
     const bool exact = stage == 1 && !g_res_check_on && sh->oot_pool_proof &&
         sh->oot_pool_proof->storage_register == 3 && oot_exact_fragment_pool_mode() == 3 &&
-        oot_fragment_pool_ids_read(sh, exact_ids);
+        oot_material_pool_ids_read(sh, stage, exact_ids);
     const bool mixed = oot_mixed_material_light(sh);
     const bool material = mode >= 3 && sh->oot_uniform_material && oot_uniform_material_ids(sh, material_ids);
     const bool shadow = mode == 4 && sh->oot_shadow_texture_table && oot_shadow_texture_ids(shadow_ids, &shadow_count);
@@ -9882,7 +10624,7 @@ static void prepare_argument_textures(NvShader *sh, int stage) {
         if (b->kind == NVN_RB_TEXP || b->kind == NVN_RB_SAMPP) {
             bool sampler = b->kind == NVN_RB_SAMPP;
             if ((unsigned)i >= NVN_REFL_MAXARG) MDIE("Invalid dynamic-pool reflection index %d", i);
-            const bool feedback = !sampler && legacy_pool_feedback_shader(sh->key);
+            const bool feedback = !sampler && !sh->rf.chain_v2 && legacy_pool_feedback_shader(sh->key);
             const legacy_pool_snapshot *snapshot = NULL;
             if (!sampler && !feedback) {
                 // The mixed program has two typed 2D pools. Argument 41
@@ -9892,7 +10634,7 @@ static void prepare_argument_textures(NvShader *sh, int stage) {
                 const bool material_binding = !mixed || b->aid == 41;
                 if (exact) {
                     for (unsigned a = 0; a < 2; ++a) {
-                        const oot_fragment_pool_ids *ids = &exact_ids[a];
+                        const oot_material_pool_ids *ids = &exact_ids[a];
                         if (!ids->count || ids->argument != b->aid) continue;
                         snapshot = oot_sparse_texture_table(b, ids->values, ids->count, S.tex_base,
                                                             nvn_dirty_now(), &g_oot_exact_pool_budget);
@@ -9985,6 +10727,8 @@ static bool oot_readonly_pool_argument_layout(NvShader *shader) {
                 case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI:
                 case NVN_RB_TEXP: case NVN_RB_SAMPP:
                 case NVN_RB_SUPPORT:
+                case NVN_RB_CBSIZE: case NVN_RB_SBLEN: case NVN_RB_BORDER:
+                case NVN_RB_SBUFP:
                     break;
                 default:
                     shader->ab_readonly_pool = 2;
@@ -10267,6 +11011,23 @@ static bool oot_shadow_texture_ids(uint32_t ids[OOT_SPARSE_TEXTURE_IDS], unsigne
     enum { light_offset = 96, light_stride = 96, maximum_span = 128u << 10 };
     if (binding->size < light_offset + sizeof(uint32_t) || binding->size > maximum_span)
         return false;
+    static struct {
+        uint64_t addr, size, write_epoch, job, pool_gen, sparse_gen, dirty_now;
+        unsigned count;
+        uint32_t ids[OOT_SPARSE_TEXTURE_IDS];
+    } shadow_cache;
+    const uint64_t pool_gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
+    const uint64_t sparse_gen = nvn_sparse_gen();
+    const uint64_t dirty_now = nvn_dirty_now();
+    if (shadow_cache.count && shadow_cache.addr == binding->addr && shadow_cache.size == binding->size &&
+        shadow_cache.write_epoch == g_gpu_write_epoch && shadow_cache.job == g_oot_foliage_replay_job &&
+        shadow_cache.pool_gen == pool_gen && shadow_cache.sparse_gen == sparse_gen &&
+        shadow_cache.dirty_now == dirty_now && !g_nubd && oot_material_finish_read(prior)) {
+        memcpy(ids, shadow_cache.ids, shadow_cache.count * sizeof *ids);
+        *count = shadow_cache.count;
+        ++g_oot_material_read_counts.shadow_ready;
+        return true;
+    }
     static uint32_t data[maximum_span / sizeof(uint32_t)];
     if (!oot_read_material_words(binding, 0, data, (unsigned)binding->size, prior)) {
         if (!g_oot_shadow_word_proof || !oot_material_same_replay() || !binding->addr ||
@@ -10286,6 +11047,11 @@ static bool oot_shadow_texture_ids(uint32_t ids[OOT_SPARSE_TEXTURE_IDS], unsigne
         ids[(*count)++] = id;
     }
     if (!*count || !oot_material_finish_read(prior)) return false;
+    shadow_cache.addr = binding->addr; shadow_cache.size = binding->size;
+    shadow_cache.write_epoch = g_gpu_write_epoch; shadow_cache.job = g_oot_foliage_replay_job;
+    shadow_cache.pool_gen = pool_gen; shadow_cache.sparse_gen = sparse_gen; shadow_cache.dirty_now = dirty_now;
+    shadow_cache.count = *count;
+    memcpy(shadow_cache.ids, ids, *count * sizeof *ids);
     static unsigned logged;
     if (++logged <= 6 || logged % 1200 == 0)
         MLOG("Ocarina shadow texture table: %u distinct IDs from %llu bound light bytes",
@@ -10343,8 +11109,7 @@ static bool oot_uniform_material_ids(NvShader *shader, uint32_t ids[3]) {
         static bool enabled;
         const uint64_t frame = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
         if (checked_frame != frame) {
-            const char *setting = getenv("DM_NVN_OOT_PROVEN_MATERIAL_POOLS");
-            enabled = setting && !strcmp(setting, "1");
+            enabled = oot_material_option("DM_NVN_OOT_PROVEN_MATERIAL_POOLS");
             checked_frame = frame;
         }
         if (!enabled) return false;
@@ -10377,35 +11142,67 @@ static bool oot_uniform_material_ids(NvShader *shader, uint32_t ids[3]) {
     return true;
 }
 
-static bool oot_fragment_pool_ids_read(NvShader *shader, oot_fragment_pool_ids result[2]) {
-    const oot_fragment_pool_proof *proof = shader->oot_pool_proof;
+static bool oot_material_pool_ids_read(NvShader *shader, int stage, oot_material_pool_ids result[2]) {
+    const oot_material_pool_proof *proof = shader->oot_pool_proof;
     if (!proof || !g_oot_material_exact_posts || !oot_material_same_replay()) return false;
-    uint32_t handles[2], base;
-    if (!oot_material_uniform_words(&S.ubo[1][1], 132, handles, sizeof handles, true) ||
-        !oot_material_uniform_words(&S.ubo[1][2], 748, &base, sizeof base, true)) return false;
+    unsigned masks[2] = {proof->pools[0].offsets, proof->pools[1].offsets};
+    const unsigned declared = masks[0] | masks[1];
+    uint32_t handles[2] = {0}, base = 0;
+    if (proof->select_material_rows) {
+        const unsigned count = declared & 0x0c ? 2 : 1;
+        if (!oot_material_uniform_words(&S.ubo[stage][1], 132, handles, count * sizeof *handles, true))
+            return false;
+        // The verified index selects its row with the high bits of its
+        // handle. Move only the words from that handle to the fallback row.
+        for (unsigned a = 0; a < 2; ++a) {
+            const unsigned available = masks[a];
+            masks[a] = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                unsigned pair = available & (3u << (2 * i));
+                if ((handles[i] & 0xc0000000u) != 0x80000000u)
+                    pair <<= 4 - 2 * i;
+                masks[a] |= pair & available;
+            }
+        }
+    } else if (!oot_material_uniform_words(&S.ubo[stage][1], 132, handles, sizeof handles, true)) {
+        return false;
+    }
+    const unsigned mask = masks[0] | masks[1];
+    const bool base_ready = !(mask & 0x0f) ||
+        oot_material_uniform_words(&S.ubo[stage][2], 748, &base, sizeof base, true);
     const unsigned storage_register = proof->storage_register ?: 1;
-    const p_bind_buf *storage = &S.ssbo[1][storage_register];
-    const unsigned mask = proof->pools[0].offsets | proof->pools[1].offsets;
+    const p_bind_buf *storage = &S.ssbo[stage][storage_register];
+    unsigned ready = 0;
     uint32_t words[6] = {0};
     for (unsigned i = 0; i < 6; ++i) {
-        if (!(mask & (1u << i))) continue;
+        if (!(mask & (1u << i)) || (i < 4 && !base_ready)) continue;
         const uint32_t row = i < 4
             ? ((base + (handles[i / 2] & 0xfffffu)) << 3) & 0x3ffffff8u : 0;
         const uint64_t offset = UINT64_C(4) * (row + 4 + (i % 2) * 2);
-        if (!oot_read_material_words(storage, offset, &words[i], sizeof words[i], true)) return false;
+        if (oot_read_material_words(storage, offset, &words[i], sizeof words[i], true))
+            ready |= 1u << i;
     }
+    if (!proof->select_material_rows && ready != mask) return false;
     for (unsigned a = 0; a < 2; ++a) {
-        result[a].argument = proof->pools[a].argument;
+        result[a].argument = shader->oot_pool_arg[a] >= 0 ? (uint8_t)shader->oot_pool_arg[a] : proof->pools[a].argument;
         result[a].count = 0;
+        if ((ready & masks[a]) != masks[a]) continue;
         for (unsigned i = 0; i < 6; ++i) {
-            if (!(proof->pools[a].offsets & (1u << i))) continue;
+            if (!(masks[a] & (1u << i))) continue;
             const uint32_t index = words[i] & 0xfffffu;
             unsigned j = 0;
             while (j < result[a].count && result[a].values[j] != index) ++j;
             if (j == result[a].count) result[a].values[result[a].count++] = index;
         }
+        // A guarded storage load can supply zero without reading its word.
+        // In a rebased descriptor table, index zero may name a real texture.
+        if (proof->zero_texture && result[a].count && result[a].count < sizeof result[a].values / sizeof *result[a].values) {
+            unsigned j = 0;
+            while (j < result[a].count && result[a].values[j] != 0) ++j;
+            if (j == result[a].count) result[a].values[result[a].count++] = 0;
+        }
     }
-    return oot_material_finish_read(true);
+    return (result[0].count || result[1].count) && oot_material_finish_read(true);
 }
 
 static unsigned oot_exact_fragment_pool_mode(void) {
@@ -10449,10 +11246,10 @@ static bool oot_full_direct_plan_declared(const OotDescriptorPlan *plan, MTLRend
 
 static bool oot_use_texture_ids(id<MTLCommandEncoder> encoder, const legacy_pool_snapshot *pool,
         const nvn_rbind *binding, const uint32_t *ids, unsigned count, MTLRenderStages stages, bool enable) {
-    if (count > OOT_EXACT_TEXTURE_IDS || !pool->page_map || pool->base != S.tex_base || pool->feedback ||
+    if (!count || count > OOT_SPARSE_TEXTURE_IDS || !pool->page_map || pool->base != S.tex_base || pool->feedback ||
         (binding->dtt != MTLTextureType2D && binding->dtt != MTLTextureType2DArray)) return false;
     const void *buffer = (__bridge void *)pool->buffer, *pages = (__bridge void *)pool->page_map;
-    oot_texture_id_declaration *cached = enable && legacy_use_dedup_on() ?
+    oot_texture_id_declaration *cached = enable && count <= OOT_EXACT_TEXTURE_IDS && legacy_use_dedup_on() ?
         oot_texture_id_cache(pool, ids, count, stages) : NULL;
     if (cached && cached->epoch == g_legacy_use.epoch && cached->buffer == buffer &&
         cached->pages == pages && cached->stages == stages && cached->count == count &&
@@ -10464,7 +11261,7 @@ static bool oot_use_texture_ids(id<MTLCommandEncoder> encoder, const legacy_pool
         pool->base < 0 || length > UINT32_MAX - (uint32_t)pool->base) return false;
     const uint64_t *table = (const uint64_t *)(bytes + DMSH_POOL_HEAD);
     const uint64_t dummy = table[length];
-    id<MTLTexture> textures[OOT_EXACT_TEXTURE_IDS];
+    id<MTLTexture> __unsafe_unretained textures[OOT_SPARSE_TEXTURE_IDS];
     unsigned used = 0;
     for (unsigned i = 0; i < count; ++i) {
         const uint32_t index = MIN(ids[i] & 0xfffffu, length);
@@ -10589,6 +11386,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
             if (!memcmp(sh->key, keys[i], 16)) { raster_storage = true; break; }
     }
     bounded_storage |= sh->checked_fragment || foliage_storage || raster_storage || (nvn_stage == 4 && sh->checked_mesh);
+    if (sh->rf.chain_v2) bounded_storage = false;
     // Keep words 0-15 compatible with the previously packaged SSBO ABI.
     // The seven companion shaders read verified uniform byte lengths at 16-31.
     bool uniform_bounds = raster_storage && legacy_pool_feedback_shader(sh->key);
@@ -10600,12 +11398,12 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         pool_cache = oot_raw_game() && value && !strcmp(value, "1");
     }
     const typeof(g_legacy_prepared_pools[0]) *prepared_pool = &g_legacy_prepared_pools[nvn_stage];
-    const bool readonly_pool = pool_cache && sh->rf.pool && nvn_stage <= 1 && metal_vertex >= 0 &&
-        !g_fb_n && !g_res_check_on && prepared_pool->shader == sh &&
+    const bool readonly_pool = pool_cache && nvn_stage <= 1 && metal_vertex >= 0 &&
+        !g_fb_n && !g_res_check_on && (!sh->rf.pool || prepared_pool->shader == sh) &&
         oot_readonly_pool_argument_layout(sh);
-    const bool can_reuse_pool = readonly_pool && sh->ab_pool_revision == prepared_pool->revision &&
+    const bool can_reuse_pool = readonly_pool && sh->rf.pool && sh->ab_pool_revision == prepared_pool->revision &&
         sh->ab_pool_encoder == g_legacy_use.epoch;
-    if (!oot_raw && !bounded_storage && (!sh->rf.pool || can_reuse_pool) && !passdump() && !g_args_dirty[nvn_stage] && sh->ab_buf && sh->ab_pass == g_pass.serial && nvn_stage != 5 && nvn_stage != 2 && !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst)) {
+    if ((!oot_raw || readonly_pool) && !bounded_storage && (!sh->rf.pool || can_reuse_pool) && !passdump() && !g_args_dirty[nvn_stage] && sh->ab_buf && sh->ab_pass == g_pass.serial && nvn_stage != 5 && nvn_stage != 2 && !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst)) {
         bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
         g_stat_args_reuse++;
         if (can_reuse_pool) {
@@ -10628,6 +11426,15 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
     memset(slots, 0, direct && sh->arg_len ? arg_len : sizeof slots);
     const bool binding_compute = nvn_stage == 5 || nvn_stage == 2 || mesh_compute_lane;
     const int material_mode = sh->oot_uniform_material && nvn_stage == 1 && !binding_compute ? oot_uniform_material_mode() : 0;
+    // The mixed shader's checked main0_u bitcasts the same sampling body's output.
+    const bool exact_shadow = sh->oot_shadow_texture_table && nvn_stage == 1 && !binding_compute &&
+        oot_retained_material_default() && oot_uniform_material_mode() >= 2 &&
+        !sh->has_dual && (!sh->specialized || sh->rf.chain_v2) && !sh->checked_fragment && !sh->depth_out &&
+        [sh->fn.name isEqualToString:@"main0"] &&
+        (!sh->fn_u || (!strcmp(sh->key, "0234f634ed411a85_b") && [sh->fn_u.name isEqualToString:@"main0_u"]));
+    uint32_t shadow_ids[OOT_SPARSE_TEXTURE_IDS];
+    unsigned shadow_count = 0;
+    bool shadow_checked = false, shadow_ready = false;
     uint32_t material_ids[3] = {0};
     const bool material_ready = material_mode && material_mode <= 2 && oot_uniform_material_ids(sh, material_ids);
     if (material_mode && material_mode <= 2) {
@@ -10636,8 +11443,10 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         if (++attempted <= 8 || attempted % 1200 == 0)
             MLOG("Ocarina uniform material reads ready %u/%u (mode %d)", ready, attempted, material_mode);
     }
-    oot_fragment_pool_ids exact_ids[2];
-    const bool exact_candidate = nvn_stage == 1 && !binding_compute && !g_res_check_on && sh->oot_pool_proof;
+    oot_material_pool_ids exact_ids[2];
+    const bool exact_candidate = nvn_stage == sh->stage && !binding_compute && !g_res_check_on && sh->oot_pool_proof &&
+        (nvn_stage == 1 || (nvn_stage == 0 && !S.tf_on &&
+            !atomic_load_explicit(&sh->oot_unverified_nonpoint_pool, memory_order_acquire)));
     bool exact_checked = false, exact_pool = false;
     const MTLRenderStages binding_stages = binding_compute ? 0 :
         nvn_stage == 0 ? MTLRenderStageVertex : nvn_stage == 1 ? MTLRenderStageFragment :
@@ -10655,16 +11464,23 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
     int min_candidate = min_reduction_candidate(sh); min_reduction_binding min_binding = {0};
     int color_diag = color_diag_begin(sh, nvn_stage), color_lines = 0;
     uint32_t bmask = 0; float bk[DMSH_BORDER_SAMPLERS][4] = {{0}};
+    uint32_t sblen_tmp[64] = {0}; int sblen_aid = -1;
+    uint32_t *sblen = sh->rf.sblen ? sblen_tmp : NULL;
+    uint64_t sblen_gpu = 0; id<MTLBuffer> sblen_buf = nil;
     id<MTLBuffer> raw_writer_map = nil;
     size_t raw_writer_rows = 0;
     for (int i = 0; i < sh->rf.nb; i++) {
         const nvn_rbind *b = &sh->rf.b[i];
         int reg = b->reg, aid = b->aid;
         if (oot_raw && b->kind == NVN_RB_GMEM) {
-            slots[aid] = oot_raw_map_bind(en, nvn_stage, metal_vertex, b->rw, known_writer, writer_count);
-            if (b->rw) {
-                raw_writer_map = g_oot_raw_map;
-                raw_writer_rows = g_oot_raw_rows;
+            if (sh->rf.chain_v2) {
+                slots[aid] = oot_raw_map_bind_v2(en, nvn_stage, metal_vertex, b->rw);
+            } else {
+                slots[aid] = oot_raw_map_bind(en, nvn_stage, metal_vertex, b->rw, known_writer, writer_count);
+                if (b->rw) {
+                    raw_writer_map = g_oot_raw_map;
+                    raw_writer_rows = g_oot_raw_rows;
+                }
             }
         } else if (oot_raw && b->kind == NVN_RB_GMEML) {
             slots[aid] = oot_raw_log_bind(en, nvn_stage, metal_vertex, sh->key,
@@ -10783,7 +11599,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 MDIE("Dynamic descriptor pool was not prepared before encoding: %s binding %d", sh->key, i);
             const legacy_pool_snapshot *pool = &prepared->pools[i];
             legacy_hold_descriptor_table(pool->buffer, pool->held_pages ?: pool->textures, pool->samplers);
-            slots[aid] = pool->gpu;
+            slots[aid] = sh->rf.chain_v2 ? pool->gpu : (pool->gpu + DMSH_POOL_HEAD_V1);
             USE(pool->buffer, MTLResourceUsageRead);
             if (pool->feedback) USE(pool->feedback, MTLResourceUsageRead | MTLResourceUsageWrite);
             if (__builtin_expect(g_res_check_on, 0)) {
@@ -10797,7 +11613,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 bool narrowed = check_exact && oot_full_direct_plan_declared(pool->plan, binding_stages);
                 if (check_exact && !narrowed && !exact_checked) {
                     exact_checked = true;
-                    exact_pool = oot_fragment_pool_ids_read(sh, exact_ids);
+                    exact_pool = oot_material_pool_ids_read(sh, nvn_stage, exact_ids);
                     if (sh->oot_pool_proof->use_exact_residency) {
                         const uint64_t attempts = ++sh->oot_residency_attempts;
                         sh->oot_residency_admitted += exact_pool;
@@ -10808,7 +11624,7 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 }
                 if (check_exact && !narrowed && exact_pool) {
                     for (unsigned a = 0; a < 2; ++a) {
-                        const oot_fragment_pool_ids *ids = &exact_ids[a];
+                        const oot_material_pool_ids *ids = &exact_ids[a];
                         if (ids->count && ids->argument == b->aid)
                             narrowed = oot_use_texture_ids(en, pool, b, ids->values, ids->count, binding_stages, true);
                     }
@@ -10816,11 +11632,25 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 if (!narrowed && material_ready && b->kind == NVN_RB_TEXP &&
                     (!oot_mixed_material_light(sh) || b->aid == 41))
                     narrowed = oot_use_uniform_material(en, pool, b, material_ids, binding_stages, material_mode == 2);
+                if (!narrowed && exact_shadow && pool->plan && !pool->feedback &&
+                    b->kind == NVN_RB_TEXP && b->dtt == MTLTextureType2D &&
+                    (!oot_mixed_material_light(sh) || b->aid == 43)) {
+                    // Keep the ordinary descriptor buffer and its object owners.
+                    // A verified light table selects the resources to declare.
+                    narrowed = oot_full_direct_plan_declared(pool->plan, binding_stages);
+                    if (!narrowed && !shadow_checked) {
+                        shadow_checked = true;
+                        shadow_ready = oot_shadow_texture_ids(shadow_ids, &shadow_count);
+                    }
+                    if (!narrowed && shadow_ready)
+                        narrowed = oot_use_texture_ids(en, pool, b, shadow_ids, shadow_count, binding_stages, true);
+                }
                 if (pool->plan && !narrowed) oot_declare_pages(en, pool->plan, binding_compute, binding_stages,
                     oot_texture_read_heaps_on() ||
                     (sh->oot_heap_sample && binding_stages == MTLRenderStageFragment), sh->key,
                     g_oot_mesh_raster_vertices != nil,
-                    sh->oot_heap_sample && !binding_compute && binding_stages == MTLRenderStageFragment);
+                    sh->oot_heap_sample && !binding_compute && binding_stages == MTLRenderStageFragment,
+                    b->aid, check_exact, exact_pool, shadow_checked, shadow_ready);
             }
         } else if (b->kind == NVN_RB_IMG) {   // Writable texture: NVN image slot r (BindImages) ↔ D3D u_r
             int tid = reg < 32 ? (int)(S.img[nvn_stage][reg] & 0xfffff) : 0;
@@ -10940,6 +11770,14 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
             if (u && u->addr && mtl_gpu_addr(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu)) {
                 use_rec("buf", u->addr, u->size, 0, NULL);
                 slots[aid] = gpu;
+                if (sblen && b->sbx && b->sbx <= 32) {
+                    uint64_t blen = ((__bridge id<MTLBuffer>)mb).length;
+                    uint64_t before = mo <= blen ? mo >> 2 : 0;
+                    uint64_t total = mo <= blen ? before + ((blen - mo) >> 2) : 0;
+                    if (total > UINT32_MAX) { total = UINT32_MAX; if (before > total) before = total; }
+                    sblen[2 * (b->sbx - 1)] = (uint32_t)before;
+                    sblen[2 * (b->sbx - 1) + 1] = (uint32_t)total;
+                }
                 if (bounded_storage && b->kind == NVN_RB_SBUFP && (!b->rw || foliage_storage || color_pointer))
                     storage_words[reg] = (uint32_t)MIN(u->size / 4, UINT32_MAX);
                 id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)mb;
@@ -11041,8 +11879,56 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
             id<MTLBuffer> db; size_t doff = arena_alloc(DMSH_PUSH_SIZE, &db);
             memcpy((uint8_t *)db.contents + doff, S.push[nvn_stage == 5 ? 1 : 0], DMSH_PUSH_SIZE);
             slots[aid] = legacy_buffer_gpu(db) + doff; USE(db, MTLResourceUsageRead);
+        } else if (b->kind == NVN_RB_CBSIZE) {
+            uint32_t d[16] = {0};
+            if ((unsigned)nvn_stage < 6) {
+                for (int r = 0; r < DMSH_CBSIZE_SLOTS; ++r) {
+                    const p_bind_buf *u = &S.ubo[nvn_stage][r];
+                    if (u->addr) d[r] = u->size < 65536 ? (uint32_t)((u->size + 255) & ~255ull) : 65536;
+                }
+            }
+            static struct { uint64_t sub; const void *arena; uint32_t d[16]; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; } cb_cache[6];
+            id<MTLBuffer> db = nil; uint64_t cb_gpu = 0;
+            if ((unsigned)nvn_stage < 6 && cb_cache[nvn_stage].sub == g_sub_serial &&
+                cb_cache[nvn_stage].arena == (__bridge const void *)g_cur_arena && cb_cache[nvn_stage].buf &&
+                !memcmp(cb_cache[nvn_stage].d, d, sizeof d)) {
+                db = cb_cache[nvn_stage].buf; cb_gpu = cb_cache[nvn_stage].gpu;
+            } else {
+                size_t doff = arena_alloc(sizeof d, &db);
+                memcpy((uint8_t *)db.contents + doff, d, sizeof d);
+                cb_gpu = g_cur_arena->gpu + doff;
+                if ((unsigned)nvn_stage < 6) {
+                    cb_cache[nvn_stage].sub = g_sub_serial; cb_cache[nvn_stage].arena = (__bridge const void *)g_cur_arena;
+                    memcpy(cb_cache[nvn_stage].d, d, sizeof d);
+                    cb_cache[nvn_stage].buf = db; cb_cache[nvn_stage].gpu = cb_gpu;
+                }
+            }
+            slots[aid] = cb_gpu; USE(db, MTLResourceUsageRead);
+        } else if (b->kind == NVN_RB_SBLEN) {
+            sblen_aid = aid;
         } else if (b->kind == NVN_RB_BORDER) continue;
         else RED_ONCE(46, "绑定种类 %d 未实现", b->kind);
+    }
+    if (sblen_aid >= 0) {
+        int reg = 0;
+        static struct { uint64_t sub; const void *arena; uint32_t w[64]; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; } sb_cache[6];
+        if ((unsigned)nvn_stage < 6 && sb_cache[nvn_stage].sub == g_sub_serial &&
+            sb_cache[nvn_stage].arena == (__bridge const void *)g_cur_arena && sb_cache[nvn_stage].buf &&
+            !memcmp(sb_cache[nvn_stage].w, sblen_tmp, sizeof sblen_tmp)) {
+            sblen_buf = sb_cache[nvn_stage].buf; sblen_gpu = sb_cache[nvn_stage].gpu;
+        } else {
+            size_t sboff = arena_alloc(DMSH_SBLEN_BYTES, &sblen_buf);
+            uint8_t *dst = (uint8_t *)sblen_buf.contents + sboff;
+            memcpy(dst, sblen_tmp, sizeof sblen_tmp);
+            memset(dst + sizeof sblen_tmp, 0, DMSH_SBLEN_BYTES - sizeof sblen_tmp);
+            sblen_gpu = g_cur_arena->gpu + sboff;
+            if ((unsigned)nvn_stage < 6) {
+                sb_cache[nvn_stage].sub = g_sub_serial; sb_cache[nvn_stage].arena = (__bridge const void *)g_cur_arena;
+                memcpy(sb_cache[nvn_stage].w, sblen_tmp, sizeof sblen_tmp);
+                sb_cache[nvn_stage].buf = sblen_buf; sb_cache[nvn_stage].gpu = sblen_gpu;
+            }
+        }
+        slots[sblen_aid] = sblen_gpu; USE(sblen_buf, MTLResourceUsageRead);
     }
     if (sh->rf.border) {
         int reg = 0, aid = sh->rf.b[sh->rf.border - 1].aid;
@@ -11483,12 +12369,12 @@ static void lp_finish(void) {
         [b copyFromTexture:ref sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:br destinationOffset:0 destinationBytesPerRow:bpp destinationBytesPerImage:bpp];
     enc_b_end(b);
         unsigned long long pass = [e[3] unsignedLongLongValue], ser = [e[5] unsignedLongLongValue]; int idx = [e[4] intValue];
-        [dcb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c;
+        [dcb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { (void)c;
             const uint8_t *p = bt.contents, *r = br.contents; uint64_t left = 0; char at[96] = ""; size_t ao = 0;
             for (NSUInteger k = 0; k < W * H; k++) if (!memcmp(p + k * bpp, r, bpp)) { if (left++ < 4) ao += snprintf(at + ao, sizeof at - ao, " (%lu,%lu)", (unsigned long)(k % W), (unsigned long)(k / W)); }
             if (left) MLOG("【红】读入可省探针：通道 %llu c%d ser=%llu lv%lu sl%lu %lux%lu 剩哨兵像素 %llu，前几个位置%s", pass, idx, ser, (unsigned long)lv, (unsigned long)sl, (unsigned long)W, (unsigned long)H, (unsigned long long)left, at);
             else MLOG("读入可省探针：通道 %llu c%d ser=%llu lv%lu sl%lu %lux%lu 全覆盖（哨兵剩 0）", pass, idx, ser, (unsigned long)lv, (unsigned long)sl, (unsigned long)W, (unsigned long)H);
-        }];
+        })];
     }
     [dcb commit];
 }
@@ -11598,7 +12484,13 @@ static int sdx_bucket(uint64_t ser, int add) {   // Returns the bucket number; r
 static const uint8_t **g_sdx_op; static uint32_t g_sdx_nop, g_sdx_opcap;
 static uint32_t g_exec_seq;   // Sequence number of the current operation during replay
 static bool g_oot_visibility_lookahead, g_oot_visibility_elide;
+static bool g_oot_reflection_visibility_elide, g_oot_visibility_next_reset;
 static bool g_oot_visibility_known, g_oot_visibility_resets;
+
+__attribute__((visibility("hidden")))
+void mtl_oot_next_visibility_reset(bool reset) {
+    g_oot_visibility_next_reset = reset;
+}
 static unsigned oot_cube_seed_mode(void);
 
 static uint64_t g_pp_slot[6][NTEX + 32]; static const prog_t *g_pp_prog, *g_pp_cprog; static const p_set_rt *g_pp_rt; static uint32_t g_pp_rtseq;
@@ -11660,11 +12552,13 @@ static void sdx_walk(const uint8_t *p, int depth) {
 void mtl_sub_index(const uint64_t *h, int n) {   // Start of submit (hle_nvn.c QueueSubmitCommands): build this submit's store lookahead index
     g_xv_ntouch = 0; g_sdx_n = g_sdx_nop = 0; g_rtx_n = g_drx_n = 0; g_exec_seq = 0; g_sdx_ok = tbdr_on();
     g_oot_visibility_known = g_oot_visibility_resets = false;
-    g_oot_visibility_elide = g_oot_visibility_lookahead = false;
+    g_oot_visibility_elide = g_oot_visibility_lookahead = g_oot_reflection_visibility_elide = false;
     if (oot_raw_game()) {
         const char *setting = getenv("DM_NVN_OOT_UNUSED_VISIBILITY");
         g_oot_visibility_elide = setting && !strcmp(setting, "1");
-        g_oot_visibility_lookahead = g_oot_visibility_elide || oot_cube_seed_mode() != 0;
+        g_oot_reflection_visibility_elide = !setting;
+        g_oot_visibility_lookahead = g_oot_visibility_elide || g_oot_reflection_visibility_elide ||
+                                     oot_cube_seed_mode() != 0;
     }
 
     if (!g_sdx_ok) { g_xv_n = 0; g_xv_block = 1; return; }   // Index unavailable: clear the ledger and add nothing in this submit (the next touch cannot be verified)
@@ -12287,10 +13181,9 @@ static int zskip_view_zero(int tid) {
     for (int l = 0; l < nl; l++) for (int s = 0; s < ns; s++) if (!zskip_has(t->serial, lv0 + l, sl0 + s)) return 0;
     return 1;
 }
-// A sample count can be used by several reports, including reports in a later
-// submission. Only omit samples if the next relevant command in this
-// submission is a reset. The store-elision index is off on this renderer
-// because it cannot yet prove every bindless texture read.
+// A sample count can feed reports in later physical submissions. It is
+// unobservable only if the next operation on this queue resets the counter.
+// Keep the proof local to this submission and its queued continuation.
 static bool oot_visibility_dead(void) {
     if (!g_oot_visibility_lookahead || !g_exec_cur || !g_exec_next || g_ret_n > 8 ||
         g_fz.active || g_defer_nact || g_defer_replaying || g_slice_replaying || g_frz_state)
@@ -12309,7 +13202,10 @@ static bool oot_visibility_dead(void) {
     memcpy(cursor.ret, g_ret, (size_t)g_ret_n * sizeof cursor.ret[0]);
     for (unsigned count = 0; count < 32768; ++count) {
         const void *args;
-        if (!fz_next(&cursor, NULL, &header, &args)) break;
+        if (!fz_next(&cursor, NULL, &header, &args)) {
+            if (!cursor.bad && !cursor.p) g_oot_visibility_resets = g_oot_visibility_next_reset;
+            break;
+        }
         if (header.op != OP_RESET_COUNTER && header.op != OP_REPORT_COUNTER) continue;
         uint64_t type;
         memcpy(&type, args, sizeof type);
@@ -12927,7 +13823,7 @@ static void fb_prepare(NvProg *pr) {
                 RED_ONCE(80, "同通道反馈采样：采样视图不是附件那一级那一层的单级二维视图（类型 %lu 级 %lu+%lu 层 %lu，附件 级 %d 层 %d，着色器 %s），照旧", (unsigned long)t.textureType, (unsigned long)tl, (unsigned long)t.mipmapLevelCount, (unsigned long)ts, lv, sl, fs->key);
                 continue; }
             NSUInteger w = MAX(base.width >> lv, 1ul), h = MAX(base.height >> lv, 1ul);
-            const bool oot_scene_depth = (w == 1440 && h == 810) || (w == 960 && h == 540);
+            const bool oot_scene_depth = oot_scene_size(w, h);
             if (depth && (base.pixelFormat != MTLPixelFormatDepth32Float || !oot_scene_depth))
                 continue;
             id<MTLTexture> snap = fb_snap_tex(base.pixelFormat, w, h); if (!snap) continue;
@@ -13100,9 +13996,18 @@ static void fan_ib_make(void) {
 static const char k_safe_indirect_msl[] =
 "#include <metal_stdlib>\nusing namespace metal;\n"
 "struct P { uint kind, indexCap, ordinal, hasCount, prim, indexSize, outCap, pad; };\n"
-"kernel void safe_args(device const uint *r [[buffer(0)]], device const uint *mc [[buffer(1)]], device uint *o [[buffer(2)]], constant P &p [[buffer(3)]], device uint *drv [[buffer(6)]]) {\n"
 // NVN2 {workgroupCount, firstWorkgroup}, as established in nxnative #1312.
-"  if (p.kind == 3 || p.kind == 4) { uint n=r[0], first=r[1]; n=(n<=65535u && n<=0xffffffffu-first)? n:0; o[0]=p.kind==4?max(1u,(n+1023u)/1024u):n; o[1]=1; o[2]=1; o[3]=0; o[4]=p.kind==4?n:first; o[5]=first; return; }\n"
+"kernel void safe_mesh_args(device const uint *r [[buffer(0)]], device uint *o [[buffer(2)]], constant P &p [[buffer(3)]]) {\n"
+"  uint n=r[0], first=r[1]; n=(n<=65535u && n<=0xffffffffu-first)? n:0;\n"
+"  if (p.kind==5) {\n"
+"    o[0]=n; o[1]=1; o[2]=1; o[3]=0;\n"
+"    o[4]=max(1u,(n+1023u)/1024u); o[5]=1; o[6]=1; o[7]=0;\n"
+"    o[8]=n; o[9]=first; o[10]=0; o[11]=0;\n"
+"  } else {\n"
+"    o[0]=p.kind==4?max(1u,(n+1023u)/1024u):n; o[1]=1; o[2]=1; o[3]=0; o[4]=p.kind==4?n:first; o[5]=first;\n"
+"  }\n"
+"}\n"
+"kernel void safe_args(device const uint *r [[buffer(0)]], device const uint *mc [[buffer(1)]], device uint *o [[buffer(2)]], constant P &p [[buffer(3)]], device uint *drv [[buffer(6)]]) {\n"
 "  bool live = !p.hasCount || p.ordinal < mc[0]; uint n = live ? r[0] : 0, inst = live ? r[1] : 0;\n"
 "  if (inst > (1u << 20)) { n = 0; inst = 0; }\n"
 "  drv[0x644/4] = p.indexSize ? r[4] : r[3];\n"
@@ -13149,7 +14054,7 @@ static int safe_indirect_take(const p_draw *dw, const p_draw_idx *di, const uint
 
 static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEncoder> ce,
                                 id<MTLComputePipelineState> ps_args, id<MTLComputePipelineState> ps_expand,
-                                id<MTLComputePipelineState> ps_snapshot) {
+                                id<MTLComputePipelineState> ps_mesh, id<MTLComputePipelineState> ps_snapshot) {
     const p_draw *dw = entry->arrays ? &entry->dw : NULL;
     const p_draw_idx *di = entry->arrays ? NULL : &entry->di;
     safe_indirect_draw *out = &entry->out;
@@ -13165,14 +14070,6 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
     typedef struct { uint32_t kind, index_cap, ordinal, has_count, prim, index_size, out_cap, pad; } safe_param;
     safe_param p = {.ordinal = (uint32_t)(dw ? dw->mdi_i : di->mdi_i), .has_count = cnt != 0,
                     .prim = (uint32_t)(dw ? dw->prim : di->prim), .out_cap = SAFE_INDIRECT_INDEX_CAP};
-    id<MTLBuffer> ab; size_t ao = arena_alloc(32, &ab);
-    id<MTLBuffer> db; size_t doff = arena_alloc(DRV_SIZE, &db);
-    memset((uint8_t *)db.contents + doff, 0, DRV_SIZE);
-    out->args = ab; out->args_off = ao; out->index = nil; out->index_off = out->index_len = 0; out->indexed = 0;
-    out->drv0 = db; out->drv0_off = doff; out->drv0_gpu = legacy_buffer_gpu(db) + doff;
-    if (!g_safe_indirect_fence) g_safe_indirect_fence = [g_dev newFence];
-    out->fence = g_safe_indirect_fence;
-
     int special = di && (di->itype == 0 || di->prim == 6 || di->prim == 7);
     void *iv = NULL; uint64_t io = 0; NSUInteger isz = di ? (di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4) : 0;
     if (di) {
@@ -13180,6 +14077,19 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
         p.index_cap = (uint32_t)MIN(((__bridge id<MTLBuffer>)iv).length - io, (NSUInteger)UINT32_MAX) / (uint32_t)isz;
         p.index_size = (uint32_t)isz;
     }
+    id<MTLBuffer> ab; size_t ao = arena_alloc(mesh_indirect ? 48 : 32, &ab);
+    out->args = ab; out->args_off = ao; out->index = nil; out->index_off = out->index_len = 0; out->indexed = 0;
+    // The mesh companion uses the launch words directly. A driver constant
+    // block is needed only for ordinary vertex draws with a base instance.
+    id<MTLBuffer> db = nil; size_t doff = 0;
+    if (!mesh_indirect) {
+        doff = arena_alloc(DRV_SIZE, &db);
+        memset((uint8_t *)db.contents + doff, 0, DRV_SIZE);
+        out->drv0 = db; out->drv0_off = doff; out->drv0_gpu = legacy_buffer_gpu(db) + doff;
+    }
+    if (!g_safe_indirect_fence) g_safe_indirect_fence = [g_dev newFence];
+    out->fence = g_safe_indirect_fence;
+
     if (dw && (dw->prim == 6 || dw->prim == 7)) {
         if (dw->prim == 7) quad_ib_make(); else fan_ib_make();
         out->indexed = 1; out->index = dw->prim == 7 ? g_quad_ib : g_fan_ib; out->index_type = MTLIndexTypeUInt32;
@@ -13187,10 +14097,10 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
     } else if (di && !special) {
         out->indexed = 1; out->index = (__bridge id<MTLBuffer>)iv; out->index_off = (NSUInteger)io;
         out->index_len = out->index.length - out->index_off; out->index_type = di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32; p.kind = 1;
-    } else if (!di) p.kind = mesh_indirect ? (dw->count ? 4 : 3) : 0;
+    } else if (!di) p.kind = mesh_indirect ? (dw->count == 2 ? 5 : dw->count ? 4 : 3) : 0;
 
     [ce setBuffer:(__bridge id<MTLBuffer>)rv offset:(NSUInteger)ro atIndex:0];
-    [ce setBuffer:(__bridge id<MTLBuffer>)cv offset:(NSUInteger)co atIndex:1];
+    if (!mesh_indirect) [ce setBuffer:(__bridge id<MTLBuffer>)cv offset:(NSUInteger)co atIndex:1];
     id<MTLBuffer> snapshot = nil; size_t snapshot_off = 0;
     if (!mesh_indirect && ps_snapshot && geometry_diag_frame() && g_commit_blocks && g_geom_diag.indirect < 512) {
         snapshot_off = arena_alloc(32, &snapshot);
@@ -13201,18 +14111,21 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
         legacy_use_resource(ce, snapshot, MTLResourceUsageWrite, 1);
         enc_c_pso(ce, ps_snapshot); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     }
-    [ce setBuffer:ab offset:ao atIndex:2]; [ce setBytes:&p length:sizeof p atIndex:3]; [ce setBuffer:db offset:doff atIndex:6];
+    [ce setBuffer:ab offset:ao atIndex:2]; [ce setBytes:&p length:sizeof p atIndex:3];
     legacy_use_resource(ce, (__bridge id<MTLBuffer>)rv, MTLResourceUsageRead, 1);
-    legacy_use_resource(ce, (__bridge id<MTLBuffer>)cv, MTLResourceUsageRead, 1);
     legacy_use_resource(ce, ab, MTLResourceUsageWrite, 1);
-    legacy_use_resource(ce, db, MTLResourceUsageWrite, 1);
+    if (!mesh_indirect) {
+        [ce setBuffer:db offset:doff atIndex:6];
+        legacy_use_resource(ce, (__bridge id<MTLBuffer>)cv, MTLResourceUsageRead, 1);
+        legacy_use_resource(ce, db, MTLResourceUsageWrite, 1);
+    }
     if (special) {
         id<MTLBuffer> xb; size_t xo = arena_alloc((size_t)SAFE_INDIRECT_INDEX_CAP * 4, &xb);
         out->indexed = 1; out->index = xb; out->index_off = xo; out->index_len = (size_t)SAFE_INDIRECT_INDEX_CAP * 4; out->index_type = MTLIndexTypeUInt32;
         [ce setBuffer:(__bridge id<MTLBuffer>)iv offset:(NSUInteger)io atIndex:4]; [ce setBuffer:xb offset:xo atIndex:5];
         legacy_use_resource(ce, (__bridge id<MTLBuffer>)iv, MTLResourceUsageRead, 1); legacy_use_resource(ce, xb, MTLResourceUsageWrite, 1);
         enc_c_pso(ce, ps_expand); enc_c_dispatch(ce, MTLSizeMake(SAFE_INDIRECT_INDEX_CAP / 64, 1, 1), MTLSizeMake(64, 1, 1));
-    } else { enc_c_pso(ce, ps_args); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
+    } else { enc_c_pso(ce, mesh_indirect ? ps_mesh : ps_args); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); }
     static _Atomic uint32_t diag_n;
     uint32_t diag_i = atomic_fetch_add_explicit(&diag_n, 1, memory_order_relaxed);
     if (diag_i < 128 && g_commit_blocks) {
@@ -13220,10 +14133,11 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
         uint32_t keep_ordinal = p.ordinal, keep_kind = p.kind, keep_cap = p.index_cap;
         [g_commit_blocks addObject:^{
             const uint32_t *v = (const uint32_t *)((const uint8_t *)keep.contents + keep_off);
-            const uint32_t *dv = (const uint32_t *)((const uint8_t *)keep_drv.contents + keep_drv_off);
+            const uint8_t *driver = keep_drv.contents;
+            const uint32_t base_instance = driver ? *(const uint32_t *)(driver + keep_drv_off + 0x644) : 0;
             MLOG("safe-indirect result #%u kind=%u source=%#llx multi=%#llx[%u] cap=%u -> %u,%u,%u,%d,%u drvBaseInstance=%u",
                  diag_i, keep_kind, (unsigned long long)keep_ind, (unsigned long long)keep_cnt, keep_ordinal, keep_cap,
-                 v[0], v[1], v[2], (int32_t)v[3], keep_kind ? v[4] : 0, dv[0x644 / 4]);
+                 v[0], v[1], v[2], (int32_t)v[3], keep_kind ? v[4] : 0, base_instance);
         }];
     }
     if (snapshot) {
@@ -13247,19 +14161,21 @@ static int safe_indirect_encode(safe_indirect_ent *entry, id<MTLComputeCommandEn
 static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_indirect_draw *out) {
     uint64_t ind = dw ? dw->ind : di->ind;
     if (!ind) return 1;
-    static id<MTLComputePipelineState> ps_args, ps_expand, ps_snapshot; static int failed;
+    static id<MTLComputePipelineState> ps_args, ps_expand, ps_mesh, ps_snapshot; static int failed;
     if (failed) return 0;
     if (!ps_args) {
         NSError *error = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_safe_indirect_msl) options:nil error:&error];
         id<MTLFunction> fa = [lib newFunctionWithName:@"safe_args"], fe = [lib newFunctionWithName:@"safe_expand"];
+        id<MTLFunction> fm = [lib newFunctionWithName:@"safe_mesh_args"];
         ps_args = fa ? [g_dev newComputePipelineStateWithFunction:fa error:&error] : nil;
         ps_expand = fe ? [g_dev newComputePipelineStateWithFunction:fe error:&error] : nil;
+        ps_mesh = fm ? [g_dev newComputePipelineStateWithFunction:fm error:&error] : nil;
         if (geometry_diag_file()) {
             id<MTLFunction> fs = [lib newFunctionWithName:@"snapshot_args"];
             ps_snapshot = fs ? [g_dev newComputePipelineStateWithFunction:fs error:&error] : nil;
             if (!ps_snapshot) MLOG("[geometry] indirect snapshot pipeline failed: %s", error.localizedDescription.UTF8String);
         }
-        if (!ps_args || !ps_expand) { failed = 1; MLOG("[RED] safe indirect conversion pipeline failed: %s", error.localizedDescription.UTF8String); return 0; }
+        if (!ps_args || !ps_expand || !ps_mesh) { failed = 1; MLOG("[RED] safe indirect conversion pipeline failed: %s", error.localizedDescription.UTF8String); return 0; }
     }
     if (g_safe_indirect_epoch != g_gpu_write_epoch || g_safe_indirect_sub != g_sub_serial) {
         g_safe_indirect_n = 0; g_safe_indirect_epoch = g_gpu_write_epoch; g_safe_indirect_sub = g_sub_serial;
@@ -13272,7 +14188,8 @@ static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_in
     if (g_safe_indirect_n > SAFE_INDIRECT_CACHE_MAX - 64) g_safe_indirect_n = 0;
     int first = g_safe_indirect_n, current = safe_indirect_take(dw, di, g_exec_next);
     if (current < 0) return 0;
-    if ((!dw || dw->prim != DM_PRIM_MESH_TASKS) && g_exec_next && g_ret_n <= 8) {
+    const bool native_mesh_scan = oot_native_mesh_on();
+    if ((!dw || dw->prim != DM_PRIM_MESH_TASKS || native_mesh_scan) && g_exec_next && g_ret_n <= 8) {
         fz_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
         const uint8_t *q; op_hdr h; const void *a;
         for (int guard = 0; guard < 200000 && g_safe_indirect_n < SAFE_INDIRECT_CACHE_MAX && fz_next(&cur, &q, &h, &a); guard++) {
@@ -13280,8 +14197,10 @@ static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_in
             p_draw dt; p_draw_idx it;
             const p_draw *d = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL;
             const p_draw_idx *x = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
-            if (d && d->prim == DM_PRIM_MESH_TASKS) break;
-            if (d && d->ind) safe_indirect_take(d, NULL, q + h.size);
+            if (d && d->prim == DM_PRIM_MESH_TASKS) {
+                if (!native_mesh_scan) break;
+                if (d->ind) { p_draw md = *d; md.count = 2; safe_indirect_take(&md, NULL, q + h.size); }
+            } else if (d && d->ind) safe_indirect_take(d, NULL, q + h.size);
             else if (x && x->ind) safe_indirect_take(NULL, x, q + h.size);
         }
     }
@@ -13289,7 +14208,7 @@ static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_in
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTLComputeCommandEncoder> ce = enc_c_begin(NULL);
     int made = 0;
-    for (int i = first; i < g_safe_indirect_n; i++) made += safe_indirect_encode(&g_safe_indirect_cache[i], ce, ps_args, ps_expand, ps_snapshot);
+    for (int i = first; i < g_safe_indirect_n; i++) made += safe_indirect_encode(&g_safe_indirect_cache[i], ce, ps_args, ps_expand, ps_mesh, ps_snapshot);
     if (g_safe_indirect_fence) [ce updateFence:g_safe_indirect_fence];
     enc_c_end(ce); args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
     g_safe_indirect_batches++; g_safe_indirect_batched += (uint64_t)(g_safe_indirect_n - first);
@@ -13301,6 +14220,48 @@ static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_in
     *out = g_safe_indirect_cache[current].out;
     { static int once; if (!once++) MLOG("indirect c0 ownership: one immutable driver block per command occurrence; GPU baseInstance preserved across split commits"); }
     return 1;
+}
+
+static void safe_indirect_prescan(void) {
+    if (g_enc || !g_exec_next || g_ret_n > 8 || !oot_native_mesh_on()) return;
+    fz_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
+    memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+    const uint8_t *q; op_hdr h; const void *a;
+    p_draw first_dw = {0}; p_draw_idx first_di = {0};
+    int found = 0;
+    const uint8_t *first_cmd = NULL;
+    for (int guard = 0; guard < 200000 && fz_next(&cur, &q, &h, &a); guard++) {
+        if (h.op == OP_DISPATCH || h.op == OP_COPY_B2B || h.op == OP_UPDATE_UB || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B) break;
+        p_draw dt; p_draw_idx it;
+        const p_draw *d = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL;
+        const p_draw_idx *x = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
+        if (d && d->ind) {
+            first_dw = *d;
+            if (d->prim == DM_PRIM_MESH_TASKS) first_dw.count = 2;
+            first_cmd = q + h.size; found = 1; break;
+        }
+        if (x && x->ind) { first_di = *x; first_cmd = q + h.size; found = 2; break; }
+    }
+    if (!found) return;
+    const uint8_t *saved_next = g_exec_next;
+    int saved_ret_n = g_ret_n;
+    const uint8_t *saved_ret[16];
+    memcpy(saved_ret, g_ret, sizeof(*g_ret) * (size_t)saved_ret_n);
+    g_exec_next = first_cmd;
+    g_ret_n = cur.ret_n;
+    memcpy(g_ret, cur.ret, sizeof(*g_ret) * (size_t)cur.ret_n);
+    safe_indirect_draw tmp = {0};
+    if (safe_indirect_prepare(found == 1 ? &first_dw : NULL, found == 2 ? &first_di : NULL, &tmp)) {
+        // Restore consumed=0 so the actual draw consumes it when replay reaches first_cmd
+        for (int i = g_safe_indirect_n - 1; i >= 0; i--) {
+            if (g_safe_indirect_cache[i].command == first_cmd && g_safe_indirect_cache[i].consumed) {
+                g_safe_indirect_cache[i].consumed = 0; break;
+            }
+        }
+    }
+    g_exec_next = saved_next;
+    g_ret_n = saved_ret_n;
+    memcpy(g_ret, saved_ret, sizeof(*g_ret) * (size_t)saved_ret_n);
 }
 
 // Metal needs 16-bit indices, but on this path the source bytes can be
@@ -13451,7 +14412,7 @@ static int oot_ordered_index_capture(NvProg *pr, const p_draw_idx *di, int dual_
     const int base_vertex = di->base_vertex;
     const unsigned capture = ++captures;
     MLOG("[oot-index] encoded %u frame=%llu", capture, (unsigned long long)frame);
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> cb) {
         const uint32_t *v = result.contents;
         if (v[3] != 0x4f4f5436) {
             MLOG("[oot-index] capture %u frame=%llu did not execute status=%lu", capture,
@@ -13461,7 +14422,7 @@ static int oot_ordered_index_capture(NvProg *pr, const p_draw_idx *di, int dual_
         MLOG("[oot-index] capture %u frame=%llu addr=%#llx live=%u min=%u max=%u base=%d stream0-bytes=%llu stride=%u cbStatus=%lu",
              capture, (unsigned long long)frame, (unsigned long long)source, v[2], v[0], v[1],
              base_vertex, (unsigned long long)vb_bytes, stride, (unsigned long)cb.status);
-    }];
+    })];
     return resume;
 }
 
@@ -13765,7 +14726,7 @@ static unsigned oot_pass_shader_access(NvShader *shader) {
     if (!shader) return OOT_PASS_NO_WRITES | OOT_PASS_BUFFER_READS;
     if (!shader->oot_pass_access) {
         unsigned access = OOT_PASS_KNOWN | OOT_PASS_NO_WRITES | OOT_PASS_BUFFER_READS;
-        if (shader->specialized || shader->slice_variant || shader->checked_fragment ||
+        if ((!shader->rf.chain_v2 && shader->specialized) || shader->slice_variant || shader->checked_fragment ||
             shader->zero_image_variant || !shader->rf.nb)
             access = OOT_PASS_KNOWN;
         for (int i = 0; i < shader->rf.nb && access != OOT_PASS_KNOWN; ++i) {
@@ -13777,6 +14738,7 @@ static unsigned oot_pass_shader_access(NvShader *shader) {
                 case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_UBOP: case NVN_RB_SBUFU:
                 case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_GMEM:
                 case NVN_RB_SUPPORT: case NVN_RB_PUSH: case NVN_RB_BORDER:
+                case NVN_RB_CBSIZE: case NVN_RB_SBLEN:
                 case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPU: case NVN_RB_SAMPI:
                 case NVN_RB_SAMPD: case NVN_RB_SAMPA: case NVN_RB_SAMPP:
                     break;
@@ -13820,7 +14782,14 @@ static void oot_pass_note_draw(id<MTLRenderCommandEncoder> encoder, NvProg *prog
 
 static void draw_impl_program(const p_draw *dw, const p_draw_idx *di, NvProg *seed_program) {
     if (dw && dw->prim == DM_PRIM_MESH_TASKS) {
-        if (!oot_batch_candidate(dw, S.prog ? prog_get(S.prog) : nil)) oot_batch_flush();
+        NvProg *mpr = S.prog ? prog_get(S.prog) : nil;
+        NvShader *mts = mpr ? mpr->sh[3] : nil, *mms = mpr ? mpr->sh[4] : nil;
+        if (oot_native_mesh_on() && mms && mms->mesh_native && (!mts || mts->mesh_native)) {
+            oot_batch_flush();
+            oot_v2_mesh_draw(dw);
+            return;
+        }
+        if (!oot_batch_candidate(dw, mpr)) oot_batch_flush();
         if (!oot_task_compute_draw(dw)) {
             oot_batch_flush();
             legacy_mesh_draw(dw);
@@ -13828,6 +14797,13 @@ static void draw_impl_program(const p_draw *dw, const p_draw_idx *di, NvProg *se
         return;
     }
     oot_batch_flush();
+    if (!g_enc && oot_native_mesh_on() && g_exec_next && g_ret_n <= 8) {
+        static uint64_t pre_ep = ~0ull, pre_sub;
+        if (pre_ep != g_gpu_write_epoch || pre_sub != g_sub_serial) {
+            pre_ep = g_gpu_write_epoch; pre_sub = g_sub_serial;
+            safe_indirect_prescan();
+        }
+    }
     if (!S.prog) { RED_ONCE(18, "绘制前没有绑定程序"); PD("Z %llu 绘制跳过：没有绑定程序", g_stat_pass + !g_enc); return; }
     if (!g_geo_program) {
         NvProg *geometry = prog_get(S.prog);
@@ -14242,7 +15218,13 @@ frz_plain:;
             [en insertDebugSignpost:[NSString stringWithFormat:@"mesh %s %.16s f=%.16s t=%.16s first=%u count=%u",
                 g_legacy_mesh_indirect.args ? "indirect" : "direct", ms, fs, ts, g_legacy_mesh.first, g_legacy_mesh.count]];
         }
-        legacy_mesh_encode(en); g_stat_draw++; return;
+        legacy_mesh_encode(en);
+        g_stat_draw++;
+        if (g_oot_cube_trace)
+            PD("J %llu draw=%llu mesh=%.16s fs=%.16s groups=%u",
+               (unsigned long long)g_stat_pass, (unsigned long long)g_stat_draw,
+               g_legacy_mesh.ms->key, pr->sh[1] ? pr->sh[1]->key : "-", g_legacy_mesh.count);
+        return;
     }
     MTLPrimitiveType mp;
     switch (prim) {
@@ -14251,13 +15233,18 @@ frz_plain:;
         default: RED_ONCE(19, "图元类型 %d 未实现", prim); return;
     }
     OOT_OPERATION_SCOPE(OOT_OP_DRAW_TAIL);
-    const bool omit_visibility = seed_program || (g_oot_visibility_elide && oot_visibility_dead());
+    const bool reflection_visibility = g_oot_reflection_visibility_elide &&
+        g_pass.tw == 128 && g_pass.th == 128 && g_pass.cfmt[0] == MTLPixelFormatRG11B10Float &&
+        g_pass.dfmt == MTLPixelFormatDepth32Float && R.rt.color[0] &&
+        R.rt.color[0]->d.target == NVN_TEXTURE_TARGET_CUBEMAP;
+    const bool elide_visibility = g_oot_visibility_elide || reflection_visibility;
+    const bool omit_visibility = seed_program || (elide_visibility && oot_visibility_dead());
     if (omit_visibility) {
         if (g_enc_vis) {
             enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0);
             g_enc_vis = 0;
         }
-        if (g_oot_visibility_elide && g_vis_counting && !seed_program) {
+        if (elide_visibility && g_vis_counting && !seed_program) {
             static uint64_t count;
             if (++count == 1 || count % 120000u == 0)
                 MLOG("[visibility] omitted %llu draws before the next counter reset",
@@ -14270,12 +15257,23 @@ frz_plain:;
                 if (g_vis_n >= VIS_SLOTS) RED_ONCE(35, "可见性槽用尽");
                 else { g_vis_cur = (int)g_vis_n++; g_vis_cur_pass = g_pass.serial;
                     if (g_nvs == g_vscap) { g_vscap = g_vscap ? g_vscap * 2 : 64; g_vs = realloc(g_vs, g_vscap * sizeof *g_vs); }
-                    g_vs[g_nvs++] = (vis_slot){(void *)CFBridgingRetain(g_vis), (uint32_t)g_vis_cur}; }
+                    g_vs[g_nvs++] = (vis_slot){(void *)CFBridgingRetain(g_vis), (uint32_t)g_vis_cur,
+                                                  oot_visibility_ring_slot()}; }
             }
             if (g_vis_cur >= 0 && g_enc_vis != g_vis_cur + 1) { enc_r_visibility(en, MTLVisibilityResultModeCounting, (NSUInteger)g_vis_cur * 8); g_enc_vis = g_vis_cur + 1; }
         }
     }
     g_stat_draw++;
+    if (g_oot_cube_trace) {
+        const char *fragment = pr->sh[1] ? pr->sh[1]->key : "-";
+        if (g_stat_draw == g_oot_cube_trace_start + 1)
+            g_oot_cube_trace_background = !di && dw && !dw->ind && dw->count == 3 && dw->instances == 1 &&
+                !strcmp(fragment, "eac11c8140d0b809_b");
+        PD("J %llu draw=%llu vs=%.16s fs=%.16s elements=%d instances=%d",
+           (unsigned long long)g_stat_pass, (unsigned long long)g_stat_draw,
+           pr->sh[0] ? pr->sh[0]->key : "-", fragment,
+           di ? di->count : dw->count, di ? di->instances : dw->instances);
+    }
     if (g_pg_isolate && g_oot_scene_cut_draws) {
         const uint64_t count = di ? di->count : dw->count, instances = di ? di->instances : dw->instances;
         if (count * instances >= 4096)
@@ -14514,9 +15512,9 @@ static bool oot_cube_pool_alias(unsigned dtt) {
 }
 
 static int oot_cube_shader_guard(NvShader *shader, unsigned stage) {
-    if (!shader || !shader->fn || shader->specialized || shader->slice_variant || shader->checked_fragment)
+    if (!shader || !shader->fn || (!shader->rf.chain_v2 && shader->specialized) || shader->slice_variant || shader->checked_fragment)
         return 3;
-    oot_fragment_pool_ids ids[2];
+    oot_material_pool_ids ids[2];
     bool checked_ids = false, have_ids = false;
     for (int i = 0; i < shader->rf.nb; ++i) {
         const nvn_rbind *binding = &shader->rf.b[i];
@@ -14533,10 +15531,10 @@ static int oot_cube_shader_guard(NvShader *shader, unsigned stage) {
             if (!oot_cube_pool_alias(binding->dtt)) continue;
             if (!checked_ids) {
                 checked_ids = true;
-                have_ids = stage == 1 && oot_fragment_pool_ids_read(shader, ids);
+                have_ids = stage == 1 && oot_material_pool_ids_read(shader, stage, ids);
             }
             if (!have_ids) return 6;
-            const oot_fragment_pool_ids *access = NULL;
+            const oot_material_pool_ids *access = NULL;
             for (unsigned a = 0; a < 2; ++a)
                 if (ids[a].count && ids[a].argument == binding->aid) access = &ids[a];
             if (!access) return 6;
@@ -14630,7 +15628,7 @@ static void oot_cube_seed(const p_draw *dw, const p_draw_idx *di) {
         (g_oot_batch_draws || g_geo_program || g_slice_replaying ? 8u : 0u) |
         (!visibility_dead ? 16u : 0u) |
         (g_ret_n > 8 || !g_exec_cur || !g_exec_next || passdump() ? 32u : 0u) |
-        (g_oot_wide_vertex_enabled || g_oot_cached_fragments_enabled || g_oot_packed_fragments_enabled ? 64u : 0u);
+        (g_oot_wide_vertex_enabled || g_oot_cached_fragments_enabled || g_oot_model_pool_cache_enabled ? 64u : 0u);
     if (blocked) {
         static unsigned skips;
         if (++skips <= 12 || skips % 240 == 0)
@@ -15406,9 +16404,10 @@ static void dispatch(const p_dispatch *dp, const uint8_t *next) {
     }
     if (movie_color && oot_movie_direct_draw(cs, S.img[5][1])) return;
     if (!dp->ind && dp->z == 1 && oot_replace_ndsr(cs)) return;
+    id<MTLFunction> cs_fn = (cs->rf.chain_v2 && cs->fn_border && oot_border_need(cs, 5)) ? cs->fn_border : cs->fn;
     id<MTLComputePipelineState> ps = min_cs ? nil :
         (oot_raw_read_cache_pipeline(cs) ?: oot_leaf_effect_compute_pipeline(cs) ?:
-         compute_pipeline(cs, cs->fn));
+         compute_pipeline(cs, cs_fn));
     if (!min_cs && !ps) return;
     if (cs->builtin) {   // Built-in compute kernel: n = uniform buffer 0, src = storage buffer 0, dst = storage buffer 1
         const p_bind_buf *u = &S.ubo[5][0], *a0 = &S.ssbo[5][0], *a1 = &S.ssbo[5][1];
@@ -15466,6 +16465,11 @@ static void dispatch(const p_dispatch *dp, const uint8_t *next) {
         rp_flush();
     } else rp_end();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    // This dispatch follows the first three completed village render passes.
+    // Send those passes before translating the following mesh and long pass.
+    if (g_oot_scene_prefix_enabled && g_oot_scene_cut_draws && !dp->ind &&
+        g_stat_draw > g_oot_scene_cut_start && !strcmp(cs->key, "93b8cf2a4840b5f2_b"))
+        oot_scene_submit_prefix("village compute");
     id<MTLComputeCommandEncoder> ce = g_oot_dispatch_batch;
     const bool reused = ce != nil;
     if (reused) {
@@ -15477,7 +16481,10 @@ static void dispatch(const p_dispatch *dp, const uint8_t *next) {
         ce = pg_compute_key(cs->key);
         // Declare the raw table before any explicit writes. Otherwise its
         // read-only useResources call can replace a writable declaration.
-        if (batch && ranges.raw_reads) oot_raw_map_bind(ce, 5, 0, 0, NULL, 0);
+        if (batch && ranges.raw_reads) {
+            if (cs->rf.chain_v2) oot_raw_map_bind_v2(ce, 5, 0, 0);
+            else oot_raw_map_bind(ce, 5, 0, 0, NULL, 0);
+        }
     }
     if (enc_label_on()) ce.label = [NSString stringWithFormat:@"compute %.16s %dx%dx%d", cs->key, dp->x, dp->y, dp->z];
     if (!min_cs) enc_c_pso(ce, ps);
@@ -15528,6 +16535,10 @@ static void dispatch(const p_dispatch *dp, const uint8_t *next) {
             ps = compute_pipeline(cs, cs->fn); }
         if (!ps) { enc_c_end(ce); return; }
         enc_c_pso(ce, ps);
+    }
+    if (cs->rf.chain_v2) {
+        id<MTLBuffer> lbuf = oot_v2_loop_buf();
+        [ce setBuffer:lbuf offset:0 atIndex:DMSH_LOOP_SLOT];
     }
     enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
     const bool raw_merged = batch && reused && ranges.raw_reads;
@@ -15861,7 +16872,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     }
     if (oot_raw_game() && !s3 && !d3 && sl == 0 && dl == 0 &&
         s.pixelFormat == MTLPixelFormatDepth32Float && d.pixelFormat == s.pixelFormat &&
-        ((d.width == 960 && d.height == 540) || (d.width == 1440 && d.height == 810)) &&
+        oot_scene_size(d.width, d.height) &&
         s.width == d.width && s.height == d.height && c->sr.width == d.width && c->sr.height == d.height)
         oot_village_copy_depth = c->dst->serial;
     const uint64_t depth_frame = atomic_load(&g_cur_frame);
@@ -16232,6 +17243,7 @@ static bool oot_foliage_program_key(const prog_t *program, const uint8_t expecte
 
 static void oot_foliage_watch_scene_cut(id<MTLCommandBuffer> command) {
     if (!oot_raw_game() || oot_foliage_early_rejected || !g_oot_scene_cut_draws ||
+        g_oot_reflection_cut ||
         !g_exec_cur || g_ret_n > 8 ||
         (g_oot_foliage_early.record && !g_oot_foliage_early.invalidated)) return;
     const char *option = getenv("DM_NVN_OOT_FOLIAGE_EARLY_RECORD");
@@ -16299,7 +17311,7 @@ static void sub_cut(bool scene) {
     NSString *sample_notes = g_sub_sample_notes.length ? [g_sub_sample_notes copy] : nil;
     uint64_t fence = g_fence + 1;
 
-    [g_cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+    [g_cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> cb) {
         log_function_errors(cb, "split", f);
         gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
         if (cb.error) {
@@ -16315,7 +17327,7 @@ static void sub_cut(bool scene) {
         }
         defer_release_batch(cut_retire);
         res_commit();
-    }];
+    })];
     res_commit();
     if (oot_adaptive_cuts_enabled())
         [g_cb encodeSignalEvent:g_oot_cut_progress value:++g_oot_cut_sequence];
@@ -16327,18 +17339,22 @@ static void sub_cut(bool scene) {
     g_cut_draw0 = g_stat_draw;
     if (!g_cuts++) MLOG("分段提交：首段在帧 %llu 通道 %llu 交出", (unsigned long long)f, (unsigned long long)g_stat_pass);
 }
-static void oot_scene_submit_prefix(void) {
-    static uint64_t submission, initial_draw, initial_cut;
+static void oot_scene_submit_prefix(const char *boundary) {
+    static uint64_t submission, initial_draw, initial_pass, initial_cut;
     if (submission != g_sub_serial) {
         submission = g_sub_serial;
         initial_draw = g_stat_draw;
+        initial_pass = g_stat_pass;
         initial_cut = g_cuts;
     }
-    // The 540p scene starts with 49 draws in naturally ended passes. Submit
-    // that work before translating the long opaque pass and its resources.
+    // The checked village boundaries follow naturally ended passes. The
+    // preceding draw count varies with the view. Retain the 49-draw path.
+    const uint64_t draws = g_stat_draw - initial_draw;
+    const bool village_boundary = boundary && draws && g_stat_pass > initial_pass;
+    // Submit the already encoded work before translating the long pass.
     // Keep the logical submission's fence, reports and arena on its tail.
-    if (g_stat_draw - initial_draw != 49 || g_cuts != initial_cut || !g_cb || g_enc ||
-        g_pass_order_encoder || g_oot_dispatch_batch || g_oot_batch_draws ||
+    if ((!village_boundary && draws != 49) || g_cuts != initial_cut || !g_cb || g_enc ||
+        g_pass_order_encoder || g_oot_dispatch_batch || g_oot_batch_compute || g_oot_batch_draws ||
         g_nubd || g_lp.count || g_hoist_n || g_defer_nact || g_defer_pend || g_defer_replaying ||
         g_fz.active || g_fz_checking || g_rt_merged || g_rt_range_active || g_rt_range_pending ||
         g_frz_state || S.tf_on || S.rast_discard || !oot_cut_ready()) return;
@@ -16346,10 +17362,11 @@ static void oot_scene_submit_prefix(void) {
     if (g_cuts == initial_cut) return;
     static unsigned cuts;
     if (++cuts <= 8 || cuts % 300u == 0)
-        MLOG("Ocarina submitted the first 49 scene draws early (%u times)", cuts);
+        MLOG("Ocarina submitted %llu earlier scene draws at the %s boundary (%u times)",
+             (unsigned long long)draws, village_boundary ? boundary : "49-draw", cuts);
 }
 
-static void oot_scene_cut_before_draw(bool large_draw) {
+static void oot_scene_cut_before_draw(bool large_draw, const uint8_t *next) {
     // Split the eligible scene encoder for timestamp capture only. Keep its
     // normal command buffer and store/load contract. Filter the TSV to passes
     // with exactly one draw before attributing a duration to a shader.
@@ -16359,8 +17376,20 @@ static void oot_scene_cut_before_draw(bool large_draw) {
         g_nubd || g_lp.count || g_hoist_n || g_defer_nact || g_defer_pend || g_defer_replaying ||
         g_fz.active || g_fz_checking || g_rt_merged || g_rt_range_active || g_rt_range_pending ||
         g_frz_state || g_oot_batch_draws || S.tf_on || S.rast_discard) return;
-    static uint64_t retry_draw;
+    static uint64_t retry_draw, reflection_retry, reflection_submission;
     if (isolate) { rp_end(); return; }
+    if (g_oot_reflection_cut) {
+        if (reflection_submission == g_sub_serial || g_stat_draw < reflection_retry) return;
+        const uint8_t *saved = g_exec_next;
+        g_exec_next = next;
+        const bool visibility_dead = oot_visibility_dead();
+        g_exec_next = saved;
+        if (!g_ev || g_ev.signaledValue < atomic_load_explicit(&g_fence, memory_order_relaxed) ||
+            !visibility_dead) {
+            reflection_retry = g_stat_draw + 16;
+            return;
+        }
+    }
     if (oot_adaptive_cuts_enabled()) {
         if (g_stat_draw < retry_draw) return;
         if (!oot_cut_ready()) {
@@ -16370,14 +17399,32 @@ static void oot_scene_cut_before_draw(bool large_draw) {
     }
     const unsigned draws = (unsigned)(g_stat_draw - g_oot_scene_cut_start);
     const uint64_t pass = g_stat_pass;
+    const bool reflection = g_oot_reflection_cut;
+    const uint64_t before = g_cuts;
     // End the encoder with normal stores. The next draw reloads both private
     // attachments and uses a new visibility slot for that encoder.
     rp_end();
     sub_cut(true);
+    if (reflection && g_cuts != before) reflection_submission = g_sub_serial;
     static unsigned cuts;
     if (++cuts <= 8 || (cuts % 300u) == 0)
-        MLOG("Ocarina scene segment %u after %u draws in pass %llu",
-             cuts, draws, (unsigned long long)pass);
+        MLOG("Ocarina %s segment %u after %u draws in pass %llu",
+             reflection ? "reflection" : "scene", cuts, draws, (unsigned long long)pass);
+}
+
+static void oot_cube_trace_before_draw(void) {
+    if (!g_enc || !g_oot_cube_trace || g_nubd || g_lp.count || g_hoist_n || g_defer_nact ||
+        g_defer_pend || g_defer_replaying || g_fz.active || g_fz_checking || g_rt_merged ||
+        g_rt_range_active || g_rt_range_pending || g_frz_state || g_oot_batch_draws ||
+        S.tf_on || S.rast_discard || !oot_visibility_dead()) return;
+    const uint64_t draws = g_stat_draw - g_oot_cube_trace_start;
+    if (draws < 16 && !(draws == 1 && g_oot_cube_trace_background)) return;
+    // Apple stage counters time entire encoders. Cut only a diagnostic
+    // command buffer, retaining both attachments and the original draw order.
+    PD("J %llu cut after %llu draws", (unsigned long long)g_stat_pass, (unsigned long long)draws);
+    g_oot_probe_force_store = YES;
+    rp_end();
+    g_oot_probe_force_store = NO;
 }
 
 uint64_t mtl_cut_count(void) { return g_cuts; }
@@ -16625,12 +17672,24 @@ void mtl_exec(const uint8_t *p) {
                 const p_set_rt *r = a;
                 if (defer_begin_q(p)) break;
                 int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
+                if (g_enc && !pend && R.has_rt && !r->depth && g_enc_mode == 0 &&
+                    !g_fz.active && !g_hoist_n && !g_frz_state && !g_rt_range_active &&
+                    !g_defer_nact && !g_defer_pend && !g_defer_replaying && !tbdr_on() &&
+                    oot_rt_continue_on() && oot_rebinds_current(&R.rt, r, p + h.size)) {
+                    static uint64_t elided;
+                    if (++elided == 1 || !(elided % 10000))
+                        MLOG("Ocarina continued across %llu redundant target unbinds", (unsigned long long)elided);
+                    break;
+                }
                 if (g_enc && !pend && R.has_rt && tbdr_on() && rt_range_same(&R.rt,r)) {
                     g_rt_merged = g_rt_range_active = g_rt_range_pending = 1; R.rt = *r; break; }
                 if (g_enc && g_fz.active && g_fz.phase == 1 && fz_reuse_op(p) && !pend && g_enc_mode != 1 && R.has_rt && tbdr_on() && rt_same(&g_fz.rt1, r)) {
                     g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("同目标续用：首例 通道 %llu", g_stat_pass); PD("M %llu 同目标续用通道", g_stat_pass); break; }
                 // Do not continue a render pass opened only for a clear; one with fewer depth / stencil attachments can be continued (check the planes before drawing)
-                if (g_enc && g_enc_mode != 1 && !pend && R.has_rt && tbdr_on() && rt_same(&R.rt, r)) { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("同目标续用：首例 通道 %llu", g_stat_pass); PD("M %llu 同目标续用通道", g_stat_pass); R.rt = *r; break; }
+                if (g_enc && g_enc_mode != 1 && !pend && R.has_rt && (tbdr_on() || oot_rt_continue_on()) && rt_same(&R.rt, r)) { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("同目标续用：首例 通道 %llu", g_stat_pass); PD("M %llu 同目标续用通道", g_stat_pass); R.rt = *r; break; }
+                if (g_enc && passdump())
+                    PD("M %llu SetRenderTargets ends pass: same=%d pending-clear=%d",
+                       g_stat_pass, R.has_rt && rt_same(&R.rt, r), !!pend);
                 rp_flush(); sub_cut(false); R.rt = *r; R.has_rt = 1; break;
             }
             case OP_CLEAR_COLOR: {
@@ -16665,15 +17724,19 @@ void mtl_exec(const uint8_t *p) {
             case OP_DRAW: { if (g_rc_skip) break; p_draw tmp; const p_draw *d = draw_rec(a, h.size, &tmp);
                 bool large = g_pg_isolate && !d->ind && d->count > 0 && d->instances > 0 &&
                     (uint64_t)d->count * (unsigned)d->instances >= 4096;
-                oot_scene_cut_before_draw(large);
-                g_exec_next = p + h.size; draw(d, NULL); g_exec_next = NULL;
+                oot_scene_cut_before_draw(large, p + h.size);
+                g_exec_next = p + h.size;
+                oot_cube_trace_before_draw();
+                draw(d, NULL); g_exec_next = NULL;
                 if (large && g_oot_scene_cut_draws && g_enc) g_draw_probe_pass = g_stat_pass;
                 break; }   // Lookahead start point; compact direct draws omit the indirect fields
             case OP_DRAW_IDX: { if (g_rc_skip) break; p_draw_idx tmp; const p_draw_idx *d = draw_idx_rec(a, h.size, &tmp);
                 bool large = g_pg_isolate && !d->ind && d->count > 0 && d->instances > 0 &&
                     (uint64_t)d->count * (unsigned)d->instances >= 4096;
-                oot_scene_cut_before_draw(large);
-                g_exec_next = p + h.size; draw(NULL, d); g_exec_next = NULL;
+                oot_scene_cut_before_draw(large, p + h.size);
+                g_exec_next = p + h.size;
+                oot_cube_trace_before_draw();
+                draw(NULL, d); g_exec_next = NULL;
                 if (large && g_oot_scene_cut_draws && g_enc) g_draw_probe_pass = g_stat_pass;
                 break; }
             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
@@ -16698,6 +17761,7 @@ void mtl_exec(const uint8_t *p) {
             case OP_BARRIER: {
                 int32_t bits; memcpy(&bits, a, 4);
                 if (bits) {
+                    if (g_enc) PD("I %llu barrier %#x ends pass", g_stat_pass, bits);
                     g_game_barrier = 1;
                     rp_end();
                     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -16760,7 +17824,7 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
 // Game picture needed by the whole-window screenshot (front end window_shot; no longer does drawViewHierarchy on a Metal layer with the display link attached): at the next present, the present thread draws the same frame
 // with the same encoding as the present (present_encode) into an offscreen texture of the same size as the swapchain, and after the GPU finishes hands out a CGImage in the completion callback (the callback does not block the present). Guarded by g_shotq_mu
 static void (^g_grab_cb)(CGImageRef img);
-void mtl_grab_next_present(void (^cb)(CGImageRef img)) { pthread_mutex_lock(&g_shotq_mu); g_grab_cb = [cb copy]; pthread_mutex_unlock(&g_shotq_mu); }
+#include "legacy/nvn_classic_capture.inc"
 static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz) {
     pthread_mutex_lock(&g_shotq_mu); void (^cb)(CGImageRef) = g_grab_cb; g_grab_cb = nil; pthread_mutex_unlock(&g_shotq_mu);
     if (!cb) return;
@@ -16773,11 +17837,11 @@ static void grab_present(id<MTLTexture> src, const int crop[4], CGSize sz) {
     id<MTLBlitCommandEncoder> b = [cb2 blitCommandEncoder];
     [b copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h];
     [b endEncoding];
-    [cb2 addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c;
+    [cb2 addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { (void)c;
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef ctx = CGBitmapContextCreate(buf.contents, w, h, 8, row, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
         CGImageRef img = ctx ? CGBitmapContextCreateImage(ctx) : NULL; cb(img);
-        CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs); }];
+        CGImageRelease(img); CGContextRelease(ctx); CGColorSpaceRelease(cs); })];
     [cb2 commit];
 }
 void dm_gfx_shot_at(long k, const char *path) {
@@ -17091,16 +18155,31 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 }
 // Live presents encode on one thread and one classic Metal queue. The scaler's
 // tracked private textures can be reused in queue order without a CPU wait.
+static _Atomic int g_legacy_upscale_mode = -1;
+static int legacy_present_upscale_on(void) {
+    int v = atomic_load_explicit(&g_legacy_upscale_mode, memory_order_relaxed);
+    if (v >= 0) return v;
+    const char *e = getenv("DM_PRESENT_UPSCALE");
+    const char *u = getenv("DM_UPSCALER");
+    int requested = (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) ||
+                    ((!e || !*e) && u && (!strcmp(u, "metalfx") || !strcmp(u, "1")));
+    v = requested && g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev] ? 1 : 0;
+    if (requested && !v) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
+    atomic_store_explicit(&g_legacy_upscale_mode, v, memory_order_relaxed);
+    return v;
+}
+void mtl_set_present_upscale(int on) {
+    int sup = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+    int v = (on && sup) ? 1 : 0;
+    int prev = atomic_exchange_explicit(&g_legacy_upscale_mode, v, memory_order_relaxed);
+    if (prev != v) MLOG("present upscaling (MetalFX spatial, classic Metal): %s (live toggle)", v ? "on" : "off");
+}
+int mtl_get_present_upscale(void) { return legacy_present_upscale_on(); }
+
 static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> raw,
                                             MTLOrigin origin, MTLSize size, MTLViewport vp,
                                             MTLPixelFormat output_format) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *e = getenv("DM_PRESENT_UPSCALE");
-        int requested = e && (!strcmp(e, "metalfx") || !strcmp(e, "1"));
-        enabled = requested && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
-        if (requested && !enabled) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
-    }
+    int enabled = legacy_present_upscale_on();
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
     if (!enabled || !size.width || !size.height || w < size.width || h < size.height ||
         (w == size.width && h == size.height)) return nil;
@@ -17140,16 +18219,25 @@ static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLText
             return nil;
         }
     }
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    if (!blit) return nil;
-    [blit copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
-                toTexture:in destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    scaler.colorTexture = in; scaler.outputTexture = out;
+    // A whole, tracked private image can be read directly. Crops and
+    // textures without the scaler's required usage still need a staging blit.
+    MTLTextureUsage required = scaler.colorTextureUsage | MTLTextureUsageShaderRead;
+    BOOL direct = !origin.x && !origin.y && raw.width == size.width && raw.height == size.height &&
+        raw.textureType == MTLTextureType2D && raw.storageMode == MTLStorageModePrivate &&
+        raw.hazardTrackingMode == MTLHazardTrackingModeTracked && (raw.usage & required) == required;
+    if (!direct) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return nil;
+        [blit copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                    toTexture:in destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
+    scaler.colorTexture = direct ? raw : in;
+    scaler.outputTexture = out;
     scaler.inputContentWidth = size.width; scaler.inputContentHeight = size.height;
     [scaler encodeToCommandBuffer:cb];
     id<MTLFXSpatialScaler> submitted = scaler;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; (void)submitted; }];
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { (void)c; (void)submitted; })];
     return out;
 }
 
@@ -17227,6 +18315,8 @@ static void classic_present_done(void) {
     pthread_cond_broadcast(&g_pq_cv);
     pthread_mutex_unlock(&g_pq_mu);
 }
+#include "nvn_fg_legacy.inc"
+
 static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], id<CAMetalDrawable> supplied, double target_ts, double queued_at) {
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
@@ -17255,13 +18345,13 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         [b copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x0, y0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
         [b endEncoding];
         unsigned long long n = g_present_n, tns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; const uint8_t *q = rb.contents; uint64_t sum = 0;
+        [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { (void)c; const uint8_t *q = rb.contents; uint64_t sum = 0;
             uint8_t g[4096]; NSUInteger ng = 0;   // Subsampled grayscale thumbnail (every 4th row / column, at most 4096 points), recorded along with the mean, for per-frame image correlation analysis
             for (NSUInteger y = 0; y < h; y += 4) for (NSUInteger x = 0; x < w && ng < sizeof g; x += 4) { const uint8_t *px = q + 4 * (y * w + x); g[ng++] = (uint8_t)((px[0] + px[1] + px[2]) / 3); }
             for (NSUInteger k = 0; k < w * h; k++) sum += q[4 * k] + q[4 * k + 1] + q[4 * k + 2];
             pthread_mutex_lock(&rlmu); fprintf(rlf, "%llu\t%llu\t%.4f\t", n, tns, sum / (3.0 * w * h));
             for (NSUInteger k = 0; k < ng; k++) fprintf(rlf, "%02x", g[k]);
-            fputc('\n', rlf); fflush(rlf); pthread_mutex_unlock(&rlmu); }];
+            fputc('\n', rlf); fflush(rlf); pthread_mutex_unlock(&rlmu); })];
         [cb commit];
     }
     // DM_NVN_SHOT=frame number[,frame number...]:path (%d in the path is replaced with the frame number)
@@ -17282,6 +18372,10 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+    double fg_half_period = 0;
+    if (!supplied && !g_link_owns_layer && oot_fg_present_halfway(layer, src, crop, period, &fg_half_period)) {
+        period = fg_half_period;
+    }
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
@@ -17298,7 +18392,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     const uint64_t source_serial = t->serial;
     NvPresentProbe *probe = ticket % 120 == 0 ? [NvPresentProbe new] : nil;
     if (probe) { probe->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT; probe->ticket=ticket;probe->frame=frame;probe->queued=queued_at; }
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> f) {
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> f) {
         if (f.error) MLOG("【红】上屏命令缓冲错误：%s", f.error.description.UTF8String);
 #if TARGET_OS_SIMULATOR
         if (f.status == MTLCommandBufferStatusCompleted) atomic_fetch_add(&g_displayed_n, 1);
@@ -17308,25 +18402,25 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         if (f.status == MTLCommandBufferStatusCompleted && !f.error)
             g_present_reads[ticket % 64] = (typeof(g_present_reads[0])){ticket, source_serial};
         if (ticket > g_pq_done) g_pq_done = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
-    }];
+    })];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; pthread_mutex_unlock(&g_pq_mu);
     g_present_alloc_fence[alloc_i] = ticket;
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
     (void)period;
 #else
     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
-    [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
+    [dr addPresentedHandler:classic_track_drawable(^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
         CFTimeInterval tt = d.presentedTime;
         if (tt > 0) atomic_fetch_add(&g_displayed_n, 1);
         g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
         present_probe_note(probe,4,tt > 0 ? tt : -1,0);
-    }];
+    })];
 #endif
     // Scheduling stays asynchronous on both paths. A classic frame keeps its
     // layer handoff claim until the drawable's present call returns, not merely
     // until commit returns: attaching a link earlier forbids minimum duration.
     // GPU completion independently gates swapchain/UV-buffer reuse.
-    [cb addScheduledHandler:^(id<MTLCommandBuffer> scheduled) {
+    [cb addScheduledHandler:classic_track_command(^(id<MTLCommandBuffer> scheduled) {
         (void)scheduled;
         double scheduled_at = probe ? CACurrentMediaTime() : 0;
 #if TARGET_OS_SIMULATOR
@@ -17336,7 +18430,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #endif
         present_probe_note(probe,1,scheduled_at,0);
         if (!supplied) classic_present_done();
-    }];
+    })];
     if (probe) probe->commit = CACurrentMediaTime();
     [cb commit];
     if (target_ts > 0) {
@@ -17512,7 +18606,17 @@ static void *present_main(void *arg) {
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0; pthread_get_qos_class_np(pthread_self(), &qc, &rp); atomic_store(&g_present_qos, (uint32_t)qc);
     for (;;) {
         pthread_mutex_lock(&g_pq_mu);
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+        while (g_pq_read == g_pq_in && !g_classic_worker_stop) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+        if (g_classic_worker_stop) {
+            g_classic_worker_done = 1;
+            pthread_cond_broadcast(&g_pq_cv);
+            pthread_mutex_unlock(&g_pq_mu);
+            return NULL;
+        }
+#else
         while (g_pq_read == g_pq_in || g_link_owns_layer) pthread_cond_wait(&g_pq_cv, &g_pq_mu);   // In display-link mode the display-link callback takes them; an empty queue is judged by "taken"; "done" has to wait for the feedback of the present submit and lags behind taken
+#endif
         pq_item it = g_pq[g_pq_read % PQ];
         uint64_t ticket = ++g_pq_read; g_classic_pending++;
         pthread_mutex_unlock(&g_pq_mu);
@@ -17529,8 +18633,16 @@ static void *present_main(void *arg) {
     return NULL;
 }
 uint32_t mtl_present_qos(void) { return atomic_load(&g_present_qos); }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+static void present_start(void) {
+    if (pthread_create(&g_classic_worker, NULL, present_main, NULL)) MDIE("present worker could not start");
+    g_classic_worker_started = 1;
+}
+#else
 static void present_start(void) { pthread_t th; if (pthread_create(&th, NULL, present_main, NULL)) MDIE("出图线程起不来"); pthread_detach(th); }
+#endif
 static _Atomic int g_present_discard;
+#include "nvn_oot_shelf.inc"
 void mtl_link_pause(int on);
 // The short period when the front end goes to the background and waits for the game to save: presents are dropped directly (the display link does not call back in the background, enqueueing would block the game thread; nobody sees the picture anyway).
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"

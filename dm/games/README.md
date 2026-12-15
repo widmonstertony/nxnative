@@ -111,7 +111,6 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Bayonetta 3](01004A4010FEA000/README.md) | `01004A4010FEA000` | 1.2.0 | 13.3.2 | PlatinumGames' engine | NVN | — |
 | [Bayonetta Origins: Cereza and the Lost Demon](0100CF5010FEC000/README.md) | `0100CF5010FEC000` | 1.0.0 (base) | 13.3.2 | PlatinumGames' engine | NVN | <!-- frame-rate-note --> [60 fps mode](0100CF5010FEC000/README.md#frame-rate) |
 | [Beyond Good & Evil - 20th Anniversary Edition](0100E0A01DD20000/README.md) | `0100E0A01DD20000` | 1.0.1 | 16.2.0 | Ubisoft Jade, Wwise, Bink | NVN | <!-- frame-rate-note --> [60 fps mode](0100E0A01DD20000/README.md#frame-rate) |
-| [Bayonetta Origins: Cereza and the Lost Demon](0100CF5010FEC000/README.md) | `0100CF5010FEC000` | 1.0.0 (base) | 13.3.2 | PlatinumGames' engine | NVN | — |
 | [Fate/EXTELLA: The Umbral Star](010053E002EA2000/README.md) | `010053E002EA2000` | 1.0.0 (base; Air title tested) | 0.12.17 | Marvelous engine | NVN | — |
 | [The Binding of Isaac: Rebirth](01009BC00C38A000/README.md) | `01009BC00C38A000` | 1.0 (base) | 5.5.0 | its own engine | NVN | — |
 | [Big Brain Academy: Brain vs. Brain](0100620012D6E000/README.md) | `0100620012D6E000` | 1.2.0 | 11.4.3 | NintendoWare Bezel Engine 1.56 | NVN | — |

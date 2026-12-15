@@ -1,5 +1,5 @@
 #include <TargetConditionals.h>
-#if !defined(DM_NVN_MODERN_RENDERER)
+#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER)
 #include "front_ios_legacy.inc"
 #else
 // iOS front end (the iOS implementation of front.h): a Metal view of the picture's shape (16:9, or what the game presents: front_picture_shape) + a full-screen virtual gamepad layer (DmGamepad.m). Where they go is DmLayout.h's: in landscape the picture
@@ -24,6 +24,8 @@
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
+#include "DmQuitText.h"
+#import <GameController/GameController.h>
 #include "account_users.h"
 #include "dm_lan_peers.h"
 #import "CloudSaves.h"
@@ -47,6 +49,45 @@ bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.
 int dm_locate_game_data(void);   // main.m: (re)decide where the game data is; NO when there still is none
 void dm_prewarm_upload_schedule(void);
 
+static NSMutableArray<id> *g_session_observers;
+static NSTimer *g_fps_timer;
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+// The image's ordinary data is restored when the shelf returns. Keep the
+// generation outside those sections so delayed UIKit callbacks cannot match
+// the next session, even if the same framework is selected again.
+static dispatch_group_t g_front_saves; // created on main; only read after focus admission closes
+static _Atomic uint64_t g_front_epoch __attribute__((section("__DATA,__dm_keep"))) = 1;
+static BOOL front_epoch_current(uint64_t epoch) {
+    return (epoch & 1) && atomic_load(&g_front_epoch) == epoch;
+}
+#endif
+static void front_queue_main(dispatch_time_t time, dispatch_block_t work) {
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+    uint64_t epoch = atomic_load(&g_front_epoch);
+    dispatch_block_t checked = ^{ if (front_epoch_current(epoch)) work(); };
+#else
+    dispatch_block_t checked = work;
+#endif
+    if (time == DISPATCH_TIME_NOW) dispatch_async(dispatch_get_main_queue(), checked);
+    else dispatch_after(time, dispatch_get_main_queue(), checked);
+}
+static void front_watch_notification(NSNotificationName name, void (^work)(NSNotification *)) {
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+    uint64_t epoch = atomic_load(&g_front_epoch);
+    void (^checked)(NSNotification *) = ^(NSNotification *note) { if (front_epoch_current(epoch)) work(note); };
+#else
+    void (^checked)(NSNotification *) = work;
+#endif
+    if (!g_session_observers) g_session_observers = [NSMutableArray new];
+    id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:checked];
+    [g_session_observers addObject:token];
+}
+
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+void dm_gamepad_classic_close(void);
+void dm_haptics_apple_classic_close(void);
+void front_ios_classic_request_return(void (^status)(NSString *, BOOL));
+#endif
 static CAMetalLayer *g_layer;
 static void front_ios_notify_setup(void);
 static void front_ios_notify_ask(void);
@@ -63,9 +104,11 @@ static UILabel *front_ios_fps_label(void);
 + (Class)layerClass { return CAMetalLayer.class; }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
-        [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
-            [(UIView *)environment setNeedsLayout];
-        }];
+        if (@available(iOS 17.0, *)) {
+            [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
+                [(UIView *)environment setNeedsLayout];
+            }];
+        }
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
         l.device = MTLCreateSystemDefaultDevice();
         front_hdr_layer_apply(l, 0);   // the game's sRGB bytes, labelled as such (HDR output, below)
@@ -73,6 +116,11 @@ static UILabel *front_ios_fps_label(void);
         self.backgroundColor = UIColor.blackColor;
     }
     return self;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (@available(iOS 17.0, *)) return;
+    if (previous && previous.displayScale != self.traitCollection.displayScale) [self setNeedsLayout];
 }
 - (void)didMoveToWindow { [super didMoveToWindow]; [self setNeedsLayout]; screen_refresh(); }   // the phone's screen or a TV's (DmTVSceneDelegate)
 - (void)layoutSubviews {   // render at the pixels of the screen the view is on (an iPad window can move to another), at most maxPixelWidth across
@@ -151,6 +199,9 @@ static void launcher_done(void) { [g_root startGame]; }
         }]];
     }
 #endif
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    if (!(atomic_load(&g_front_epoch) & 1)) atomic_fetch_add(&g_front_epoch, 1);
+#endif
     front_ios_power_watch();
     front_ios_notify_setup();
     if (!front_ios_boot_ok()) {   // No game files: show a hint and do not start the host
@@ -181,6 +232,14 @@ static void launcher_done(void) { [g_root startGame]; }
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
     if (self.game) return;
+    if (!dm_locate_game_data()) {   // no game data (nothing picked, nothing in Documents): the game cannot start
+        if (self.hasLauncher) { dm_show_launcher((__bridge void *)self, launcher_done); return; }   // back to the settings screen, whose Game data section picks a location
+        UILabel *lb = [[UILabel alloc] initWithFrame:CGRectInset(self.view.bounds, 40, 40)];
+        lb.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        lb.numberOfLines = 0; lb.textAlignment = NSTextAlignmentCenter; lb.textColor = UIColor.whiteColor;
+        lb.text = @"Game files not found.\nPut the RomFS folder into this App's Documents as \"romfs\" (Files app), then restart.";
+        [self.view addSubview:lb]; return;
+    }
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
         dm_lan_apply_saved_peers();
@@ -215,7 +274,9 @@ static void launcher_done(void) { [g_root startGame]; }
     self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
     self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
     self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
-    self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    if (@available(iOS 17.0, *)) {
+        self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
+    }
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];
@@ -265,7 +326,8 @@ static void launcher_done(void) { [g_root startGame]; }
     if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
-        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
+        CGFloat width = MIN(MAX(64, ceil(self.fps.intrinsicContentSize.width) + 12), MAX(64, s.size.width/2 - 180*u));
+        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), width, 22);
     }
 }
 - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
@@ -325,7 +387,7 @@ static void tv_detach(void) {
 void front_picture_shape(int w, int h) {   // front.h: the views take the presented picture's shape (a taller one under DM_SCREEN_ASPECT) instead of 16:9
     if (w <= 0 || h <= 0) return;
     CGFloat a = (CGFloat)w / h;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         if (a == g_picture_aspect) return;
         g_picture_aspect = a; LOG("front end: picture shape %dx%d, the game's view follows it", w, h);
         [g_root.view setNeedsLayout]; if (g_tv) [g_tv.rootViewController.view setNeedsLayout];
@@ -335,6 +397,8 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // The settings the in-game menu offers (GameMenu.swift, from the gamepad's menu button), each taking effect while the game runs; the launcher's other settings need the next start.
 // value NULL: only whether env is one of them; otherwise apply it (GameMenu.swift has saved it and put it in the environment). Console mode changes as on a Switch put in or taken out of its
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
+__attribute__((weak)) void mtl_set_present_upscale(int on) { (void)on; }
+__attribute__((weak)) void mtl_set_framegen(int on) { (void)on; }
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
@@ -362,6 +426,25 @@ bool dm_setting_live(const char *env, const char *value) {
     }
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
+    if (!strcmp(env, "DM_METAL_HUD")) {
+        if (value && g_layer) {
+            int on = atoi(value) != 0;
+            g_layer.developerHUDProperties = @{@"mode": on ? @"default" : @"disabled"};
+            LOG("front end: Metal performance HUD %s (in-game menu)", on ? "on" : "off");
+        }
+        return true;
+    }
+    if (!strcmp(env, "DM_PRESENT_UPSCALE") || !strcmp(env, "DM_UPSCALER")) {
+        if (value) {
+            int on = !strcmp(value, "metalfx") || atoi(value) > 0;
+            mtl_set_present_upscale(on);
+        }
+        return true;
+    }
+    if (!strcmp(env, "DM_FRAMEGEN")) {
+        if (value) mtl_set_framegen(atoi(value) > 0 || !strcmp(value, "opticalflow"));
+        return true;
+    }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     if (!strcmp(env, "DM_AUDIO_MUTE")) {
@@ -396,12 +479,12 @@ int dm_low_power_now(void) { return NSProcessInfo.processInfo.lowPowerModeEnable
 double dm_brightness_now(void) { return g_brightness; }
 static void front_ios_power_watch(void) {
     g_brightness = UIScreen.mainScreen.brightness;
-    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenBrightnessDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; }];
-    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); }];
-    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", dm_low_power_now() ? "on" : "off", (now_ns() - g_t0_ns) / 1e9); screen_refresh(); }];
-    [NSNotificationCenter.defaultCenter addObserverForName:UIScreenModeDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; screen_refresh(); }];
+    front_watch_notification(UIScreenBrightnessDidChangeNotification, ^(NSNotification *n) { (void)n; g_brightness = UIScreen.mainScreen.brightness; });
+    front_watch_notification(NSProcessInfoThermalStateDidChangeNotification, ^(NSNotification *n) {
+        (void)n; LOG("front end: thermal state → %d (%.0f s after launch)", dm_thermal_now(), (now_ns() - g_t0_ns) / 1e9); });
+    front_watch_notification(NSProcessInfoPowerStateDidChangeNotification, ^(NSNotification *n) {
+        (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", dm_low_power_now() ? "on" : "off", (now_ns() - g_t0_ns) / 1e9); screen_refresh(); });
+    front_watch_notification(UIScreenModeDidChangeNotification, ^(NSNotification *n) { (void)n; screen_refresh(); });
     screen_refresh();
     LOG("front end: thermal state %d, brightness %.2f, Low Power Mode %s, screen %d Hz", dm_thermal_now(), g_brightness, dm_low_power_now() ? "on" : "off", front_screen_max_fps());
 }
@@ -415,10 +498,36 @@ static UILabel *front_ios_fps_label(void) {
     l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
     l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO;
     l.text = @"-- fps";
-    __block uint64_t n0 = mtl_present_count(); __block double t0 = CACurrentMediaTime();
-    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-        (void)t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
-        if (now - t0 < 1.5) l.text = [NSString stringWithFormat:@"%.0f fps", (n - n0) / (now - t0)];   // a longer span is the time in the background: no reading
+    l.adjustsFontSizeToFitWidth = YES;
+    l.minimumScaleFactor = 0.65;
+    __block double t0 = CACurrentMediaTime();
+#ifdef DM_OOT_LEGACY_RENDERER
+    void mtl_framegen_counts(uint64_t *, uint64_t *, uint64_t *);
+    __block uint64_t n0, shown0;
+    uint64_t real;
+    mtl_framegen_counts(&n0, &shown0, &real);
+    BOOL chinese = [dm_quit_language(dm_quit_current_language()) hasPrefix:@"zh"];
+#else
+    __block uint64_t n0 = mtl_present_count();
+#endif
+    g_fps_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        (void)t;
+        double now = CACurrentMediaTime(), dt = now - t0;
+#ifdef DM_OOT_LEGACY_RENDERER
+        uint64_t n, shown, realNow;
+        mtl_framegen_counts(&n, &shown, &realNow);
+        int mtl_get_framegen(void);
+        if (dt > 0 && dt < 1.5) {
+            if (mtl_get_framegen())
+                l.text = [NSString stringWithFormat:chinese ? @"\u6E38\u620F %.0f \u00B7 \u663E\u793A %.0f" : @"Game %.0f \u00B7 Display %.0f", (n-n0)/dt, (shown-shown0)/dt];
+            else l.text = [NSString stringWithFormat:@"%.0f fps", (n-n0)/dt];
+            [l.superview setNeedsLayout];
+        }
+        shown0 = shown;
+#else
+        uint64_t n = mtl_present_count();
+        if (dt > 0 && dt < 1.5) l.text = [NSString stringWithFormat:@"%.0f fps", (n - n0) / dt];
+#endif
         n0 = n; t0 = now;
     }];
     LOG("front end: frame-rate counter on");
@@ -432,8 +541,8 @@ void front_progress(const char *title, long done, long total) {
     if (!g_layer) return;
     NSString *tt = title ? @(title) : nil;
     void (*hook)(const char *, long, long) = front_progress_hook;
-    if (hook) { dispatch_async(dispatch_get_main_queue(), ^{ hook(tt.UTF8String, done, total); }); return; }   // the host app draws it (front.h)
-    dispatch_async(dispatch_get_main_queue(), ^{
+    if (hook) { front_queue_main(DISPATCH_TIME_NOW, ^{ hook(tt.UTF8String, done, total); }); return; }   // the host app draws it (front.h)
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         if (!tt) { [g_prog removeFromSuperview]; g_prog = nil; return; }
         if (!g_prog) {
             UIView *root = g_root.view; if (!root) return;
@@ -493,7 +602,7 @@ static void hdr_screen_for(UIScreen *s) {   // main thread: the screen's headroo
 static void hdr_screen(void) { hdr_screen_for((g_root.game ?: g_root.view).window.windowScene.screen); }
 void front_layer_hdr(int mode) {
     if (atomic_exchange(&g_hdr_want, mode) == mode) return;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         int m = g_hdr_want;
         if (m == g_hdr_mode || !g_layer) return;
         g_hdr_mode = m;
@@ -505,7 +614,7 @@ void front_layer_hdr(int mode) {
 }
 void front_edr_poll(void) {
     static _Atomic int pending; if (atomic_exchange(&pending, 1)) return;
-    dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&pending, 0); hdr_screen(); });
+    front_queue_main(DISPATCH_TIME_NOW, ^{ atomic_store(&pending, 0); hdr_screen(); });
 }
 // Offline HTML pages (web_apple.m): the page's view goes over the game view and under the gamepad, which lets touches on no control through to it while the page is
 // shown (DmGamepad.m hitTest); the page takes them as a click on what they land on, and the gamepad and controllers drive it as on the Switch
@@ -548,7 +657,7 @@ static int notify_allowed(void) {
 }
 static void handoff_notice(NSString *text) {   // the game is ending: no sound, and a line on a dark screen in its place
     dm_audio_suspend(1);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         UIWindow *w = g_root.view.window; if (!w) return;
         UIView *o = [[UIView alloc] initWithFrame:w.bounds]; o.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         o.backgroundColor = [UIColor colorWithWhite:0 alpha:0.85];
@@ -592,7 +701,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
         [ac addTextFieldWithConfigurationHandler:^(UITextField *f) { f.text = init; f.placeholder = ph; }];
         [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; r = 1; text = ac.textFields.firstObject.text; dispatch_semaphore_signal(done); }]];
@@ -619,7 +728,7 @@ int front_message(const char *title, const char *text) {
     // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
     NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
     __block int shown = 0;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
             for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
@@ -672,14 +781,14 @@ static void shot_toast(NSString *text, int flash) {
         [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
     g_shot_toast = pill; pill.alpha = 0.0f;
     [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    front_queue_main(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), ^{
         if (g_shot_toast != pill) return;
         [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
     });
 }
 static void shot_toast_main(NSString *text, int flash) {
     if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
-    dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
+    front_queue_main(DISPATCH_TIME_NOW, ^{ shot_toast(text, flash); });
 }
 static NSString *shot_save_fallback(NSString *tmp) {
     NSFileManager *fm = [NSFileManager new];
@@ -757,7 +866,7 @@ static void shot_import_photos(CGImageRef img) {
 static void shot_capture_cb(void *cgimage, void *ctx) {
     uint64_t seq = (uint64_t)(uintptr_t)ctx;
     if (!cgimage) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        front_queue_main(DISPATCH_TIME_NOW, ^{
             if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
         });
         return;
@@ -769,13 +878,13 @@ static void shot_capture_cb(void *cgimage, void *ctx) {
     });
 }
 void front_screenshot_take(void) {
-    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
+    if (![NSThread isMainThread]) { front_queue_main(DISPATCH_TIME_NOW, ^{ front_screenshot_take(); }); return; }
     if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
     uint64_t seq = ++g_shot_seq;
     shot_toast(@"Saving screenshot…", 1);
     uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
     // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
-    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    if (cap) front_queue_main(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), ^{
         dm_gfx_capture_cancel(cap);
     });
 }
@@ -784,7 +893,7 @@ void front_screenshot_take(void) {
 // the iOS front end used not to implement it, so there was only a log line and the player never learned that progress was not being saved
 void front_save_failed(int err) {
     LOG("front end: save data write failed errno=%d, telling the player", err);
-    dispatch_async(dispatch_get_main_queue(), ^{
+    front_queue_main(DISPATCH_TIME_NOW, ^{
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
         while (vc.presentedViewController) vc = vc.presentedViewController;
@@ -849,8 +958,7 @@ static BOOL front_ios_same_outputs(NSArray<AVAudioSessionPortDescription *> *pre
     return YES;
 }
 static void front_ios_audio_watch(void) {
-    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-    [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+    front_watch_notification(AVAudioSessionInterruptionNotification, ^(NSNotification *n) {
         NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue], reason = [n.userInfo[AVAudioSessionInterruptionReasonKey] unsignedIntegerValue];
         if (type == AVAudioSessionInterruptionTypeBegan) { LOG("audio session: interrupted (reason %lu)", (unsigned long)reason); g_audio_intr = 1; }
         else {
@@ -858,9 +966,9 @@ static void front_ios_audio_watch(void) {
             if (!g_audio_bg) front_ios_audio_session();
         }
         front_ios_audio_apply();
-    }];
+    });
     // Reapply the channel preference first. A changed output can also interrupt callbacks at the same channel count.
-    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+    front_watch_notification(AVAudioSessionRouteChangeNotification, ^(NSNotification *n) {
         NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
         AVAudioSession *session = AVAudioSession.sharedInstance;
         AVAudioSessionRouteDescription *previous = n.userInfo[AVAudioSessionRouteChangePreviousRouteKey];
@@ -873,11 +981,11 @@ static void front_ios_audio_watch(void) {
             LOG("audio session: output route changed (reason %lu)", (unsigned long)reason);
             dm_audio_route_changed();
         }
-    }];
-    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+    });
+    front_watch_notification(AVAudioSessionMediaServicesWereResetNotification, ^(NSNotification *n) {
         (void)n; LOG("audio session: the media services were reset; setting the session and the outputs up again");
         front_ios_audio_session(); dm_audio_reset();
-    }];
+    });
 }
 
 // Scene lifecycle (called by SceneDelegate in main.m): 0 resign active, 1 enter background, 2 return to foreground, 3 become active.
@@ -888,13 +996,24 @@ static void save_sync_background(void) {
     __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
     void (^end)(void) = ^{ if (task != UIBackgroundTaskInvalid) { [app endBackgroundTask:task]; task = UIBackgroundTaskInvalid; } };   // on the main queue, as the expiry handler runs
     task = [app beginBackgroundTaskWithName:@"cloud save" expirationHandler:end];
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    if (!g_front_saves) g_front_saves = dispatch_group_create();
+    dispatch_group_t pending = g_front_saves;
+    dispatch_group_enter(pending);
+    dispatch_block_t finish = ^{ end(); dispatch_group_leave(pending); };
+#else
+    dispatch_block_t finish = end;
+#endif
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (!save_sync_flush(20000)) LOG("front end: the save did not reach the cloud before the app was suspended; it goes after the next save or at the next start");
-        dispatch_async(dispatch_get_main_queue(), end);
+        dispatch_async(dispatch_get_main_queue(), finish);
     });
 }
 
 void front_ios_focus_event(int ev) {
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    if (!(atomic_load(&g_front_epoch) & 1)) return;
+#endif
     if (!g_layer) return;
     switch (ev) {
         case 0: quit_close(); dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
@@ -923,11 +1042,9 @@ void front_ios_focus_event(int ev) {
 // a controller hides the other touch controls), and holding a controller's Home button for 2 seconds (home_quit.h, as on the Mac; the indicator at the top fills
 // while it is held). A tap on Quit or A quits, a tap on Cancel or outside the card, B or a new press of Home closes it. While it is open the game is told it lost
 // the focus, as the Switch's HOME menu does, and gets no touch or controller input.
-// Quitting ends the process: one game runs per process (dm_profile() and the host's early loading run once, the shell's ShellMain.m), so the engine cannot hand
-// the window back to a launcher and start another game. It goes the way of a SIGTERM (dm_host_shutdown: audio and graphics stopped, in-flight GPU work drained,
-// _exit(0)), after the cloud saves have gone out as they do when the app goes to the background. What the game saved is on disk already (hle_fs.c writes each
-// commit), progress it did not save is lost, as the prompt says. iOS has no way for an app to start itself again: the player opens it from the Home Screen.
-// DM_HOME_QUIT=0 turns the Home hold off. DM_HOME_QUIT_TEXT carries the texts in the player's language, one per line (home_quit.h's order), English otherwise.
+// A shelf-capable TonTon game returns its window only after retirement.
+// Standalone builds flush saves and end the single-game process.
+// DM_HOME_QUIT=0 turns the Home hold off. DM_HOME_QUIT_TEXT carries the texts in the player's language, one per line (home_quit.h's order). Missing lines follow the selected language.
 @interface DmQuitView : UIView
 @property (nonatomic) qp_layout layout;
 @property (nonatomic, strong) CALayer *prompt, *actions;
@@ -935,7 +1052,7 @@ void front_ios_focus_event(int ev) {
 @property (nonatomic) double opened;     // a touch in the first moments after the prompt opened is not taken: a second tap meant for the menu or the game
 @end
 static home_quit g_hq; static int g_hq_on = -1, g_hq_busy;
-static char g_hq_text[HQ_TEXTS][256];
+static NSArray<NSString *> *g_hq_text;
 static DmQuitView *g_hq_view; static CALayer *g_hq_hold; static CAShapeLayer *g_hq_ring; static NSTimer *g_hq_timer;
 static void quit_changed(hq_phase was, hq_phase now, GCController *holder);
 static void quit_touch(int hit);
@@ -961,14 +1078,11 @@ void front_ios_quit_poll(void);
 - (BOOL)isAccessibilityElement { return NO; }
 @end
 
-static NSString *quit_text(int i) { return @(g_hq_text[i]); }
+static NSString *quit_text(int i) { return g_hq_text[i]; }
 static void quit_start(void) {
     if (g_hq_on >= 0) return;
     g_hq_on = hq_enabled(getenv("DM_HOME_QUIT"));
-    char title[256]; snprintf(title, sizeof title, "Quit %s?", dm_profile()->name);
-    const char *def[HQ_TEXTS] = {"Keep holding to quit", title, "Unsaved progress will be lost. The app closes.", "Quit", "Cancel"};
-    const char *text = getenv("DM_HOME_QUIT_TEXT");   // the launcher's, in the player's language: one line per text, in home_quit.h's order
-    for (int i = 0; i < HQ_TEXTS; i++) hq_text_line(text, i, def[i], g_hq_text[i], sizeof g_hq_text[i]);
+    g_hq_text = dm_current_quit_words();
     LOG("front end: hold the Home button to quit %s", g_hq_on ? "is on" : "is off (DM_HOME_QUIT=0)");
 }
 static void quit_buttons(int *home, int *a, int *b, GCController *__strong *holder) {
@@ -1014,8 +1128,22 @@ static void quit_show_prompt(GCController *holder) {
     g_hq_view = v;
     UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, v.accessibilityElements.firstObject);
 }
-// The prompt's quit: the cloud saves go out (as when the app goes to the background), then the host ends as on a SIGTERM. Off the main queue: both wait
+// Both quit paths keep blocking waits off the main queue.
 static void quit_now(void) {
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    // Both the gear and controller Home enter here. The library owns the
+    // process. A refusal must return control to the player, never exit().
+    g_hq_view.userInteractionEnabled = NO;
+    front_ios_classic_request_return(^(NSString *message, BOOL retry) {
+        if (retry) {
+            g_hq = (home_quit){0};
+            quit_hide_prompt();
+            dm_focus_set(1);
+            dm_gamepad_pads_read();
+        }
+        shot_toast(message, 0);
+    });
+#else
     LOG("front end: quit from the quit prompt, the app closes (one game per process)");
     g_hq_view.userInteractionEnabled = NO;
     [CATransaction begin]; [CATransaction setAnimationDuration:0.2]; g_hq_view.actions.opacity = 0.4; [CATransaction commit];
@@ -1024,6 +1152,7 @@ static void quit_now(void) {
         if (!save_sync_flush(8000)) LOG("front end: the save did not reach the cloud before quitting, it goes at the next start");
         dm_host_shutdown("the quit prompt");
     });
+#endif
 }
 static void quit_changed(hq_phase was, hq_phase now, GCController *holder) {
     if (was == HQ_HOLDING) quit_hide_hold();
@@ -1044,6 +1173,7 @@ static void quit_changed(hq_phase was, hq_phase now, GCController *holder) {
     case HQ_IDLE:
         if (was == HQ_SETTLE) dm_gamepad_pads_read();   // the game reads the controllers again, as they are now
         break;
+    case HQ_MENU: case HQ_PAUSED: break;   // desktop-only Home menu
     case HQ_QUIT:
         quit_now();
         break;
@@ -1090,7 +1220,8 @@ static void quit_close(void) {   // the app is leaving the foreground: whatever 
 // The in-game menu's last item: "Quit <game>" (the prompt's title without its question mark), destructive, opening the prompt. A retained UIMenu (DmGameMenu.h)
 void *dm_quit_menu(void) {
     quit_start();
-    NSString *title = [quit_text(HQ_TEXT_TITLE) stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"?？  "]];
+    g_hq_text = dm_current_quit_words();
+    NSString *title = dm_quit_menu_title(g_hq_text);
     UIAction *quit = [UIAction actionWithTitle:title image:[UIImage systemImageNamed:@"xmark.circle"] identifier:nil handler:^(UIAction *a) { (void)a; quit_open(); }];
     quit.attributes = UIMenuElementAttributesDestructive;
     return (void *)CFBridgingRetain([UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[quit]]);
@@ -1114,4 +1245,47 @@ void front_ios_quit_controllers(void) {
 #endif
     static int said; if (!said++) LOG("front end: the Home button setting is read on iOS 27, the Home hold works where the system lets the press through");
 }
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+// Main thread only. The owner must first dismiss or refuse to switch while a
+// game modal still owns a guest wait. Keep the layer alive until GPU quiescence.
+int front_ios_classic_close_admission(void) {
+    if (!NSThread.isMainThread || !g_root) return 0;
+    if (!(atomic_load(&g_front_epoch) & 1)) return 0;
+    atomic_fetch_add(&g_front_epoch, 1);
+    for (id token in g_session_observers) [NSNotificationCenter.defaultCenter removeObserver:token];
+    g_session_observers = nil;
+    [g_fps_timer invalidate]; g_fps_timer = nil;
+    quit_hide_hold();
+    g_root.view.userInteractionEnabled = NO;
+    dm_gamepad_classic_close();
+    dm_haptics_apple_classic_close();
+    return 1;
+}
+
+// Call on the exit worker. The main queue must remain available for the
+// UIApplication background-task acknowledgement before returning to shelf.
+int front_ios_classic_wait_save_tasks(uint64_t timeout_ns) {
+    if (NSThread.isMainThread || (atomic_load(&g_front_epoch) & 1)) return 0;
+    dispatch_group_t pending = g_front_saves;
+    return !pending || !dispatch_group_wait(pending, dispatch_time(DISPATCH_TIME_NOW, (int64_t)MIN(timeout_ns, INT64_MAX)));
+}
+
+void front_ios_classic_release_views(void) {
+    // The owner has stopped the guest, physical input and GPU before calling.
+    if (!NSThread.isMainThread || (atomic_load(&g_front_epoch) & 1)) return;
+    [g_hq_view removeFromSuperview]; g_hq_view = nil; g_hq_text = nil;
+    [g_shot_toast removeFromSuperview]; g_shot_toast = nil;
+    [g_prog removeFromSuperview]; g_prog = nil;
+    g_prog_count = nil; g_prog_bar = nil; g_prog_title = nil;
+    [g_root.game removeFromSuperview]; g_root.game = nil;
+    [g_root.pad removeFromSuperview]; g_root.pad = nil;
+    [g_root.fps removeFromSuperview]; g_root.fps = nil;
+    g_layer = nil;
+    g_tv = nil;
+    g_root = nil;
+    g_front_saves = nil;
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
+}
+#endif
+
 #endif

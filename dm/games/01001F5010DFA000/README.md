@@ -66,6 +66,7 @@ General changes first needed here; each applies to every game:
 - **Stack spills inside exclusive atomic-exchange loops lowered to LSE `swpal*`** (`patch_nso.py` `exclusive_swap_spill_sites`): `main+0x1e916b8` spilled `x9` to `[sp, #0xa0]` between `ldaxr` and `stlxr` on `[sp, #0xc8]`, livelocking forever on iOS (`sp % 64 == 0x30`, same 64-byte ERG) on the black loading screen after the Arceus dialogue ([issue #2468](https://github.com/seedds/nxnative/issues/2468)); also lowers `main+0x1a5aea4`: [Stack spill inside an exclusive atomic-exchange loop](../../../docs/reference/threads.md#stack-spill-inside-an-exclusive-atomic-exchange-loop).
 
 
+
 ## iOS 16/17 fork observations
 
 # Pokemon Legends: Arceus

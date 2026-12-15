@@ -103,6 +103,9 @@ typedef struct thr {
     _Atomic int svc_state;
 #if TARGET_OS_IOS || defined(DM_TEST_GUEST_EXIT_WATCH)
     int retirement_waiting;
+    const char *retire_reason;
+    unsigned retire_depth;
+
     uintptr_t retirement_root, retirement_stack_top;
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
     uintptr_t retirement_worker_sp;
@@ -547,15 +550,15 @@ static void *thread_main(void *p) {
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
-#if defined(__aarch64__)
-    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
-#endif
 #if TARGET_OS_IOS
     t->retirement_root = (uintptr_t)dm_guest_worker_end;
     t->retirement_stack_top = t->stack_top;
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
     __asm__ volatile("mov %0, sp" : "=r"(t->retirement_worker_sp));
 #endif
+#endif
+#if defined(__aarch64__)
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" :: "r"((uint64_t)t->init_fpcr), "r"((uint64_t)t->init_fpsr) : "memory");
 #endif
     if (g_is_arm32) {
         arm32_thread_init((uint32_t)(t->stack_top - (uintptr_t)g_guest32_base));
@@ -601,20 +604,78 @@ static int retire_guest_text(uintptr_t addr) {
     const module_t *m = module_of((void *)addr);
     return m && addr - (uintptr_t)m->base < m->text_end;
 }
-static int retire_walk_to_root(const thr_t *t, uintptr_t fp) {
+// Switch 2 modules save signed LRs even in an arm64 (non-arm64e) host.
+// Normalize a local copy for the backtrace only. The stack and real return
+// addresses stay untouched. XPACLRI is a hint on older CPUs.
+static uintptr_t retire_frame_pc(uintptr_t saved) {
+#if defined(__aarch64__) && (TARGET_OS_IOS || defined(DM_TEST_GUEST_EXIT_WATCH))
+    register uintptr_t lr __asm__("x30") = saved;
+    __asm__("xpaclri" : "+r"(lr));
+    return lr;
+#else
+    return saved;
+#endif
+}
+#if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+#include "../games/0400486024DEC000/ios16_shelf.h"
+#endif
+static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
+    (void)poll_hook;
     uintptr_t top = t->retirement_stack_top;
-    if (!t->retirement_root || top < 16 || fp > top - 16 || top - fp > (64u << 20)) return 0;
+    t->retire_depth = 0;
+    t->retire_reason = "no root";
+    if (!t->retirement_root || top < 16) return 0;
+    int alternate = 0;
+#if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+    uintptr_t previous = 0;
+#endif
+    t->retire_reason = "frame range";
+    if (fp > top - 16 || top - fp > (64u << 20)) {
+#if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+        // A guest fiber can switch stacks. Follow its guest-only chain
+        // back to the original worker stack before accepting the root.
+        if (!poll_hook || !t->retirement_worker_sp || !dm_guest_as_contains(fp)) return 0;
+        alternate = 1;
+#else
+        return 0;
+#endif
+    }
     for (unsigned n = 0; n < 256; n++) {
         uint64_t pair[2]; vm_size_t got;
-        if ((fp & 15u) || vm_read_overwrite(mach_task_self(), fp, sizeof pair, (vm_address_t)pair, &got) ||
+        t->retire_depth = n;
+        t->retire_reason = "frame read";
+        // AAPCS64 requires 16-byte alignment for SP. A frame record may
+        // instead follow an odd number of 64-bit spills.
+        if ((fp & 7u) || vm_read_overwrite(mach_task_self(), fp, sizeof pair, (vm_address_t)pair, &got) ||
             got != sizeof pair) return 0;
-        if (pair[1] == t->retirement_root) return pair[0] == 0;
-        if (!retire_guest_text(pair[1]) || pair[0] <= fp || pair[0] > top - 16) return 0;
+        t->retire_reason = "root";
+        pair[1] = retire_frame_pc(pair[1]);
+        if (pair[1] == t->retirement_root) return !alternate && pair[0] == 0;
+        t->retire_reason = "native return";
+        if (!retire_guest_text(pair[1])) return 0;
+        t->retire_reason = "frame link";
+#if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+        if (alternate) {
+            if (n == 1 && oot_poll_fiber_root(previous, pair[1], pair[0])) return 1;
+            if (!dm_guest_as_contains(pair[0])) return 0;
+            if (pair[0] <= top - 16 && top - pair[0] <= (64u << 20)) alternate = 0;
+            else if (pair[0] <= fp || pair[0] - fp > (64u << 20)) return 0;
+            previous = pair[1]; fp = pair[0];
+            continue;
+        }
+        if (!poll_hook && t->retirement_worker_sp && t->last_svc == 0x1c && n > 0) {
+            uintptr_t record = oot_timer_parent(fp, top, previous, pair[1]);
+            if (record) pair[0] = record;
+        }
+        previous = pair[1];
+#endif
+        if (pair[0] <= fp || pair[0] > top - 16) return 0;
         fp = pair[0];
     }
     return 0;
 }
-static int retire_stack_root(const thr_t *t) {
+static int retire_stack_root(thr_t *t) {
+    t->retire_reason = "entry";
     if (!t->entered) return !t->started; // a dormant worker has no guest frames
     uint64_t *r = atomic_load(&t->svc_regs);
     uintptr_t top = t->retirement_stack_top;
@@ -622,23 +683,26 @@ static int retire_stack_root(const thr_t *t) {
     // svc_pc is the original module-relative offset; x30 in the gate
     // record is the actual return address in this module's patched section.
     const module_t *gm = module_of((void *)(uintptr_t)r[30]);
+    t->retire_reason = "gate";
     if (!gm || r[30] - ((uintptr_t)gm->base + gm->patch_off) >= gm->patch_len) return 0;
     // The gate pushes the original frame pointer and link register before
     // switching stacks. Accept guest frames up to the explicit entry marker;
     // a native HLE callback into the SDK leaves a native return address here.
     uint64_t pair[2]; vm_size_t got;
+    t->retire_reason = "gate stack";
     uintptr_t sp = r[99];
     if (sp & 15u || top < 16 || sp > top - 16 || top - sp > (64u << 20)) return 0;
     if (vm_read_overwrite(mach_task_self(), sp, sizeof pair, (vm_address_t)pair, &got) || got != sizeof pair) return 0;
     if (pair[1] == t->retirement_root) return pair[0] == 0;
-    return retire_guest_text(pair[1]) && pair[0] > sp && retire_walk_to_root(t, pair[0]);
+    t->retire_reason = "gate caller";
+    return retire_guest_text(pair[1]) && pair[0] > sp && retire_walk_to_root(t, pair[0], 0);
 }
 // Retire at an outer guest boundary only. A parked thread is reversible until
 // every participant arrives. Never count a suspended Mach thread as exited.
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
 // pthread exit runs TLS destructors, including the one that unmaps the
 // temporary HLE stack. Enter it from this worker's original pthread stack.
-__attribute__((naked, noreturn)) static void retire_exit_on_worker_stack(thr_t *, uintptr_t, void (*)(thr_t *)) {
+__attribute__((naked, noreturn)) static void retire_exit_on_worker_stack(thr_t *worker, uintptr_t sp, void (*finish)(thr_t *)) {
     __asm__ volatile("mov sp, x1\nmov x29, #0\nmov x30, #0\nbr x2");
 }
 #endif
@@ -671,14 +735,14 @@ static void retire_checkpoint_locked(thr_t *t) {
 int dm_guest_classic_is_gathering(void) {
     return atomic_load(&g_retire_phase) == RETIRE_GATHER;
 }
-// Called only by the blocking applet notification hook after it has
-// released its host mutex. Its immediate caller and every ancestor up
-// to the entry marker must be original guest code.
-void dm_guest_classic_at_notification_wait(uintptr_t frame) {
+// A blocking HLE hook calls this after releasing its host mutex.
+// The entire chain to the entry marker must be original guest code.
+void dm_guest_classic_at_wait(uintptr_t frame, int poll_hook) {
     thr_t *t = pthread_getspecific(g_keythr);
     g_lock();
-    if (retire_can_park(t) && t->retirement_worker_sp && retire_walk_to_root(t, frame))
-        retire_park_locked(t, t->retirement_worker_sp);
+    if (retire_can_park(t) && (!poll_hook || t->retirement_worker_sp)) {
+        if (retire_walk_to_root(t, frame, poll_hook)) retire_park_locked(t, t->retirement_worker_sp);
+    }
     g_unlock();
 }
 #endif
@@ -698,7 +762,7 @@ static int retire_at_boundaries(unsigned budget_ms, int stop_owned_separately) {
     }
     g_retire_skip_owned = stop_owned_separately;
     atomic_store(&g_retire_phase, RETIRE_GATHER);
-    for (thr_t *t = g_all; t; t = t->all) if (!t->exited) pthread_cond_signal(&t->cv);
+    for (thr_t *t = g_all; t; t = t->all) if (!t->exited) { t->retire_reason = NULL; pthread_cond_signal(&t->cv); }
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
     // This notifier takes the applet mutex; the applet wait takes G only
     // after releasing that mutex. Preserve its existing lock order.
@@ -715,11 +779,26 @@ static int retire_at_boundaries(unsigned budget_ms, int stop_owned_separately) {
         pthread_mutex_unlock(&g_exit_watch_mu);
         if (ready || g_cond_wait(&g_retire_cv, &until) == ETIMEDOUT) {
             hitch_t snapshots[8];
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
+            unsigned pending = 0;
+#endif
             unsigned count = 0;
             if (!ready) {
                 for (thr_t *t = g_all; t; t = t->all) {
                     if (t->exited || t->retirement_waiting || (g_retire_skip_owned && t->host_owned)) continue;
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
+                    pending++;
+                    if (pending <= 64) {
+                        uint64_t *r = atomic_load(&t->svc_regs);
+                        // Use the last checkpoint snapshot, never a live gate frame.
+                        LOG("shelf: pending %#x, gate=%d native=%d reason=%s depth=%u",
+                            t->handle, r != NULL, t->native_wait,
+                            t->retire_reason ?: "no checkpoint", t->retire_depth);
+                    }
+                    if (count == sizeof snapshots / sizeof *snapshots) continue;
+#else
                     if (count == sizeof snapshots / sizeof *snapshots) break;
+#endif
                     hitch_grab(t, &snapshots[count++]);
                 }
                 g_retire_skip_owned = 0;
@@ -884,6 +963,9 @@ static void hitch_grab(thr_t *t, hitch_t *h) {
         h->pc[h->npc++] = pc; h->pc[h->npc++] = __darwin_arm_thread_state64_get_lr(st);
         while (h->npc < 24) {
             uint64_t fr[2]; vm_size_t got = 0; if (!fp || vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) || got != 16) break;
+#if TARGET_OS_IOS
+            fr[1] = retire_frame_pc(fr[1]);
+#endif
             h->pc[h->npc++] = fr[1]; fp = fr[0];
         }
     }
@@ -899,7 +981,11 @@ static void hitch_log(const hitch_t *h) {
         for (int k = 0, g = 0; k < h->npc && g < 8 && q < n - 80; k++) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;
             if (m) { q += (size_t)snprintf(w + q, n - q, " %s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base)); g++; }
+#ifdef DM_OOT_LEGACY_RENDERER
+            else if (k > 15) continue;
+#else
             else if (k > 5) continue;
+#endif
             else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
             else q += (size_t)snprintf(w + q, n - q, " %#llx", (unsigned long long)a);
         }

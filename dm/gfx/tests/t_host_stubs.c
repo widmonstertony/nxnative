@@ -18,3 +18,16 @@ __attribute__((weak)) void dm_vi_frame_ticket(uint64_t frame, uint64_t ticket) {
 __attribute__((weak)) int dm_native_window_offscreen(const void *native) { (void)native; return 0; }   // no off-screen native window (hle_misc.c), read by hle_nvn WindowInitialize
 __attribute__((weak)) int vk_spirv_translate(const void *code, unsigned long code_size, const char *key, void *out) { (void)code; (void)code_size; (void)key; (void)out; return 0; }   // no C++ SPIRV-Cross runtime fallback in standalone C tests
 __attribute__((weak)) void vk_spirv_free(void *out) { (void)out; }
+
+__attribute__((weak)) void dm_cheats_present(void) {} // A graphics-only test has no cheat engine.
+
+#ifdef DM_NVN_LEGACY_RENDERER_TEST
+// GL is optional and not linked into these NVN-only test executables.
+__attribute__((weak)) void *gl_host_texture_2d(uint32_t name, void *desc) { (void)name; (void)desc; return NULL; }
+__attribute__((weak)) void *gl_host_export_nvn_fence(uint64_t serial) { (void)serial; return NULL; }
+__attribute__((weak)) void *gl_host_export_gl_fence(uint64_t serial) { (void)serial; return NULL; }
+__attribute__((weak)) int gl_host_get_fence(void *handle, uint64_t *serial, int *nvn) { (void)handle; (void)serial; (void)nvn; return 0; }
+__attribute__((weak)) int gl_host_wait_fence(uint64_t serial, uint64_t timeout) { (void)serial; (void)timeout; return 0; }
+#endif
+// The runtime profile the NVN layer reads (dm_profile in hle_profile.c): no DM_PROFILE in a test, so these are the compiled game_profile.h values
+#include "../../host/hle_profile.c"

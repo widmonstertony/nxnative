@@ -12,11 +12,14 @@ static void legacy_geo_cpu_snapshot(void) {
     id<MTLCommandBuffer> cb=g_cb;if(!cb)MDIE("[RED] Geometry snapshot outside replay");
     uint64_t frame=atomic_load(&g_cur_frame);gpu_tag_begin(frame);
     NSArray<NvDeferredRelease*> *retire=defer_take_cut_batch();
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done){gpu_tag_done(frame,done.GPUStartTime,done.GPUEndTime);defer_release_batch(retire);}];
-    res_commit();[cb commit];[cb waitUntilCompleted];
+    [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> done){gpu_tag_done(frame,done.GPUStartTime,done.GPUEndTime);defer_release_batch(retire);})];
+    res_commit();
+    oot_sample_command_commit(cb, "geometry-snapshot");
+    [cb commit];[cb waitUntilCompleted];
     log_function_errors(cb,"geometry-snapshot",frame);
     if(cb.status!=MTLCommandBufferStatusCompleted)MDIE("[RED] Geometry snapshot GPU failure: %s",cb.error.description.UTF8String);
-    g_cb=replay_cb();args_dirty_all();g_pso_dirty=g_dss_dirty=1;
+    legacy_set_replay_command(replay_cb());
+    args_dirty_all();g_pso_dirty=g_dss_dirty=1;
 }
 static const void *legacy_geo_read(uint64_t address,uint64_t size) {
     void *raw=NULL;uint64_t off=0;

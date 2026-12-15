@@ -53,6 +53,7 @@ static void encoded_border(void) {
             arena_begin(); g_sub_samplers=[NSMutableSet set]; args_dirty_all();
             id<MTLBuffer> result=[g_dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
             id<MTLCommandBuffer> cb=q_cb(); id<MTLComputeCommandEncoder> encoder=[cb computeCommandEncoder];
+            nvn_resource_usage_begin(&g_legacy_use);
             [encoder setComputePipelineState:pipeline];
             int encoded=encode_args_(encoder,sh,5,0);
             CHECK(encoded,"production argument encoding succeeds");
@@ -152,6 +153,46 @@ static void check_pool_views(BOOL apple3) {
     g_bare_native = native;
 }
 
+static void check_resolved_storage_binding(void) {
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Args { device uint *output [[id(0)]]; };\n"
+        "kernel void write_storage(constant Args &args [[buffer(0)]]) { args.output[0] = 0x4217u; }\n";
+    NSError *error = nil;
+    id<MTLLibrary> library = [g_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLFunction> function = [library newFunctionWithName:@"write_storage"];
+    id<MTLComputePipelineState> pipeline = function ? [g_dev newComputePipelineStateWithFunction:function error:&error] : nil;
+    CHECK(pipeline, "storage write pipeline compiles: %s", error.localizedDescription.UTF8String);
+    if (!pipeline) return;
+    id<MTLArgumentEncoder> argument = [function newArgumentEncoderWithBufferIndex:0];
+    id<MTLBuffer> root = [g_dev newBufferWithLength:argument.encodedLength options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buffer = [g_dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    memset(buffer.contents, 0, buffer.length);
+
+    nvn_refl reflection = {.nb = 1};
+    reflection.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 1, .aid = 0, .rw = 1};
+    const uint64_t tokens[] = {UINT64_MAX};
+    nvn_legacy_storage_binding storage[NVN_LEGACY_STORAGE_SLOTS] = {[1] = {buffer, 256}};
+    char failure[128];
+    CHECK(!nvn_argument_encode(argument, root, 0, &reflection, tokens, 1, NULL, failure, sizeof failure),
+          "the missing synthetic token fails on the old lookup path");
+    int encoded = nvn_argument_encode(argument, root, 0, &reflection, tokens, 1, storage, failure, sizeof failure);
+    CHECK(encoded, "the resolved Metal storage buffer and offset are sufficient");
+    if (!encoded) return;
+
+    id<MTLCommandBuffer> command = q_cb();
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setBuffer:root offset:0 atIndex:0];
+    [encoder useResource:buffer usage:MTLResourceUsageWrite];
+    [encoder dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    const uint32_t *words = buffer.contents;
+    CHECK(command.status == MTLCommandBufferStatusCompleted && words[0] == 0 && words[64] == 0x4217u,
+          "the storage write reaches the resolved offset without a token");
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     check_pool_views(NO);
@@ -161,6 +202,7 @@ int main(void) { @autoreleasepool {
     CHECK(wrapm(NVN_WRAP_MODE_CLAMP_TO_BORDER, NO) == MTLSamplerAddressModeClampToBorderColor,
         "hardware border path still uses clamp-to-border-color");
     encoded_border();
+    check_resolved_storage_binding();
     printf("t_legacy_border: %d checks, %d failed\n",checks,fails);
     return fails != 0;
 } }

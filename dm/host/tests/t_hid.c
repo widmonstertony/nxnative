@@ -52,6 +52,12 @@ uint64_t guest_ns_at_host_time(uint64_t host_ns) { return g_test_pinned ? guest_
 int guest_clock_pinned(void) { return g_test_pinned; }
 static uint64_t test_frame;   // presented frames (t_rec moves it)
 uint64_t dm_guest_frame(void) { return test_frame; }
+#if defined(__APPLE__) && TARGET_OS_OSX
+// The HID harness has no Mac window generating virtual right-stick swipes.
+void dm_mac_swipe_sample(uint64_t frame, int32_t *x, int32_t *y, uint64_t *buttons) {
+    (void)frame; (void)buttons; *x = *y = 0;
+}
+#endif
 // The touchscreen as the game would read it: the first finger, and whether one was put down since the last read (a touch's Start is reported once, hle_touch.c)
 static int touch_down, touch_new, touch_downs; static float touch_x, touch_y;
 static void touch_to(const dm_touch *t, int n) { if (n > 0) { touch_new |= !touch_down; touch_downs += !touch_down; touch_x = t[0].x; touch_y = t[0].y; } touch_down = n > 0; }

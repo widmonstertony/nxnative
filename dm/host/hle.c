@@ -4,6 +4,7 @@
 #else
 // Import resolution (implemented ones go to the host, the rest go to named stubs) and host gate dispatch.
 #include "hle.h"
+#include "host_image.h"
 #include <dlfcn.h>
 #include <time.h>
 

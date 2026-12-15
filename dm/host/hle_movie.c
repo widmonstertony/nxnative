@@ -944,7 +944,7 @@ HLE_FORCE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
           void *self, int type, int fmt, int mode) { h_movie_Decoder4(self, type, fmt, mode); }
 HLE_FORCE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE", "movie decoder (SDK 3, base-object constructor): host implementation", void, h_movie_Decoder3_C2,
           void *self, int type, int fmt) { h_movie_Decoder3(self, type, fmt); }
-static void md_destroy(mdec_t *d, void *self) {
+static void md_destroy(mdec_t *d, void *owner) {
     movie_vt_cancel(&d->vt);
     // The pump thread first, before its pending signals are dropped, the decoder thread is told to quit and any buffer is freed: a pump still running queues signals for
     // this decoder (md_defer_at), and one queued after the drop would reach the deferred thread after free(d)
@@ -954,9 +954,11 @@ static void md_destroy(mdec_t *d, void *self) {
     dm_host_lock(&g_dfmu);
     for (mdec_t **p = &g_md_live; *p; p = &(*p)->next) if (*p == d) { *p = d->next; break; }
     pthread_mutex_unlock(&g_dfmu);
-    if (self) md_clear_self(self);
-    LOG("[movie] decoder %p destroyed: %lu packets in, %lu frames out; decoded %llu packets, average %.2f ms per packet, longest %.2f ms", (void *)self, d->ncall[7], d->ncall[8],
-        (unsigned long long)d->dec_n, d->dec_n ? d->dec_ns / 1e6 / d->dec_n : 0.0, d->dec_max / 1e6);
+    if (owner) {
+        md_clear_self(owner);
+        LOG("[movie] decoder %p destroyed: %lu packets in, %lu frames out; decoded %llu packets, average %.2f ms per packet, longest %.2f ms", owner, d->ncall[7], d->ncall[8],
+            (unsigned long long)d->dec_n, d->dec_n ? d->dec_ns / 1e6 / d->dec_n : 0.0, d->dec_max / 1e6);
+    }
     dm_host_lock(&d->dmu); md_job(d, MDJ_QUIT); pthread_mutex_unlock(&d->dmu);
     pthread_join(d->wk, NULL);
     for (int i = 0; i < md_input_count(d); i++) md_free_in(d->in[i]);

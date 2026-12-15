@@ -148,6 +148,7 @@ static const jit_req *jit_find(const char *key) { for (int i = 0; i < g_nreq; i+
 // The image at the layout's base: the Mac maps jit.img read + execute, iOS remaps the game image's signed __TEXT,__dm<tag>_jit pages there (as loader.c remaps the modules)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
+#include "host_image.h"
 #endif
 static void jit_map_image(uint8_t *at, const char *dir) {
     if (!g_img_size) return;

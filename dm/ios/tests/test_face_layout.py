@@ -55,8 +55,39 @@ int main(void) {
                             str(ROOT / 'dm/ios/Sources'), str(unit), '-o', str(executable)], check=True)
             subprocess.run([str(executable)], check=True)
 
+    def test_tonton_face_labels_and_input(self):
+        harness = r"""
+#include <assert.h>
+#include "DmTouchFace.h"
+int main(void) {
+    setenv("DM_LIBRARY_GAME_ID", "0400486024DEC000", 1);
+    setenv("DM_PAD_MAP", "A=B,B=A,X=Y,Y=X", 1);
+    unsetenv("DM_TOUCH_FACE_MAP");
+    pad_map m = dm_touch_face_current();
+    assert(pad_map_apply(&m, DM_BTN_A | DM_BTN_X) == (DM_BTN_B | DM_BTN_Y));
+    setenv("DM_TOUCH_FACE_MAP", "A=B,B=X,X=Y,Y=A", 1);
+    m = dm_touch_face_current();
+    for (int i = 0; i < 4; i++) {
+        assert(m.to[i] == (i+1)%4);
+        assert(pad_map_apply(&m, 1ull << i) == (1ull << m.to[i]));
+    }
+    assert(pad_map_apply(&m, DM_BTN_A | DM_BTN_X) == (DM_BTN_B | DM_BTN_Y));
+    assert(pad_map_apply(&m, 0) == 0);
+    m = dm_touch_face_map("A=Plus,B=none");
+    assert(m.to[0] == 0 && m.to[1] == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            unit, exe = Path(directory) / 'touch.c', Path(directory) / 'touch'
+            unit.write_text(harness)
+            subprocess.run(['xcrun', 'clang', '-Wall', '-Werror', '-I', str(ROOT / 'dm/ios/Sources'),
+                            '-I', str(ROOT / 'dm/host'), str(unit), '-o', str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
     def test_shared_render_hit_test_geometry_and_native_inputs(self):
-        source = (ROOT / 'dm/ios/Sources/DmGamepad.m').read_text()
+        # The title-specific skill selector is owned by the classic pad.
+        source = (ROOT / 'dm/ios/Sources/DmGamepad_legacy.inc').read_text()
         update = source[source.index('- (void)updateSkillFaceLayout {'):source.index('- (CGPoint)stickHome')]
         self.assertIn('_faceOf.count != 0', update)
         self.assertIn('dm_za_skill_layout_active()', update)

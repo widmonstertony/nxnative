@@ -812,6 +812,8 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 0);
     atomic_init(&a->notify_pending, 0); atomic_init(&a->notify_armed, 0);
     atomic_init(&a->st_pending, 0);
+    const char *health = getenv("DM_AUDIO_HEALTH"); a->health = health && !strcmp(health, "1");
+    atomic_init(&a->notify_begin, 0); atomic_init(&a->notify_end, 0);
     if (ev) {
         a->notify_sem = dispatch_semaphore_create(0);
         if (!a->notify_sem) {

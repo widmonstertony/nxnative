@@ -6,9 +6,15 @@
 #include <stdio.h>
 #include <string.h>
 
+enum { NVN_LEGACY_STORAGE_SLOTS = 16 };
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    NSUInteger offset;
+} nvn_legacy_storage_binding;
+
 static int nvn_argument_encode(id<MTLArgumentEncoder> encoder, id<MTLBuffer> destination,
         NSUInteger offset, const nvn_refl *reflection, const uint64_t *slots,
-        size_t count, char *error, size_t error_size) {
+        size_t count, const nvn_legacy_storage_binding *storage, char *error, size_t error_size) {
     if (!encoder || !destination || !reflection || !slots || reflection->nb < 0 || reflection->nb > NVN_REFL_MAXB ||
         offset > destination.length || encoder.encodedLength > destination.length - offset ||
         (encoder.alignment && offset % encoder.alignment)) {
@@ -29,6 +35,16 @@ static int nvn_argument_encode(id<MTLArgumentEncoder> encoder, id<MTLBuffer> des
                 case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_SBUFU: case NVN_RB_UBOP:
                 case NVN_RB_SUPPORT: case NVN_RB_C1: case NVN_RB_DRV0: case NVN_RB_DRV2:
                 case NVN_RB_IMGA: case NVN_RB_GEOMETRY: case NVN_RB_BORDER: {
+                    if (storage && binding->kind == NVN_RB_SBUFP && n == 1 &&
+                        binding->reg < NVN_LEGACY_STORAGE_SLOTS && storage[binding->reg].buffer) {
+                        const nvn_legacy_storage_binding resolved = storage[binding->reg];
+                        if (resolved.offset >= resolved.buffer.length) {
+                            snprintf(error, error_size, "storage offset outside buffer at argument %lu", (unsigned long)index);
+                            return 0;
+                        }
+                        [encoder setBuffer:resolved.buffer offset:resolved.offset atIndex:index];
+                        break;
+                    }
                     NSUInteger buffer_offset = 0;
                     id<MTLBuffer> buffer = legacy_buffer_at(token, &buffer_offset);
                     if (token && !buffer) { snprintf(error, error_size, "unregistered buffer token at argument %lu", (unsigned long)index); return 0; }

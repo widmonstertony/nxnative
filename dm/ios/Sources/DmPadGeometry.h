@@ -424,13 +424,18 @@ static inline BOOL dm_pad_menu_takes(const DmPadGeo *g, BOOL full, BOOL sep, CGP
     return dm_pad_locked_at(g, full, sep, p, &kd) < 0 || d < kd;
 }
 // A touch-down the menu button did not take. tap: the Tap layout (no control but the menu). stickFree: no touch holds the left stick yet.
+static inline CGFloat dm_pad_face_distance(const DmPadGeo *g, CGPoint p) {
+    CGFloat f = CGFLOAT_MAX;
+    if (g->faceSplit) for (int i = 0; i < 4; i++) f = fmin(f, dm_pad_dist(p, g->faceKey[i]) / MAX(g->faceR * 1.6, g->faceHitR));
+    else f = dm_pad_dist(p, g->face) / (g->faceGap + MAX(g->faceR * 1.6, g->faceHitR));
+    return f;
+}
+
 static inline DmPadHit dm_pad_hit(const DmPadGeo *g, BOOL full, BOOL sep, BOOL tap, BOOL stickFree, CGPoint p) {
     if (tap) return (DmPadHit){DM_PAD_HIT_NONE, -1};
     int key = dm_pad_locked_at(g, full, sep, p, NULL);
     if (key >= 0) return (DmPadHit){DM_PAD_HIT_KEY, key};
-    CGFloat best = 1, f = CGFLOAT_MAX; int kind = DM_PAD_HIT_NONE;
-    if (g->faceSplit) for (int i = 0; i < 4; i++) f = fmin(f, dm_pad_dist(p, g->faceKey[i]) / MAX(g->faceR * 1.6, g->faceHitR));
-    else f = dm_pad_dist(p, g->face) / (g->faceGap + MAX(g->faceR * 1.6, g->faceHitR));
+    CGFloat best = 1, f = dm_pad_face_distance(g, p); int kind = DM_PAD_HIT_NONE;
     if (f <= best) { best = f; kind = DM_PAD_HIT_FACE; }
     if (full) { CGFloat d = dm_pad_dist(p, g->dpad) / MAX(g->dpadR * DM_PAD_DPAD_GRAB, sep ? 22 : 0); if (d < best) { best = d; kind = DM_PAD_HIT_DPAD; } }
     if (stickFree) { CGFloat s = dm_pad_dist(p, g->stick) / MAX(g->stickR * DM_PAD_STICK_GRAB, sep ? 22 : 0); if (s < best) { best = s; kind = DM_PAD_HIT_STICK; } }

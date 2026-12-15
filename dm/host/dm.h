@@ -387,7 +387,7 @@ void dm_host_shutdown(const char *why);   // Graceful exit (hle_lifecycle.c): st
 int dm_host_classic_fence_for_shell(int budget_ms);
 int dm_guest_classic_is_gathering(void);
 uintptr_t dm_bigstack_guest_frame(const void *return_address);
-void dm_guest_classic_at_notification_wait(uintptr_t frame);
+void dm_guest_classic_at_wait(uintptr_t frame, int poll_hook);
 void dm_oe_wake_teardown(void);
 #endif
 int dm_teardown_is_parking(void);

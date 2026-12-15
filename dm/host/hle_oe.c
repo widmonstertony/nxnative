@@ -563,6 +563,12 @@ static unsigned mq_pop(uint32_t *msg, int block) {
     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
     return ok;
 }
+void dm_oe_wake_teardown(void) {
+    pthread_mutex_lock(&g_mq_lock);
+    if (g_mq_ev) hle_signal_system_event(g_mq_ev);
+    pthread_mutex_unlock(&g_mq_lock);
+}
+
 HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue; front end state changes are queued", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
     return mq_pop(msg, 0);
 }
@@ -601,7 +607,14 @@ HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification que
     void *event = get_event();
     void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
     if (!wait) die("nn::os::WaitSystemEvent missing");
-    do { wait(event); } while (!try_pop(&message));
+    do {
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
+        // The SDK wait has a native caller. Check the outer hook between
+        // waits, after both the event and queue locks have been released.
+        if (dm_guest_classic_is_gathering()) dm_guest_classic_at_wait((uintptr_t)__builtin_frame_address(0), 0);
+#endif
+        wait(event);
+    } while (!try_pop(&message));
     return message;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at

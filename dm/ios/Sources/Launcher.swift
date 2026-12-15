@@ -10,6 +10,76 @@ import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
+private extension View {
+    @ViewBuilder func launcherScrollBounce() -> some View {
+        if #available(iOS 16.4, *) {
+            scrollBounceBehavior(.basedOnSize)
+        } else {
+            self
+        }
+    }
+}
+
+
+/// Where this game's data comes from, and a picker to change it.
+///
+/// The app can only read files it owns unless the player hands it a location through the document
+/// picker — so a game's RomFS kept on an external drive or in iCloud Drive could not be used at all
+/// before this. Picking an image (romfs.img) or a folder stores a bookmark (DataBookmark.m), and
+/// romfs_locate() prefers it from the next launch on.
+private struct GameDataSection: View {
+    @State private var picked: String = ""
+    @State private var note: String = ""
+    @State private var picking = false
+
+    var body: some View {
+        Section {
+            HStack {
+                Text("Game data")
+                Spacer()
+                Text(picked.isEmpty ? "This app's folder" : (picked as NSString).lastPathComponent)
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            Button(picked.isEmpty ? "Choose game data…" : "Choose a different location…") { picking = true }
+                // The sheet sits on the button, not on the Section: SwiftUI hands a Section's modifiers to every row, so one tap presented a picker per row and they invalidated each other (LNPANDY/NX2Apple#315).
+                .sheet(isPresented: $picking) {
+                    DocumentPicker(types: [.item]) { url in
+                        picking = false
+                        if dm_store_picked_data(url) {
+                            note = "Saved. The game uses this location when you press Play."
+                            refresh()
+                        } else {
+                            note = "That location could not be remembered — try a different one."
+                        }
+                    } onCancel: { picking = false }
+                }
+            if !picked.isEmpty {
+                Button("Use the app's own data again", role: .destructive) {
+                    dm_clear_picked_data(); refresh(); note = ""
+                }
+            }
+        } footer: {
+            Text(note.isEmpty
+                 ? "Pick the game's romfs.img or its RomFS folder — an external drive or iCloud Drive works. The app remembers the choice; a re-signed build asks once more."
+                 : note)
+        }
+        .onAppear(perform: refresh)
+    }
+
+    private func refresh() {
+        // ObjC BOOL* is ObjCBool, not Bool: the bookmark header takes an indirect flag for
+        // "the bookmark exists but does not resolve under this signature", which is the one
+        // state worth telling the player about.
+        var stale: ObjCBool = false
+        picked = dm_picked_data_path(&stale) ?? ""
+        if stale.boolValue && picked.isEmpty {
+            note = "The location you picked before is no longer readable (the app was signed differently). Please choose it again."
+        } else if note.isEmpty, let old = dm_old_archive_message() {
+            note = String(cString: old)
+        }
+    }
+}
+
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
 /// Cloud saves row too). The host brings the save in from there when the game starts and
 /// sends it there after each save (dm/host/save_sync.h); the folder is a bookmark (CloudSaves.m).
@@ -174,8 +244,8 @@ private struct LauncherView: View {
             LanPlay.follow(m)
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
-        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
-        .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _ in LanPlay.follow(m) }
+        .onChange(of: m.values["DM_ROTATION"]) { v in if let v { dm_rotation_set(v) } }
     }
 
     private func refreshCloudSaves() {
@@ -224,6 +294,7 @@ private struct LauncherView: View {
                         clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
                     )
                 }
+                GameDataSection()
                 if PrewarmManifestUpdate.available || PrewarmUpload.available {
                     Box {
                         if PrewarmManifestUpdate.available { PrewarmManifestRow() }
@@ -244,7 +315,7 @@ private struct LauncherView: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 16)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .launcherScrollBounce()
     }
 
     private var advancedPage: some View {
@@ -263,7 +334,7 @@ private struct LauncherView: View {
             ScrollView {
                 AdvancedSettingsContent(m: m)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .launcherScrollBounce()
         }
     }
 

@@ -46,6 +46,12 @@
 #define DMSH_KIND_CBUF "cbuf"            // uniform buffer slot reg (c[3 + reg])
 #define DMSH_KIND_C1 "c1"                // the shader's own constant segment c[1] (its bytes are the json's c1)
 #define DMSH_KIND_DRVCB "drvcb"          // a driver segment, c[bank] (bank 0 or 2): NVN_RB_DRV0 / NVN_RB_DRV2
+#define DMSH_KIND_CBSIZE "cbsize"        // uniform slots' bound sizes (v2 overlay)
+#define DMSH_KIND_SBLEN "sblen"          // storage buffer lengths (v2 overlay)
+#define DMSH_CBSIZE_SLOTS 14
+#define DMSH_SBLEN_BYTES 768
+#define DMSH_LOOP_SLOT 28
+#define DMSH_LOOP_BYTES 16
 #define DMSH_KIND_SUPPORT "support"      // the translator's support buffer
 #define DMSH_KIND_GEOMETRY "geometry"    // one of the geometry lowering's helper buffers, reg = its index (dmsh_geometry.py HELPERS)
 #define DMSH_KIND_SBUF "sbuf"            // storage buffer slot reg, its address in the stage's c0 table; rw = the shader writes it
@@ -71,6 +77,8 @@
 // holding an address by a binary search over the table's starts and accesses the address plus the pool's delta through a physical storage buffer pointer
 #define DMSH_GMEM_MAP_CB_SLOT 0xFF
 #define DMSH_GMEM_MAP_ENTRIES 4096       // entries of the table (GlobalToStorage.GmemMapLog2 = 12), sorted by start: entry 0 is empty (start 0, end 0) and unused entries start at ~0
+#define DMSH_GMEM_MAP_ENTRIES_V2 8192    // v2 overlay raw map entries (GlobalToStorage.GmemMapLog2 = 13)
+#define DMSH_GMEM_HINT_SHIFT 21          // v2 2 MiB chunk hint shift
 #define DMSH_GMEM_MAP_ENTRY 32           // bytes of an entry: start, end (exclusive) and delta (the pool's Metal GPU address minus its guest address), 64 bits each, then 8 bytes of padding
 // Where such a store or atomic lands is known only when the GPU runs it, so each one also puts its guest page (address >> 12) in a write log, reserved under the same slot at offset 1
 // (Ryujinx GlobalToStorage.GmemLogCbOffset, GmemLogLog2): 32-bit words, word 0 set when a page found no free slot, then a hash set of 1 << DMSH_GMEM_LOG_LOG2 pages (0 = empty).
@@ -79,8 +87,9 @@
 #define DMSH_GMEM_LOG_CB_OFFSET 1
 #define DMSH_GMEM_LOG_LOG2 10
 
-// A pool binding points at a buffer the host keeps (nvn_mtl.m pool_gpu): a 32-bit bound n (the highest index the shader may read), then from DMSH_POOL_HEAD one 8-byte resource ID per ID
-#define DMSH_POOL_HEAD 8                 // bytes before element 0 of a pool buffer
+// Dual-ABI pool header (16 bytes): [0]=n, [1]=0 for v2 (00210975976c, seen unused with POOL_MARK_FC=1); [2]=n, [3]=base for v1 (70fa6008c58d, bound at pool->gpu + 8).
+#define DMSH_POOL_HEAD_V1 8
+#define DMSH_POOL_HEAD 16                // bytes before element 0 of a pool buffer
 #define DMSH_KIND_UNKNOWN "?"            // a binding the build could not place: the host refuses the shader
 
 // The alpha test's state (dm/gfx/tools/dmsh_alpha.py, the <key>_ba libraries): uint function (NVN_ALPHA_FUNC_*), float reference, at this fragment buffer index (nvn_mtl.m at_bind)
@@ -96,3 +105,27 @@
 #define DMSH_LOGIC_BUFFER 29
 // Its function constants: bool, colour target n is attached (the variant reads it only then), at this index + n (nvn_mtl.m lo_fn specializes the entry point per pass's targets)
 #define DMSH_LOGIC_FC 200
+#define DMSH_UINT_FC 208
+#define DMSH_BORDER_FC 216
+#define DMSH_BLEND_OFF_FC 217
+#define DMSH_POOL_MARK_FC 218
+#define DMSH_MWA_FC 220
+#define DMSH_SINT_FC 224
+#define DMSH_TYPED_ALPHA_FC 232
+#define DMSH_TYPED_LOGIC_FC 233
+#define DMSH_TYPED_DUAL_FC 234
+#define DMSH_TYPED_DEPTH_FC 235
+
+// Native Metal 3 task/mesh ABI (00210975976c overlay)
+#define DMSH_MESH_DRAW_SLOT 29
+#define DMSH_MESH_GRID 1024
+#define DMSH_MESH_PAYLOAD_MAX 16384
+#define DMSH_MESH_SCRATCH_SLOT 7
+#define DMSH_MESH_SCRATCH_TICKET 0
+#define DMSH_MESH_SCRATCH_MASK 1
+#define DMSH_MESH_SCRATCH_TAG 2
+#define DMSH_MESH_SCRATCH_DONE 3
+#define DMSH_MESH_SCRATCH_OVER 4
+#define DMSH_MESH_SCRATCH_SLICES 16384
+#define DMSH_MESH_SCRATCH_HEAD 65600
+#define DMSH_MESH_SCRATCH_STRIDE 16384

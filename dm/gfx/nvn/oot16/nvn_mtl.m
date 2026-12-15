@@ -32,9 +32,20 @@ typedef struct legacy_queue_state {
     uint64_t pinned[9];
     vis_slot *visibility;
     int visibility_count, visibility_capacity, visibility_on, visibility_counting;
+    uint64_t visibility_completed_samples;
     struct legacy_queue_state *next;
 } legacy_queue_state;
 static legacy_queue_state *g_legacy_queue_states, *g_legacy_active_queue;
+
+static void oot_visibility_fold_inactive_queues(id<MTLBuffer> buffer) {
+    // A queue can keep its cumulative counter while another queue reuses
+    // a completed Metal buffer. Move the parked counts before overwriting it.
+    for (legacy_queue_state *queue = g_legacy_queue_states; queue; queue = queue->next) {
+        if (queue == g_legacy_active_queue || !queue->visibility_count) continue;
+        queue->visibility_count = vis_fold_slots(buffer, queue->visibility, queue->visibility_count,
+                                                  &queue->visibility_completed_samples);
+    }
+}
 extern void oot_queue_copy_program(prog_t *,const prog_t *);
 extern void oot_queue_drop_program(const prog_t *);
 
@@ -68,10 +79,13 @@ static void oot_take_queue_visibility(legacy_queue_state *q, bool save) {
     if (save) {
         q->visibility = g_vs; q->visibility_count = g_nvs; q->visibility_capacity = g_vscap;
         q->visibility_on = g_vis_on; q->visibility_counting = g_vis_counting;
+        q->visibility_completed_samples = g_vis_completed_samples;
         g_vs = NULL; g_nvs = g_vscap = g_vis_on = g_vis_counting = 0;
+        g_vis_completed_samples = 0;
     } else {
         g_vs = q->visibility; g_nvs = q->visibility_count; g_vscap = q->visibility_capacity;
         g_vis_on = q->visibility_on; g_vis_counting = q->visibility_counting;
+        g_vis_completed_samples = q->visibility_completed_samples;
         q->visibility = NULL; q->visibility_count = q->visibility_capacity = 0;
     }
     g_vis_cur = -1;
@@ -154,10 +168,13 @@ void nvn_cap_submit(int n, const uint64_t *handles) { (void)n; (void)handles; le
 void nvn_cap_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; legacy_capture_check(); }
 
 void *mtl_device_classic(void) { return mtl_device(); }
-int mtl_framegen_supported(void) { return 0; }
+int mtl_framegen_supported(void) { return 1; }
 void mtl_framegen_counts(uint64_t *engine, uint64_t *shown, uint64_t *real) {
-    *engine = mtl_present_count();
-    *shown = *real = mtl_present_count();
+    pthread_mutex_lock(&g_pq_mu);
+    *engine = g_pq_in;
+    pthread_mutex_unlock(&g_pq_mu);
+    *real = mtl_present_count();
+    *shown = *real + atomic_load(&g_oot_fg_displayed);
 }
 int mtl_pso_prebuild_tool(void) { return 0; }
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return mtl_wait(fence, timeout_ns); }

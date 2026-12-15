@@ -29,27 +29,29 @@ frame_ratio = (   # after the ADRP of the state page into x16; the ADRP into x17
     0x1e230200,   # ucvtf s0,w16
     0x1e201908,   # fdiv s8,s8,s0          / the unit
     0x1e201828)   # orig: fdiv s8,s1,s0
+frame_elapsed_read = (
+    0xb940a211,   # ldr w17,[x16,#0xa0]   elapsed microseconds
+    0x34000191,   # cbz w17, fixed_step
+    0x1e230220,   # ucvtf s0,w17
+    0xf9405610,   # ldr x16,[x16,#0xa8]   time consumed
+    0x8b110210)   # add x16,x16,x17
+frame_elapsed_apply = (
+    0xf9005630,   # str x16,[x17,#0xa8]
+    0x1e210808,   # fmul s8,s0,s1
+    0x52848010,   # mov w16,#0x2400
+    0x72a92e90,   # movk w16,#0x4974,lsl#16 (1000000.0f)
+    0x1e270200,   # fmov s0,w16
+    0x1e201908)   # fdiv s8,s8,s0
+
 def frame_step_at(ctx, at, rs=None):   # rs: optional render-scale override (frame_step reads ctx.found when anchored)
     here, emit, fs_site, fs_put, FS_STATE_OFF, base = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state, ctx.base
     site = base + at
     fs_site(site, '2818201e')   # fdiv s8,s1,s0
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
-    # The uncapped Mac mode supplies elapsed microseconds (+0xa0) and counts
-    # the time actually consumed here (+0xa8), using the game's own base rate.
-    for w in (0xb940a211,   # ldr w17,[x16,#0xa0]
-              0x34000191,   # cbz w17, fixed_step
-              0x1e230220,   # ucvtf s0,w17
-              0xf9405610,   # ldr x16,[x16,#0xa8]
-              0x8b110210):  # add x16,x16,x17
-        emit(w)
+    # The host supplies elapsed time and the game records the time consumed.
+    for w in frame_elapsed_read: emit(w)
     emit(ADRP(17, here(), FS_STATE_OFF))
-    for w in (0xf9005630,   # str x16,[x17,#0xa8]
-              0x1e210808,   # fmul s8,s0,s1
-              0x52848010,   # mov w16,#0x2400
-              0x72a92e90,   # movk w16,#0x4974,lsl#16 (1000000.0f)
-              0x1e270200,   # fmov s0,w16
-              0x1e201908):  # fdiv s8,s8,s0
-        emit(w)
+    for w in frame_elapsed_apply: emit(w)
     emit(B(here(), site + 4))
     ctx.capabilities.add('FPS_REALTIME')
     for w in frame_ratio[:7]: emit(w)

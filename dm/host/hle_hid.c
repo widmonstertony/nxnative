@@ -107,14 +107,18 @@ static int stick_dz(int right) {
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
     pthread_once(&g_pad_swap_once, pad_swap_init);
-#if !TARGET_OS_OSX
+    // The Mac and current iOS pads apply DM_PAD_MAP before press-to-join.
+    // The frozen shelf pad is the only Apple frontend sending raw positions.
+#if !TARGET_OS_OSX && (!TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER)))
     buttons = pad_map_apply(&g_button_map, buttons);
 #endif
     // All physical controller paths publish Switch button positions here. Swap before latching presses,
     // keeping simultaneous buttons, other controls, keyboard input and scripted input intact.
     uint64_t face = buttons & g_pad_swap_mask;
     buttons = (buttons & ~g_pad_swap_mask) | ((face & (DM_BTN_A | DM_BTN_X)) << 1) | ((face & (DM_BTN_B | DM_BTN_Y)) >> 1);
+#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER))
     stick_deadzone_apply(&lx, &ly, stick_dz(0)); stick_deadzone_apply(&rx, &ry, stick_dz(1));
+#endif
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     shake_note(p);
 }
@@ -295,15 +299,31 @@ void hid_keys_init(void) {
 //   (crash_dump_now, as the iOS app's DM_LOG_PORT dump; scripts/regress.py asks for it before stopping a hung game), "program <n>" makes oe::ExecuteProgram(n) with no parameters (a multi-program application's way between its programs, headless), "webshot <path>" saves the offline page shown as a PNG, "#…" is ignored.
 //   Look at a screen, decide, press, look again: menus whose timing moves from run to run (loading) need no blind timed script
 __attribute__((weak)) void mtl_hdr_set_requested(int mode) { (void)mode; }   // nvn_mtl.m; host tests without graphics stay no-ops
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)
+static pthread_t ctl_worker;
+static int ctl_started;
+static _Atomic int ctl_stopping;
+static int ctl_finished(void) { return atomic_load(&ctl_stopping); }
+// Do not let a scripted press hold on to the previous game's state.
+int dm_ctl_stop_for_shell(void) {
+    if (!ctl_started) return 1;
+    atomic_store(&ctl_stopping, 1);
+    if (pthread_join(ctl_worker, NULL)) return 0;
+    ctl_started = 0;
+    return 1;
+}
+#else
+static int ctl_finished(void) { return 0; }
+#endif
 static void *ctl_main(void *arg) {
     const char *path = arg; long off = 0; char line[1100];
     if (getenv("DM_PREV_PROGRAM") || getenv("DM_RELAUNCH")) {   // oe::ExecuteProgram or oe::RequestToRelaunchApplication started this program in the last one's place: that program acted on what the file holds
         FILE *f0 = fopen(path, "r"); if (f0) { if (!fseek(f0, 0, SEEK_END)) off = ftell(f0); fclose(f0); }
     }
-    for (;;) {
+    while (!ctl_finished()) {
         FILE *f = fopen(path, "r");
         if (f && !fseek(f, off, SEEK_SET)) {
-            while (fgets(line, sizeof line, f)) {
+            while (!ctl_finished() && fgets(line, sizeof line, f)) {
                 size_t n = strlen(line); if (!n || line[n - 1] != '\n') break;   // a line still being written: read it next time
                 off += (long)n; line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0;
                 if (!n || line[0] == '#') continue;
@@ -363,11 +383,21 @@ static void *ctl_main(void *arg) {
         if (f) fclose(f);
         usleep(100000);
     }
+    free(arg);
     return NULL;
 }
 static void ctl_start(void) {
     const char *e = getenv("DM_CTL"); if (!e || !*e) return;
-    pthread_t th; if (!pthread_create(&th, NULL, ctl_main, strdup(e))) { pthread_detach(th); LOG("DM_CTL: reading key presses and screenshot requests from %s", e); }
+    char *path = strdup(e);
+    pthread_t th;
+    if (!path || pthread_create(&th, NULL, ctl_main, path)) { free(path); return; }
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)
+    ctl_worker = th;
+    ctl_started = 1;
+#else
+    pthread_detach(th);
+#endif
+    LOG("DM_CTL: reading key presses and screenshot requests from %s", e);
 }
 
 static uint32_t connected_id(void) { return dm_opmode() == 0 ? NPAD_HANDHELD : NPAD_NO1; }
@@ -536,7 +566,9 @@ void dm_joy_attach(int p, uint32_t sides) {
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
+#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER))
     stick_deadzone_apply(&sx, &sy, stick_dz(side));
+#endif
     uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old);
     atomic_store(&g_joy_axes[p][side], pack(sx, sy, 0, 0));
     uint64_t l = atomic_load(&g_joy_btn[p][0]), r = atomic_load(&g_joy_btn[p][1]);

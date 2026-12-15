@@ -1069,6 +1069,12 @@ void dm_haptics_apple_init(void) {
 #endif
         queue = dispatch_queue_create("dm.rumble", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &queue, &queue, NULL);
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+        atexit(dm_haptics_apple_shutdown);
+    });
+    atomic_fetch_add(&g_haptic_session, 1);
+    g_haptic_observers = [NSMutableArray new];
+#endif
         gain = rumble_gain(getenv("DM_RUMBLE_GAIN"), gain);
         const char *e = getenv("DM_RUMBLE_MIN");
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }

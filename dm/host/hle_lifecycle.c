@@ -84,7 +84,12 @@ void dm_crash_classic_drop_tls_key(void);
 static int g_classic_embedded, g_classic_diagnostic;
 void dm_host_classic_set_shelf_owner(void) {
     static const char *const no_return[] = {
-        "DM_CTL", "DM_KEYS", "DM_REC", "DM_HITCH_DUMP", "DM_FD_LOG",
+#if !defined(DM_OOT_LEGACY_RENDERER)
+        "DM_CTL",
+#else
+        "DM_NVN_OOT_REPLAY_CPU_PROFILE",
+#endif
+        "DM_KEYS", "DM_REC", "DM_HITCH_DUMP", "DM_FD_LOG",
         "DM_PROBE_POLL", "DM_PROBE_WATCH", "DM_GUEST_SPAWN_TEST",
         "DM_MEMSTAT", "DM_THRCPU", "DM_TEST_KEYRACE",
     };
@@ -125,6 +130,10 @@ int dm_host_classic_retire_guest(int budget_ms) {
 int dm_host_classic_fence_for_shell(int budget_ms) {
     if (budget_ms <= 0 || dm_guest_pthreads_alive()) return 0;
     uint64_t t0 = now_ns();
+#if defined(DM_OOT_LEGACY_RENDERER)
+    int dm_ctl_stop_for_shell(void);
+    if (!dm_ctl_stop_for_shell()) return 0;
+#endif
     dm_gamepad_classic_fence();
     dm_haptics_apple_classic_fence();
     if (!dm_gfx_classic_stop_for_shell((uint64_t)ms_left(t0, budget_ms) * NSEC_PER_MSEC)) {
@@ -164,6 +173,10 @@ int dm_host_classic_release_for_shell(void) {
     dm_crash_classic_drop_tls_key();
     dm_guest_memory_release(1);
     dm_fs_teardown();
+    if (!save_store_release_for_shell()) {
+        LOG("[RED] shelf: save store still has an owner");
+        return 0;
+    }
     dm_ue_malloc_classic_release();
     dm_host_classic_release_preload();
     return dm_loader_classic_release_drained();

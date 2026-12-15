@@ -614,12 +614,14 @@ __attribute__((weak)) int nvn_vsync_hz(void) { return 60; }   // hle_nvn.c: 120 
 // (3-4 ms on a 16.67 ms vsync tick), which makes consecutive ticks land < 15 ms apart. Converge in
 // 3/4 steps as hle_thread.c sleep_precise does.
 static void vsync_sleep_until(uint64_t dl) {
-    for (int i = 0; i < 16; i++) {
-        uint64_t now = now_ns(); if (now + 20000 >= dl) return;
+    pthread_mutex_lock(&g_vs_mu);
+    for (int i = 0; i < 16 && !atomic_load(&g_vs_stop); i++) {
+        uint64_t now = now_ns(); if (now + 20000 >= dl) break;
         uint64_t rem = dl - now, s = rem < 100000 ? rem : rem - rem / 4;
         struct timespec ts = {(time_t)(s / 1000000000ull), (long)(s % 1000000000ull)};
-        nanosleep(&ts, NULL);
+        pthread_cond_timedwait_relative_np(&g_vs_cv, &g_vs_mu, &ts);
     }
+    pthread_mutex_unlock(&g_vs_mu);
 }
 static void *vsync_thread(void *arg) {
     vsync_event_t *v = arg;

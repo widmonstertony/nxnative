@@ -19,8 +19,12 @@ out, dst, names = args[0], args[1], args[2:]
 PG = 0x4000
 signed_front = os.environ.get('DM_IOS_SIGNED_FRONT') == '1'
 def r16(x): return (x + PG - 1) & ~(PG - 1)
+def layout(n):
+    # Records such as ALIAS_CUT have several fields after the key.
+    with open(f'{out}/{n}.fixups.tsv', encoding='utf-8') as fixups:
+        return dict(line[2:].split(maxsplit=1) for line in fixups if line.startswith('# '))
 def pieces(n):   # the module's (x0, W, x1[, x2]) as (file start, end)
-    hdr = dict(l[2:].split() for l in open(f'{out}/{n}.fixups.tsv'))
+    hdr = layout(n)
     te, po = int(hdr['TEXT_END'], 16), int(hdr['PATCH_OFF'], 16)
     ko, ks = int(hdr['KEY_PAGE_OFF'], 16), int(hdr['KEY_PAGE_SIZE'], 16)
     bin_ = os.path.abspath(f'{out}/{n}.patched.bin'); sz = os.path.getsize(bin_)
@@ -41,7 +45,7 @@ flags = ['-Wl,-segprot,__TEXT,rwx,rx']
 for n in names:
     tag = ns + n
     bin_, sz, parts = pieces(n)
-    hdr = dict(l[2:].split() for l in open(f'{out}/{n}.fixups.tsv'))
+    hdr = layout(n)
     te, po = int(hdr['TEXT_END'], 16), int(hdr['PATCH_OFF'], 16)
     ko, ks = int(hdr['KEY_PAGE_OFF'], 16), int(hdr['KEY_PAGE_SIZE'], 16)
     bin_ = os.path.abspath(f'{out}/{n}.patched.bin'); sz = os.path.getsize(bin_)

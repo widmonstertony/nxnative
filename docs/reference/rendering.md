@@ -23,6 +23,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_pool_replay` covers a CPU write through a mapped pool, two descriptor IDs naming the same texture, unchanged registration, and the earlier table retaining its original IDs.
 - **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md).
 
+### An independent iPad engine reads performance options without applying them
+
+- **Symptom:** Pokopia logs `DM_WINDOW_SIZE=960x540` and `DM_PRESENT_UPSCALE=metalfx`, but neither a verified scene cap nor a MetalFX dispatch appears.
+- **Cause:** its frozen independent engine reads CPU tables from the signed framework, while the imported resolution contract lives beside the cartridge. Its classic MetalFX helper also rejected every title except Mario Kart World, despite advertising device capability. Capability and environment logs do not establish execution.
+- **Fix:** the resolution loader prefers its signed table directory, then resolves an imported contract relative to the current `DM_ROMFS`; an explicit override remains authoritative. Build, original-value and writable-range checks remain unchanged. The frozen iPadOS 16.1 renderer adaptation is retained in [the compatibility patch](../compat/m2-pokopia-classic-metalfx.patch): remove the title gate while retaining supported-format, device, crop, size and per-slot GPU completion checks. This does not replace a shader chain. Classic present snapshots remain a separate, unimplemented path in that frozen renderer; merely setting `DM_PRESENT_SNAP` does not port it.
+- **Found on:** [Pokopia on TonTon M2](../../dm/games/0400A3A01EE4C000/README.md#tonton-m2-performance-port).
+- **Check:** the resolution C fixture covers moved cartridge containers, signed-table precedence, missing explicit overrides, relative paths and oversized paths. Device validation must check the cap and actual scaler dispatch independently.
+- **Front-ends:** distinguish supported MetalFX capability from a scaler that actually ran. Do not report a saved preference as verified execution.
 ### Direct compute dispatches with an empty grid
 
 - **Symptom:** a direct zero-sized grid changes replay state or reaches Metal's invalid empty-grid dispatch API.
@@ -786,6 +794,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** a Metal vertex shader selects the attachment layer per primitive only when the render pass has `renderTargetArrayLength`.
 - **Fix:** a draw whose vertex shader writes the layer opens a layered pass (`g_rp_layered` in `draw`, `g_pass.layered` in `rp_begin_ex`): the pass gets every layer the attachments have from their attached one on (3D textures: depth planes), and it is split when the next draw's shader differs. `DM_NVN_PASSDUMP` prints `L … layered pass: n layers`.
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md): the 3D scene came out black once the opening reached Lumiose. The game builds its 32×32×32 colour grading LUT with `b29f08619f379a83`, one instance per depth plane, each writing its plane through `render_target_array_index`, and tone-maps the frame through that LUT.
+
+On older Metal GPUs, `export_layered_sources.py` can preserve vertex
+attributes used for position or varyings when the proof shows that the
+selected layer depends only on instance state and read-only uniforms.
+Attributes and vertex IDs in the layer expression still fail the proof.
+The 15 layered companions in the iPadOS 16.1 Emiya Family package compile
+through that path. A10X gameplay remains open.
 
 ### Passes into other layers of one texture level run as one layered pass
 
@@ -3686,7 +3701,7 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 
 - **Symptom:** portrait gameplay overlaps the touch controls, touch coordinates land outside the game picture, or a TV's picture renders at 4K again after a layout pass.
 - **Cause:** the front end assumed a landscape screen with the controls over the whole view, so its picture and touch geometry did not follow a portrait screen (an iPad, an iPhone Duo's inner display) or a Duo's fold. On iPadOS the deprecated `UIRequiresFullScreen` kept the game out of resizable windows, and a native rotation A/B on the iPhone Duo iOS 27.1 simulator showed that it also blocked upside-down portrait.
-- **Fix:** `dm/ios/Sources/DmLayout.h` computes the picture and controls rectangles from the view's bounds, its safe area and UIKit's division region (`UIHingeInteraction`, iOS 27.1); front_ios.m lays the views out from them and DmGamepad.m its controls. Landscape keeps the overlay unless the hinge is half open over a horizontal division; portrait puts a fitted 16:9 picture above the controls, at the division or the midpoint. On a Duo in portrait only the top safe-area inset applies. Game touches map through the picture rectangle, and a layout change releases held inputs. The phone's orientation list stays landscape (the Duo's inner display follows its bounds), the iPad's has all four and no `UIRequiresFullScreen`. While a TV shows the picture the phone is all controls (`dm_layout_pad_only`). The drawable's scale is set in one place, `DmGameView layoutSubviews`: the screen's pixels, at most `maxPixelWidth` across, which the TV sets to 1920, so a later layout pass cannot undo the TV's 1080p cap.
+- **Fix:** `dm/ios/Sources/DmLayout.h` computes the picture and controls rectangles from the view's bounds, its safe area and UIKit's division region (`UIHingeInteraction`, iOS 27.1); front_ios.m lays the views out from them and DmGamepad.m its controls. Landscape keeps the overlay unless the hinge is half open over a horizontal division; portrait puts a fitted 16:9 picture above the controls, at the division or the midpoint. On a Duo in portrait only the top safe-area inset applies. Game touches map through the picture rectangle (with Fill, larger than the view), and a layout change releases held inputs. The phone's orientation list stays landscape (the Duo's inner display follows its bounds), the iPad's has all four and no `UIRequiresFullScreen`. While a TV shows the picture the phone uses the controls-only layout (`dm_layout_pad_only`). A connected gamepad hides both the touch controls and the gear in this layout. The drawable's scale is set in one place, `DmGameView layoutSubviews`: the screen's pixels, at most `maxPixelWidth` across, which the TV sets to 1920, so a later layout pass cannot undo the TV's 1080p cap.
 - **Check:** the [Duo harness](../../dm/ios/tests/duo/README.md) tests layout, hit targets, touches, the in-game menu's live settings and the drawable cap in the Simulator with synthetic host state. A physical Duo was tested by the PR #683 author on their fork; full-game tests on a physical iPad and a Duo with this repository's build are open.
 - **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md).
 
@@ -3716,6 +3731,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** exact-library-hash-bound raster metadata identifies depth-writing fragments. Reject their invalid depth-less predictions before calling Metal, retaining all valid depth/stencil variants. A hash-bound supplemental dual-source entry preserves the original fragment arithmetic and argument layout while exposing the secondary blend ABI. Keep the original MRT entry for ordinary draws, split passes when switching modes, preserve clears on other logical targets and reject tile-fetch merging for dual-source draws. The pipeline-cache ABI advances to `pso8`. An unwritten secondary source uses the same zero convention as the modern renderer; blending remains enabled.
 - **Checks:** `t_legacy_pipeline` executes 135 GPU checks: all four SRC1 factors against explicit references, MRT/dual-source transitions in separate and shared submissions, preserved clears, and an invalid/valid/invalid depth-format sequence. The actual failing NFS fragment also passes that sequence. Export tests cover native-entry preservation and exact source/library identity. These M4 tests establish resource semantics, not A10X gameplay.
 - **Found on:** [Arceus](../../dm/games/01001F5010DFA000/README.md), [Pokken](../../dm/games/0100B3F000BE2000/README.md), and [Need for Speed](../../dm/games/010029B0118E8000/README.md). Game-specific delivery and remaining failures are recorded in those notes.
+
+### Rejected classic compute arguments still reached dispatch
+
+- **Symptom:** `private argument encoding failed: unregistered buffer token` precedes a host null dereference in classic Metal compute dispatch.
+- **Cause:** the classic compute replay ignored the encoder's failure and entered Metal with an incomplete argument buffer.
+- **Fix:** Tier 1 storage binding passes the resolved Metal buffer and byte offset to the argument encoder. Other argument kinds keep their existing lookup. The classic replay ends the compute encoder and returns when any binding fails.
+- **Check:** the classic border and argument test writes through a storage binding after its synthetic token cannot be resolved. Metal validation verifies the original buffer and the intended 256-byte offset. The device path remains unverified.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) on A10X. The origin of the rejected storage token remains open.
 
 The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. Each entry: symptom, cause, fix, the games it was found on. The [symptom index](../agents/symptoms.md) lists every symptom.
 
