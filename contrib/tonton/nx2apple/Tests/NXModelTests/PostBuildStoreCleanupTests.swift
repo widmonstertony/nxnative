@@ -130,10 +130,30 @@ import XCTest
         )
     }
 
-    func testMacCleanupSkipsFateDisabledFailedAndStoppedBuilds() async throws {
-        for mode in ["0100B0701AA78000", "010070E022546000", "010023301E41C000", "disabled", "failed", "stopped", "missing"] {
+    func testFateBuildsUseNormalCleanupAndKeepCurrentShaders() async throws {
+        defaults.set(false, forKey: MacPreflight.defaultsKey)
+        for id in ["0100B0701AA78000", "010070E022546000", "010023301E41C000"] {
             let store = makeStore()
-            let id = mode.count == 16 ? mode : "0100000000010000"
+            let output = try macFixture(id, out: temporary.appendingPathComponent(id))
+            let work = output.workDirectoryURL
+            let old = try write(retired + "cache/b-93fe95d66b10.img", in: work)
+            let current = try write("shader/cache/b-834363068ced.img", in: work)
+            let capture = try write("shader/gl/capture.bin", in: work)
+            _ = try write("Contents/Resources/msl/b-834363068ced.img", in: output.builderURL)
+            store.running = true
+            await store.finishMacApp(output).value
+            XCTAssertTrue(store.done, id)
+            XCTAssertFalse(fm.fileExists(atPath: old), id)
+            XCTAssertFalse(fm.fileExists(atPath: work.appendingPathComponent("nsp/base.nsp").path), id)
+            XCTAssertTrue(fm.fileExists(atPath: current), id)
+            XCTAssertTrue(fm.fileExists(atPath: capture), id)
+        }
+    }
+
+    func testMacCleanupSkipsDisabledFailedAndStoppedBuilds() async throws {
+        for mode in ["disabled", "failed", "stopped", "missing"] {
+            let store = makeStore()
+            let id = "0100B0701AA78000"
             let output = try macFixture(id, out: temporary.appendingPathComponent(mode))
             let old = try write(retired + "cache/b-fd1c390200f7.img", in: output.workDirectoryURL)
             _ = try write("shader/cache/b-834363068ced.img", in: output.workDirectoryURL)

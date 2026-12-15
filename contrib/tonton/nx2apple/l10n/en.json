@@ -2041,7 +2041,7 @@
   "settings.language": "Language",
   "settings.language.system": "Follow system",
   "settings.macCleanup": "Clean up build caches after installation",
-  "settings.macCleanupNote": "Remove temporary files and superseded shader images for this Mac build only. Keep saves, rebuild settings and current caches. Skip all three Fate games.",
+  "settings.macCleanupNote": "Remove temporary files and superseded shader images for this Mac build only. Keep saves, rebuild settings and current caches.",
   "settings.maintenance": "Setup and removal",
   "settings.note": "Library location, build tools and updates.",
   "settings.notify": "Notify when a build ends",

@@ -4,9 +4,6 @@ import Foundation
 /// Never sweep the library, other builds, older .app bundles or anything on the input volume.
 package enum MacBuildCleanup {
     package static let defaultsKey = "tonton.cleanAfterMacInstall"
-    private static let keepForRollback: Set<String> = [
-        "0100B0701AA78000", "010070E022546000", "010023301E41C000" // Fate: Samurai, hollow, stay night
-    ]
 
     /// A best-effort count of removed items. Failure to reclaim space cannot fail an install.
     @discardableResult
@@ -14,7 +11,7 @@ package enum MacBuildCleanup {
                             configFile: String? = ProcessInfo.processInfo.environment["TONTON_BUILD_CONFIG"]) -> Int {
         guard workDir.hasPrefix("/"), let bundle = try? MacGameBundle.read(app) else { return 0 }
         let id = bundle.titleID.uppercased()
-        guard expectedID == nil || expectedID?.uppercased() == id, !keepForRollback.contains(id),
+        guard expectedID == nil || expectedID?.uppercased() == id,
               !LocalMacBuild.updating(titleID: id),
               let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],

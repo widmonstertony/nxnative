@@ -2042,7 +2042,7 @@
   "settings.language": "界面语言",
   "settings.language.system": "跟随系统",
   "settings.macCleanup": "安装成功后自动清理构建缓存",
-  "settings.macCleanupNote": "只清理本次 Mac 构建的临时文件和已替换的着色器镜像。保留存档、重建配置和当前缓存，跳过三款 Fate 游戏。",
+  "settings.macCleanupNote": "只清理本次 Mac 构建的临时文件和已替换的着色器镜像。保留存档、重建配置和当前缓存。",
   "settings.maintenance": "设置与卸载",
   "settings.note": "游戏文件夹、构建工具和应用更新，都在这里。",
   "settings.notify": "构建完成时通知",
