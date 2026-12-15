@@ -1823,6 +1823,20 @@ class Registry(unittest.TestCase):
                 cuts = nso_match.resolve(make_sdk_image(fns), 0x2000, [align_rule], lambda _: None, red=False)
                 self.assertEqual([c[2] for c in cuts], exp_news)
 
+        # An older allocator can have the same size-class selection as a modern SDK.
+        # Only a verified pair of functions owns the older 32 MB alignment.
+        image = make_sdk_image({0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True), 0x600: [0x320203e9, 0xd65f03c0]})
+        pair = nso_match.Image(image, 0x2000).patch_recipe([
+            (0x600, 'e9030232', '0980a052', 'node area'),
+            (0x438, 'ea030232', '0a40a052', 'large alignment'),
+        ], m.old_vamm)
+        with mock.patch.dict(m.MATCH_CUTS, sdk=[pair, align_rule]):
+            def resolve(data):
+                return [(c[0], c[2]) for c in nso_match.resolve(data, 0x2000, m.MATCH_CUTS['sdk'], lambda _: None, red=False)]
+            self.assertEqual(resolve(image), [(0x438, '0a40a052'), (0x600, '0980a052')])
+            changed = make_sdk_image({0x100: [0xd65f03c0], 0x400: make_align_fn(orr=True), 0x600: [NOP, 0xd65f03c0]})
+            self.assertEqual(resolve(changed), [(0x430, '0b04a052'), (0x438, '0a04a052'), (0x440, '0804a052')])
+
         for label, rule, fns in [
             ('node_missing_stp12', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_stp12=False)}),
             ('node_missing_limit_store', node_rule, {0x100: [0xd65f03c0], 0x400: make_node_fn(0x400, with_limit_store=False)}),

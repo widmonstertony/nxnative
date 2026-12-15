@@ -10,6 +10,7 @@ The Switch update `v458752` displays version 1.3.3. The [profile](game.tsv) load
 
 ## Found on this game
 
+- [Overlapping SDK alignment rules](../../../docs/reference/rewriter.md#overlapping-sdk-alignment-rules) (resolved). The Mac SDK rewrite for 1.3.3 retained the three older VammManager cuts. Gameplay was not retested for this fix.
 - [GLSLC outputs in Bandai Namco DRP archives](../../../docs/reference/shaders.md#glslc-outputs-in-bandai-namco-drp-archives) (resolved). The shaders in `NX/shader/effect.drp`, `NX/shader/shader.drp` and `NX/font/font.drp` restore the opening movie and the startup dialog text. All 201 shader stages built for the Mac.
 - [An unbound uniform slot reads the zero bank](../../../docs/reference/rendering.md#an-unbound-uniform-slot-reads-the-zero-bank) (open). The host reports slot 8 unbound for several opening and title shaders and supplies its zero bank. The Switch-side binding values and any visual effect remain unverified.
 

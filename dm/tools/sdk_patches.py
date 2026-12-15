@@ -266,7 +266,21 @@ def _locate_allocate_alignment(module):
         ]))
     if len(matches) != 1:
         raise MatchError(f'{alignment}: expected 1 match, got {len(matches)}')
-    return matches[0]
+    start, cuts = matches[0]
+    # SDK 4.4.1 also has the modern size-class selector. Its verified VammManager
+    # pair already sets the large alignment to 32 MB. Keep that pair intact.
+    sites = {start + delta for delta, *_ in cuts}
+    legacy = []
+    for rule in MATCH_CUTS['sdk']:
+        if rule['name'] != old_vamm:
+            continue
+        try:
+            legacy.append(module.match_patch(rule))
+        except MatchError:
+            continue
+    if len(legacy) == 1 and any(off in sites for off, *_ in legacy[0]):
+        raise MatchError('alignment already covered by the older VammManager pair')
+    return start, cuts
 
 
 def node():
