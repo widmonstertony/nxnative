@@ -40,6 +40,23 @@ the existing installation. The title screen read 1.0.4. Movement and
 camera input worked, and the narrow-passage tutorial appeared at 60 fps.
 The installed game image matched the pre-update fingerprint.
 
+## M2 village reload on iPadOS 16.1 (v327680)
+
+TonTon 60.580 ran the existing save with a 60 Hz present tick and no
+generated frames. The first walk ranged from 56.8 to 60.0 fps. On reload,
+seven consecutive 300-frame windows averaged 59.9 fps each. The save
+fingerprint matched after both runs. The long entry stalls remain open.
+At frame 2105 of the reload, 3388.8 ms of 3633.5 ms went to eight new
+pipelines, 205.1 ms to texture uploads and 13.5 ms to GPU work. Preparation
+had already processed 1695 rows including 1381 render pipelines.
+
+Replaying those 1381 recorded keys through the shared classic reader changed
+all 1381 relative to the raw state. The same normalization at draw time
+left zero differences in the offline comparison. See [pipeline key
+normalization](../../../docs/reference/shaders.md#pipeline-keys-omit-unused-colour-state).
+The retained device engine still needs a compatible rebuild and a timed
+reload before attributing any improvement to this change.
+
 ## TonTon Air scene resolution cap (v327680)
 
 The separate TonTon Air library retains main build

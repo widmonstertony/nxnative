@@ -370,6 +370,18 @@ This is a useful negative control, not a root-cause fix or a 60 FPS pass. The
 persistent environment was restored and original save hashes were unchanged.
 No Air deployment or race pass is inferred from this M2 result.
 
+### M2 60.577 map startup (2026-12-14)
+
+The iPadOS 16.1 run faulted again at frame 176, fence 791, in mesh passes
+24, 32 and 34. With only `DM_PSO_MANIFEST=off` added to this game's
+environment the map gave way to the moving title screen. The log reached
+frame 5,571 without another GPU address fault. The learned table was retained.
+The classic renderer now skips automatic manifest replay on this path for
+MKW on iOS 16. An explicit manifest path still opts in. This avoids the
+observed startup fault. Cold pipeline compilation took 10.4 seconds on
+frame 219, and the archive writer reported a persistence error. No race
+was driven during this check.
+
 ### A10X launch boundary (2026-11-22)
 
 The old iPad registered TonTon 60.134 with a signed iPadOS 16.1 framework
@@ -435,3 +447,126 @@ the kart accelerated and turned, and its position changed on the map.
 The in-race HUD sampled 53–55 fps. These samples cover active driving
 on this course. The installed game-image fingerprint matched after the
 program update.
+
+### M2 iPadOS 16.1, v0, Moo Moo Meadows
+
+In the retained Metal 3 build, the checkerboard and the kart were visible
+but the track and surrounding ground were black. A diagnostic pass on the
+starting straight isolated fragment variant `9d0114392f7493d9_b`. The
+samples at registers 3, 6 and 7 were black while the material array still
+provided detail. The diagnostic libraries were removed before retesting.
+
+The game filled single-level, CPU-cached textures without a pool flush.
+The existing first-sample upload handled height and normal data but missed
+the compressed tiles. The sampled Metal format 186 is ASTC 4x4 sRGB,
+produced here from guest BC1 and BC3 sRGB. The iPadOS 16.1 renderer now
+checks the original compressed storage on the same first-use path as the
+other terrain inputs. It leaves GPU writes, existing textures, aliases,
+sparse storage and empty tiles alone. On the M2 the upload log showed
+260x260 formats 0x46 and 0x48 and 516x516 format 0x46.
+
+The retained-framework builder verifies the original v0 modules and
+shader contract before linking the 16.1 renderer. It keeps the 2.75 GiB
+alias region and 7.5 GiB heap. The [offline vertex variant loader](../../../docs/reference/shaders.md#offline-non-point-vertex-variants-on-ios-metal-3)
+also works with this renderer and the existing shader resources.
+
+**Verified on M2, iPadOS 16.1, 60.582 (December 15).** With the original
+fragment libraries, the dirt, grass, lane edges and kart shadows rendered
+at the start, the first turn and the cows. Acceleration, steering, pause
+and restarting the Time Trial worked. These runs cover part of a lap.
+
+The first post-fix drive used 734 offline variants. Frame 14318 took
+4470 ms, including 4438 ms preparing three pipelines and six libraries.
+After verifying all 3548 offline variants, the next drive hit the three
+previously expensive cow-area keys and compiled zero non-point variants
+at runtime. At thermal state 2, frames 8701–15000 averaged 39.3 fps with
+a 543 ms maximum. Restarting in the same process, frames 18301–22200
+averaged 38.7 fps with a 250 ms maximum. Those windows include the gaps
+between inputs. Routes, pipeline cache state and sampling times differ.
+
+**Open.** Frame 9410 spent 528 ms preparing four pipelines and nine
+libraries. Frame 18779 took 250 ms with no new pipeline or library,
+39.5 ms in submit and present, and 22.2 ms GPU time. The 300-frame
+window ending at 18900 also recorded 31,327 main-thread yields per
+frame. The wait outside submission still needs attribution. Neither
+run sustained 60 fps.
+
+**M2 Time Trial follow-up (December 15).** Both timed runs crossed the
+Moo Moo Meadows line from lap 1 to lap 2 with manual, intermittent input.
+The windows include coasting, collisions and steering corrections. The
+routes, temperature history and diagnostics differ. Neither is a matched
+speed comparison. The original dirt and grass remained visible.
+
+* 60.582 replayed 3,458 regular render records and left mesh shader
+  entries out. Frames 10,201–20,100 averaged 44.3 fps. Frame 18,889
+  spent 321.4 of 337.8 ms creating one pipeline and four libraries.
+  Frame 19,885 spent 150.6 of 180.5 ms waiting on the acquire sync.
+* 60.583 with the enlarged list faulted on startup with image-only
+  acquisition. With global synchronization it reached the menu but
+  faulted later during the attract sequence. The lists differed by
+  newly learned records. Neither experiment establishes one cause.
+* 60.584 used the [successor fence and draw list](../../gfx/nvn/legacy/README.md#direct-image-acquisition-and-draw-learning-on-ios-16)
+  with 3,472 regular records. The two waits are distinct. On the first
+  three frames the game made one QueueFenceSync and two SyncWait calls
+  per frame. With submission cuts disabled, frames 7,201–8,400 averaged
+  31.2 fps. The median acquire wait was zero but total sync wait was
+  18.56 ms. During loading, four hitch samples found the presentation
+  thread decoding BC6H on its way through pkg_upload.
+* With the 64-draw cut restored, frames 8,101–21,000 averaged 37.4 fps,
+  with thermal state 2 in all 43 windows. Encoder labels and hitch
+  tracing were on. Median submit CPU was 20.88 ms, GPU command buffer
+  time 18.64 ms and total sync wait 4.06 ms. Peak reported pipeline
+  and library creation took 31.3 ms. The 249.1 ms frame 14,218 had
+  zero sync wait, new pipelines or libraries. The 300 frames ending at
+  14,400 recorded 15,723,073 main-thread yields and five back-off sleeps.
+  Hitch samples show the main thread and five workers yielding together.
+  One black image off course was followed by a return to the windmill
+  junction. Neither full lap logged a GPU address fault.
+* 60.585 pinned the 3,472-record draw list. Preparation took 1,397.5 ms
+  with no failures. Frames 8,701–15,900 averaged 38.08 fps at thermal
+  state 2 in every window. The median frame was 23.73 ms, submit CPU
+  16.38 ms, GPU command buffer sum 19.50 ms and sync wait 6.68 ms.
+  Acquire accounted for zero wait throughout this lap. These metrics
+  overlap. The largest reported creation cost on long frames was 17.2 ms
+  on frame 11,544. Of 47 frames longer than 100 ms, 41 were in the last
+  3,000 frames. Frame 13,219 took 418.0 ms with no creation or sync wait.
+  Near the windmill the kart left the route and was recovered. The lap
+  completed without a logged GPU address fault. The 300 frames ending at
+  13,500 ran at 22.1 fps with a mean submit clock of 1.29 GHz. Shortening
+  the back-off to 40:60 left 19,434,534 main-thread yields and 35 sleeps.
+  In the earlier samples the worker loop called the same yield from
+  several stages of its queue sweep, including after the atomic next
+  task index at main+0x5780.
+* 60.586 instrumented recurring poll states. The test followed the last
+  16 register signatures, requiring 64 successive hits and no gap over
+  20 microseconds between steps. It worked on a synthetic five-state
+  sweep, but the reported top threads recorded zero cycle sleeps even
+  when the main thread yielded 22,817,502 times in the window ending at
+  17,100. This experiment was removed from source and disabled on the
+  device. The high yield rate alone does not identify the blocking task.
+  Frame 17,058 took 353.5 ms with no pipeline creation or sync wait and
+  only 28.1 ms in submit and present. Frame 11,615 near the water took
+  359.6 ms with 339.4 ms creating three pipelines and five libraries.
+  Frames 9,901–21,300 averaged 41.21 fps with 28 frames over 100 ms.
+  Thermal state was 2 throughout all 38 windows. The kart reached lap 2
+  after leaving the track and being rescued. No GPU address fault was
+  logged. The 60 fps target is open.
+* The final 60.586 test added 28 ordinary render records from 25
+  precompiled non-point vertex variants seen near frames 11,609–11,622,
+  17,584 and 17,608 in the previous run. All 3,500 prepared in 1,380.7 ms.
+  Frames 8,701–25,500 averaged 39.68 fps. Thermal state was 2 for all
+  56 windows. Median frame time was 23.35 ms, submit CPU 15.66 ms, GPU
+  buffer sum 19.29 ms, sync 6.91 ms and acquire wait zero. Frame 11,688
+  spent 161.4 ms in sync. Frame 22,076 spent 140.9 ms in creation.
+  Of 70 frames over 100 ms, 69 had no creation and 56 had neither
+  creation nor sync wait. The longest took 227.6 ms on frame 22,783,
+  36.6 ms in submit and present. The lap included a brief black
+  transition off the course and recovery, with no GPU address error.
+  A separate water entry after restarting the time trial in the same
+  process averaged 41.34 fps on frames 39,901–40,500. The longest
+  frame was 57.4 ms, including 40.3 ms building three pipelines and
+  six libraries. Entry direction and cache history differed from the
+  earlier 359.6 ms frame. This is not a controlled speedup measurement.
+  Exiting from the gear menu returned to the library. The remaining
+  time outside submission, especially around groups of yielding threads,
+  is unresolved. The new list does not deliver a steady 60 fps.

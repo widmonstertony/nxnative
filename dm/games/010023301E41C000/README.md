@@ -23,6 +23,14 @@ On the Mac: the disclaimer, `TYPE-MOON PRESENTS`, the prologue's narration and i
 
 ### Classic iPad renderer
 
+M2 on 16.1 with TonTon 60.580 reproduced the first null call below after
+the Chinese disclaimer. Its retained FR host lacks the three GL entries
+added in the earlier A10X updates. The compatible builder accepts the
+original v655360 profile (1.4.2) and verifies all three module build IDs
+before linking the current classic GL host. The unsigned build retained
+all six guest sections and twelve tables byte for byte. Device verification
+of the prologue and the scene crop is still open.
+
 On the A10X iPad running iPadOS 17.7.11, Gamebox 60.172 reached a
 null call at guest `main+0x3ee158`. The guest's relocation identifies
 `g_nngllClearTexImage`. The classic OpenGL export table lacked the entry.

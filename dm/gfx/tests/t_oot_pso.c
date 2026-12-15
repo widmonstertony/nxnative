@@ -2,7 +2,11 @@
 #include <assert.h>
 #include <stdio.h>
 typedef struct { char key[24]; int stage; } NvShader;
+#ifdef TEST_CLASSIC_SHARED
+#include "../nvn/legacy/nvn_pso_skey.h"
+#else
 #include "../nvn/oot16/nvn_pso_skey.h"
+#endif
 
 static int roundtrip(const pso_skey *record) {
     char text[sizeof(*record) * 2 + 1];

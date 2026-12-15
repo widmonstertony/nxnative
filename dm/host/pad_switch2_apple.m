@@ -655,7 +655,7 @@ int dm_switch2_start(const dm_switch2_front *front) {
     return 1;
 }
 
-#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && (defined(DM_OOT_LEGACY_RENDERER) || defined(DM_RETAINED_CURRENT_HOST))
 // Main queue, before handing controller ownership back to the library.
 void dm_switch2_shelf_stop(void) {
     if (!g_central) return;

@@ -39,7 +39,7 @@ UIViewController *TonTonInGameCatalogController(dispatch_block_t returned) {
     return game_catalog ? (__bridge_transfer UIViewController *)game_catalog((__bridge void *)returned) : nil;
 }
 
-#if !defined(DM_CLASSIC_SHELF_LIFECYCLE) || defined(DM_OOT_LEGACY_RENDERER)
+#if !defined(DM_CLASSIC_SHELF_LIFECYCLE) || defined(DM_OOT_LEGACY_RENDERER) || defined(DM_RETAINED_CURRENT_HOST)
 #include "DmGameMenu.h"
 #include "hle.h"
 
@@ -122,6 +122,14 @@ static NSArray<UIMenuElement *> *tonton_game_menu_items(void) {
         [controls addObject:tap];
     }
     if (dm_pad_custom_offered()) {
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+        UIAction *swipe = [UIAction actionWithTitle:@"\u5de6\u4fa7\u6d6e\u52a8\u6447\u6746\uff0c\u53f3\u4fa7\u6ed1\u52a8\u8f6c\u89c6\u89d2"
+            image:[UIImage systemImageNamed:@"hand.draw"] identifier:nil handler:^(__kindof UIAction *a) {
+                dm_pad_swipe_toggle();
+            }];
+        swipe.state = dm_pad_swipe() ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [controls addObject:swipe];
+#endif
         [controls addObject:tonton_touch_controls_menu()];
     }
     if (controls.count) {
@@ -211,6 +219,20 @@ DM_EXPORT const char *dm_glue_start_game(const char *const *argv, int argc, cons
 #ifdef DM_MULTI_GAME
     if (!dm_profile_select(DM_INDEPENDENT_GAME_TITLE)) return "The game's engine profile is missing.";
 #endif
+#endif
+#ifdef DM_ARCEUS_V262144_INPUTS
+    // The current frontend letterboxes the original 16:9 picture. The
+    // cartridge's auto-aspect overrides otherwise apply a second HUD inset.
+    const char *aspect = getenv("DM_ASPECT");
+    if (!aspect || !strcmp(aspect, "auto")) setenv("DM_FULLSCREEN", "0", 1);
+#endif
+#ifdef DM_RETAINED_INPUT_STAMP
+    NSString *dir = getenv("DM_MSL_DIR") ? @(getenv("DM_MSL_DIR")) : nil;
+    NSString *stamp = [dir stringByAppendingPathComponent:@"b-" DM_INDEPENDENT_SHADER_CHAIN "/inputs.tsv"];
+    NSString *data = stamp ? [NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSArray *rows = [data componentsSeparatedByString:@"\n"];
+    if (![rows containsObject:@"game\t" DM_INDEPENDENT_GAME_TITLE] || ![rows containsObject:@"inputs\t" DM_RETAINED_INPUT_STAMP])
+        return "Retained shader inputs do not match the installed game.";
 #endif
     game_argv[0] = strdup(argv[0]);
     game_argv[1] = strdup(argv[1]);

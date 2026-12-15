@@ -3270,10 +3270,18 @@ void mtl_present_flush(void);
 // nvnQueueFinish waits for the GPU work submitted so far, not for queued presents to reach the screen: with a window, the display link takes one present per tick, so waiting for them
 // made every QueueFinish cost one or two display frames. Fire Emblem: Three Houses' loader submits a copy and calls QueueFinish for each resource it uploads, and its first loading screen
 // took 78 s on the iPhone (5 s windowless on the Mac). A swapchain texture is not handed back before its previous present is processed (AcquireTexture waits for that ticket)
+// A separate list for classic devices where replaying standalone shaders
+// (especially mesh variants) is unsafe. Keep the full user list intact.
+static bool pso_draws_only(void) {
+    const char *mode = getenv("DM_PSO_DRAW_ONLY");
+    return mode && (!strcmp(mode, "1") || !strcmp(mode, "seed"));
+}
 static NSString *pso_user_path(void) {
     const char *u = getenv("DM_PSO_USER"), *save = getenv("DM_SAVE");
     if (u && *u) return @(u);
-    return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_user.tsv"] : nil;
+    if (!save || !*save) return nil;
+    NSString *name = pso_draws_only() ? @"pso_draws.tsv" : @"pso_user.tsv";
+    return [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:name];
 }
 #include "nvn_legacy_pso_learning.h"
 
@@ -3857,6 +3865,28 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 #undef NVN_UPDIAG_LOG
 #define NVN_CPU_CACHE_LOG MLOG
 #include "nvn_cpu_decode_cache.h"
+
+// BC6H and BC7 use a CPU fallback on older Metal devices. Each 4-row
+// strip is independent after deswizzling. Only fan out large, private
+// staging copies. Join before publishing the cache entry or encoding a blit.
+static int legacy_decode_staged(uint32_t fmt, const uint8_t *src, size_t pitch,
+                                uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch) {
+    if (fmt < 0x4d || fmt > 0x50 || (uint64_t)w * h < 65536 || h < 16)
+        return nvn_bc_decode(fmt, src, pitch, w, h, dst, dpitch);
+    const size_t rows = ((size_t)h + 3) / 4;
+    const size_t tasks = 4;
+    int status[4] = {0};
+    int *results = status;
+    dispatch_apply(tasks, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        const size_t begin = rows * i / tasks;
+        const size_t end = rows * (i + 1) / tasks;
+        const size_t limit = end == rows ? h : end * 4;
+        results[i] = nvn_bc_decode(fmt, src + begin * pitch, pitch, w,
+                                   (uint32_t)(limit - begin * 4), dst + begin * 4 * dpitch, dpitch);
+    });
+    for (size_t i = 0; i < tasks; ++i) if (status[i]) return status[i];
+    return 0;
+}
 #undef NVN_CPU_CACHE_LOG
 // The GPU does not support BC compressed formats (A15 / A16 etc.). BC1-3 are
 // transcoded block-for-block to ASTC 4x4; the remaining BC formats are created
@@ -4291,12 +4321,15 @@ static void up_flush(void) {
     g_nup_blits = 0; g_nup_decs = 0; g_nup_asts = 0;
 }
 
+#include "nvn_shared_upload.inc"
+
 static void up_begin(void) {
     up_owner_check("up_begin");
     if (g_up_cb) return;
     unsigned slot = g_up_seq++ % 3;
     up_wait_zero(&g_up_alloc_busy[slot]);
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
+    g_cpu_upload_taken = false;
     g_up_cb = [g_q commandBuffer];
     g_up_ce = [g_up_cb computeCommandEncoder];
 
@@ -4780,9 +4813,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             return mt;
         }
         up_begin();
-        id<MTLBuffer> stg = [g_dev newBufferWithLength:tight * h options:MTLResourceStorageModeShared];
+        id<MTLBuffer> stg = up_cpu_stage(tight * h, reupload);
         if (!stg) return mt;
-        res_add(stg); [g_up_keep addObject:stg];
         for (size_t y = 0; y < h; y++) memcpy((uint8_t *)stg.contents + y * tight, t->mem + y * linear_row, tight);
         up_blit_add(stg, 0, tight, tight * h, MTLSizeMake(w, h, 1), mt, 0, 0);
         g_bp_up_bytes += tight * h;
@@ -4899,8 +4931,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         if (cached.hit) diag->path = "cpu-bc-cached";
     }
     up_begin();
-    id<MTLBuffer> stg = [g_dev newBufferWithLength:total ? total : 16 options:MTLResourceStorageModeShared];
-    res_add(stg); [g_up_keep addObject:stg];
+    id<MTLBuffer> stg = up_cpu_stage(total ? total : 16, reupload);
+    if (!stg) MDIE("[RED] Cannot allocate shared texture upload (%zu bytes)", total);
     const uint8_t *decode_source = cached.entry ? cached.source : t->mem;
     uint8_t *decode_target = cached.entry ? cached.decoded : stg.contents;
     int decoded_ok = 1;
@@ -4912,7 +4944,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             if (astc) {
                 uint8_t *cb = malloc(pitch * rows); size_t ap = (size_t)((w + 3) / 4) * 16;
                 if (!cb || nvn_deswizzle(&t->d, l, y, t->mem, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
-                if (nvn_bc2astc((uint32_t)t->d.format, cb, pitch, w, h, (uint8_t *)stg.contents + off, ap)) decoded_ok = 0;
+                if (nvn_bc2astc((uint32_t)t->d.format, cb, pitch, w, h, (uint8_t *)stg.contents + off, ap)) {
+                    decoded_ok = 0;
+                    memset((uint8_t *)stg.contents + off, 0, ap * ((h + 3) / 4));
+                }
                 free(cb);
                 up_blit_add(stg, off, ap, ap * ((h + 3) / 4), MTLSizeMake(w, h, 1), mt, y, l);
                 off += ap * ((h + 3) / 4);
@@ -4924,7 +4959,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     uint8_t *cb = malloc(pitch * rows * z);
                     if (!cb || nvn_deswizzle(&t->d, l, y, decode_source, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
                     for (uint32_t zi = 0; zi < z; zi++)
-                        if (nvn_bc_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) decoded_ok = 0;
+                        if (legacy_decode_staged(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) {
+                            decoded_ok = 0;
+                            memset(decode_target + off + zi * up * h, 0, up * h);
+                        }
                     free(cb);
                 }
                 up_blit_add(stg, off, up, up * h, MTLSizeMake(w, h, z), mt, y, l);
@@ -5167,7 +5205,12 @@ static void legacy_sampled_terrain_content(const tex_t *t) {
                        NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET |
                        NVN_TEXTURE_FLAGS_SPARSE))) return;
     int f = t->d.format;
-    if (!((t->d.width == 260 && (f == NVN_FORMAT_R16 || f == NVN_FORMAT_RG8 ||
+    // Ounce streams BC colour and mask tiles alongside the raw height
+    // and normal tiles. Metal's ASTC is the conversion destination only.
+    const bool compressed = (t->d.width == 260 || t->d.width == 516) &&
+        t->d.levels == 1 && ((f >= NVN_FORMAT_RGB_DXT1 && f <= NVN_FORMAT_RGBA_DXT5_SRGB) ||
+                             f == NVN_FORMAT_RGBA_ASTC_4x4 || f == NVN_FORMAT_RGBA_ASTC_4x4_SRGB);
+    if (!(compressed || (t->d.width == 260 && (f == NVN_FORMAT_R16 || f == NVN_FORMAT_RG8 ||
               f == NVN_FORMAT_RGBA8 || f == NVN_FORMAT_RGBA8_SRGB || f == NVN_FORMAT_R11G11B10F)) ||
           (t->d.width == 68 && (f == NVN_FORMAT_RGBA16 || f == NVN_FORMAT_RGBA16F)))) return;
     if (!dm_sdk_ounce() || tex_get(t->serial) || tex_cpu_written(t->serial) ||
@@ -5179,7 +5222,9 @@ static void legacy_sampled_terrain_content(const tex_t *t) {
     if (shared || !legacy_mem_any(t->mem, t->L.size)) return;
     mtl_tex_cpu_written(t);
     static unsigned reports;
-    if (reports++ < 8) MLOG("NVN2 sampled terrain: initial CPU content ser=%llu %ux%u format=%#x",
+    static unsigned bc_small, bc_large;
+    unsigned *count = !compressed ? &reports : t->d.width == 260 ? &bc_small : &bc_large;
+    if ((*count)++ < 8) MLOG("NVN2 sampled terrain: initial CPU content ser=%llu %ux%u format=%#x",
                             (unsigned long long)t->serial, t->d.width, t->d.height, f);
 }
 #include "nvn_legacy_sparse.inc"
@@ -9066,6 +9111,9 @@ static NSDictionary *nonpoint_sources_manifest(void) {
     });
     return manifest;
 }
+#define DM_NONPOINT_INPUT_CHAIN TONTON_SHADER_CHAIN
+#include "nvn_nonpoint_offline.inc"
+#undef DM_NONPOINT_INPUT_CHAIN
 static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
     @synchronized (vs) {
         if (!vs->nonpoint_tried) {
@@ -9094,6 +9142,12 @@ static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
                     [NSString stringWithFormat:@"Missing or mismatched non-point source for %@ (chain %s)", key, TONTON_SHADER_CHAIN]}];
             } else {
                 src = [src stringByReplacingOccurrencesOfString:@"[[point_size]]" withString:@"[[user(dm_unused_point_size)]]"];
+                vs->nonpoint_fn = nonpoint_offline_function(vs, key, src, record);
+                if (vs->nonpoint_fn) {
+                    MLOG("Non-point vertex variant %s loaded precompiled Metal 3; original point/TF entry retained", vs->key);
+                    dispatch_semaphore_signal(compile_slots);
+                    return vs->nonpoint_fn;
+                }
                 MTLCompileOptions *options = [MTLCompileOptions new];
                 options.languageVersion = MTLLanguageVersion3_0;
                 options.preserveInvariance = YES;
@@ -9352,8 +9406,11 @@ static int pso_parallel_on(void) {
     return on;
 }
 static int pso_pend_find(const pso_key *k) { for (int i = 0; i < PSO_PEND_MAX; i++) if (g_pp[i].used && !memcmp(&g_pp[i].k, k, sizeof *k)) return i; return -1; }
+// The submit thread owns both maps. Speculative depth/stencil combinations
+// must not reach persistent learning until a draw actually selects one.
+static nvn_hmap g_predicted_pso = {.klen = sizeof(pso_key)};
 static void pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs) {   // Called by the submit thread: kick only if it is neither in the cache nor in the table
-    if (hm_get_id(&g_pso, k)) return;
+    if (hm_get_id(&g_pso, k) || hm_get_id(&g_predicted_pso, k)) return;
     pthread_mutex_lock(&g_pp_mu);
     int at = pso_pend_find(k), slot = -1;
     if (at < 0) for (int i = 0; i < PSO_PEND_MAX; i++) if (!g_pp[i].used) { slot = i; break; }
@@ -9382,14 +9439,7 @@ static void pso_pend_harvest(void) {
             g_pp[i].ps = nil; g_pp[i].used = 0; g_pp[i].done = 0;
             if (ps) {
                 pthread_mutex_unlock(&g_pp_mu);
-                if (!hm_get_id(&g_pso, &k)) {
-                    pso_skey sk; char shex[sizeof sk * 2 + 1];
-                    pso_skey_from(&k, (__bridge NvShader *)k.vs, (__bridge NvShader *)k.fs, 0, NULL, &sk);
-                    pso_skey_hex(&sk, shex);
-                    pso_record("R\t%s\n", shex);
-                    pso_user_record("R\t%s\n", shex);
-                    hm_put_id(&g_pso, &k, ps);
-                }
+                if (!hm_get_id(&g_pso, &k)) hm_put_id(&g_predicted_pso, &k, ps);
                 pthread_mutex_lock(&g_pp_mu);
             }
         }
@@ -9440,7 +9490,10 @@ static __unsafe_unretained id<MTLRenderPipelineState> pso_get_(NvProg *pr, MTLRe
     }
     id<MTLRenderPipelineState> ps;
     NSError *e = nil; uint64_t bt = bp_now();
-    ps = g_pso_lmap || ms_fn || min_fn || wide || fragment_fn || v2_border_fn ? nil : pso_pend_take(&k);
+    if (!g_pso_lmap && !ms_fn && !min_fn && !wide && !fragment_fn && !v2_border_fn) {
+        void *ready = nvn_hm_del(&g_predicted_pso, &k);
+        ps = ready ? CFBridgingRelease(ready) : pso_pend_take(&k);
+    } else ps = nil;
     if (ps) g_pp_taken++;
     else {
         if (pso_parallel_on() && g_pp_submit_mark != g_sub_serial) { g_pp_submit_mark = g_sub_serial; pso_predict_rest(); }   // First miss in this submission: first kick the later ones out to compile in parallel, then synchronously compile the one at hand
@@ -9526,6 +9579,7 @@ static int warm_row(NSString *line, NSMutableDictionary<NSString *, NvShader *> 
     }
     if ([c[0] isEqualToString:@"R"] && c.count >= 2) {
         pso_skey sk; if (pso_skey_parse(c[1].UTF8String, &sk)) return 1;
+        if (pso_draws_only() && (sk.vs_stage || sk.fs_stage != 1 || sk.merged || sk.fz)) return 2;
         NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
         NvShader *vs = vkey.length ? warm_shader(dict, vkey, sk.vs_stage) : nil;
         NvShader *fs = fkey.length ? warm_shader(dict, fkey, sk.fs_stage) : nil;
@@ -9554,12 +9608,14 @@ static int warm_row(NSString *line, NSMutableDictionary<NSString *, NvShader *> 
 static void warm_worker(NSArray<NSString *> *paths) {
     @autoreleasepool {
         NSMutableDictionary<NSString *, NvShader *> *dict = [NSMutableDictionary dictionary];
+        const bool draws = pso_draws_only();
         NSMutableOrderedSet<NSString *> *rows = [NSMutableOrderedSet orderedSet];
         for (NSString *path in paths) {
             NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
             if (!txt) { atomic_fetch_add(&g_prepare_failed, 1); MLOG("【红】Warmup manifest unavailable: %s", path.UTF8String); continue; }
             for (NSString *raw in [txt componentsSeparatedByString:@"\n"]) {
                 NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                if (draws && ![line hasPrefix:@"R\t"]) continue;
                 if (line.length && ![line hasPrefix:@"#"]) [rows addObject:line];
             }
         }
@@ -9597,7 +9653,18 @@ static void warm_start(void) {
     const char *e = getenv("DM_PSO_MANIFEST");
     if (e && !strcmp(e, "off")) { atomic_fetch_add(&g_prepare_skipped, 1); return; }
     NSArray<NSString *> *paths;
-    if (e && *e) {
+    if (pso_draws_only()) {
+        NSString *user = pso_user_path();
+        // With a verified seed, replay only those rows. Keep collecting
+        // newly discovered draws in a different file for offline review.
+        if (user && !strcmp(getenv("DM_PSO_DRAW_ONLY"), "seed"))
+            user = [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_draw_seed.tsv"];
+        if (!user || ![NSFileManager.defaultManager fileExistsAtPath:user]) {
+            atomic_fetch_add(&g_prepare_skipped, 1);
+            return;
+        }
+        paths = @[user];
+    } else if (e && *e) {
         NSMutableArray *all = [NSMutableArray arrayWithObject:@(e)];
         NSString *user = pso_user_path();
         if (user && ![user isEqualToString:@(e)] && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
@@ -12296,7 +12363,7 @@ static void pso_predict_rest(void) {
                 if (v && dv[v] == dv[0] && sv[v] == sv[0]) continue;
                 if (v == 2 && !sfull) continue; if (v == 3 && (!dfull || !sfull)) continue;
                 pso_key k; pso_key_fill(&k, vs, fs, cf, dv[v], sv[v], samples, 0);
-                if (hm_get_id(&g_pso, &k)) continue;
+                if (hm_get_id(&g_pso, &k) || hm_get_id(&g_predicted_pso, &k)) continue;
                 int dup = 0; for (int i = 0; i < (v ? nb : na) && !dup; i++) dup = !memcmp(&(v ? qb : qa)[i].k, &k, sizeof k);
                 if (dup) continue;
                 if (!v && na < QN) { qa[na].k = k; qa[na].vs = (__bridge void *)vs; qa[na].fs = (__bridge void *)fs; na++; }
@@ -17785,7 +17852,7 @@ static _Atomic uint64_t g_displayed_n;
 uint64_t mtl_present_count(void) { return atomic_load(&g_displayed_n); }   // Actual drawable presentations, not attempts to queue a frame.
 void mtl_res_snapshot(mtl_res_count *out) {
     memset(out, 0, sizeof *out);
-    out->pso = g_pso.n;
+    out->pso = g_pso.n + g_predicted_pso.n;
     out->cps = g_cps.n;
     out->dss = g_dss.n;
     out->shaders = (uint32_t)(g_shcache ? g_shcache.count : 0);

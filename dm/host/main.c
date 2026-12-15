@@ -226,6 +226,11 @@ static void host_preload(int argc, char **argv) {
     if (!n) for (int k = 0; k < prof->nmod; k++) names[n++] = prof->modules[k];
     n = dm_exl_mod_modules(names, n, 8);   // prepared code plugins of enabled mods (DM_ROMFS_OVERLAY, Mac only)
     load_modules(argv[1], names, n);
+    // The retained cartridge registers its timing gates during module load.
+    // Select the clock before the guest creates the NVN window and chooses
+    // its first interval. Leave cartridges without an explicit target alone.
+    if (gate_obs_present(OBS_ARCEUS_TIMING) && getenv("DM_ARCEUS_FPS"))
+        dm_arceus_timing_init();
     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)

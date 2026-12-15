@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build selected hash-bound non-point vertex variants for the iOS Metal 3 fallback."""
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -14,16 +15,40 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build(sources: Path, manifest: Path, libraries: Path, keys: Path, output: Path) -> int:
+def selection(keys: Path | None, logs: list[Path], records: dict, *, all_variants=False) -> list[str]:
+    """Include both previously packaged hits and observed compiler misses."""
+    if all_variants and (keys or logs):
+        raise ValueError("--all cannot be combined with --keys or --log")
+    selected = set(records) if all_variants else set()
+    if keys:
+        selected.update(keys.read_text().split())
+    variant = re.compile(
+        r"Non-point vertex variant ([0-9a-f]{16}_b) "
+        r"(?:loaded precompiled Metal 3|entry=\S+ compiled in [0-9.]+ms);"
+    )
+    for log in logs:
+        with log.open(errors="replace") as stream:
+            for line in stream:
+                match = variant.search(line)
+                if match:
+                    selected.add(match[1])
+    if not selected or any(not re.fullmatch(r"[0-9a-f]{16}_b", key) for key in selected):
+        raise ValueError("Expected a nonempty list of vertex shader keys")
+    missing = selected.difference(records)
+    if missing:
+        raise ValueError(f"Unrecognized vertex shader in selection: {min(missing)}")
+    return sorted(selected)
+
+
+def build(sources: Path, manifest: Path, libraries: Path, keys: Path | None, output: Path,
+          logs: list[Path] | None = None, *, all_variants=False) -> int:
     doc = json.loads(manifest.read_text())
     chain = doc["chain"]
     if doc["schema"] != 1 or not re.fullmatch(r"[0-9a-f]{12}", chain):
         raise ValueError("Invalid source manifest version or chain")
     if libraries.name != f"b-{chain}" or output.exists() or output.is_symlink():
         raise ValueError("Use the exact base library chain and a new output directory")
-    selected = sorted(set(keys.read_text().split()))
-    if not selected or any(not re.fullmatch(r"[0-9a-f]{16}_b", key) for key in selected):
-        raise ValueError("Expected a nonempty list of vertex shader keys")
+    selected = selection(keys, logs or [], doc["shaders"], all_variants=all_variants)
 
     flags = ["-target", "air64-apple-ios16.1", "-std=metal3.0", "-fno-fast-math",
              "-fpreserve-invariance"]
@@ -66,12 +91,15 @@ if __name__ == "__main__":
     parser.add_argument("--sources", type=Path, required=True, help="Exported non-point source directory")
     parser.add_argument("--manifest", type=Path, help="Defaults to the source directory's manifest.json")
     parser.add_argument("--libraries", type=Path, required=True, help="Exact b-<chain> directory")
-    parser.add_argument("--keys", type=Path, required=True, help="Whitespace-separated vertex shader keys")
+    parser.add_argument("--all", dest="all_variants", action="store_true",
+                        help="Precompile every vertex variant in the source manifest")
+    parser.add_argument("--keys", type=Path, help="Whitespace-separated vertex shader keys")
+    parser.add_argument("--log", type=Path, action="append", help="Also include vertex variants from this game's log (repeatable)")
     parser.add_argument("--output", type=Path, required=True, help="New nonpoint-metal3-v1 directory")
     args = parser.parse_args()
     try:
         count = build(args.sources, args.manifest or args.sources / "manifest.json",
-                      args.libraries, args.keys, args.output)
+                      args.libraries, args.keys, args.output, args.log, all_variants=args.all_variants)
     except (ValueError, OSError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"Built {count} Metal 3 non-point variants")

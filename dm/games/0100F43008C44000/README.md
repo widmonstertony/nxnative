@@ -81,6 +81,13 @@ Each item was found from a red line or a pass dump on the way through the langua
 
 ### iPadOS 16.1 M2 compatibility build
 
+On 60.580, with the existing city save, `DM_ZA_FPS_MODE=dynamic60`,
+60 Hz presentation and frame generation disabled, five consecutive
+300-frame windows after loading averaged 60.0 fps. Movement changed the
+player position and facing. No display drops were reported in these
+windows and game time tracked active time. The load window averaged
+34.4 fps. This sample does not establish sustained performance in battle.
+
 The iOS legacy runtime lowers the transparent-material pass's unsigned
 fragment atomic max on an R32Uint 2D array (shader `2bd5037003980716`) to
 a buffer shadow on M2. The shader bounds the slice and coordinates, and the
@@ -170,6 +177,13 @@ General host changes first needed here; each applies to every game:
 - `game.tsv`'s header says "Plays on the Mac"; AGENTS.md and the development notes say it is playable on the iPhone.
 
 ## Fork device display adaptation (2026-10-28)
+
+The iOS profile now defaults to the game's native 16:9 projection. On an M2
+iPad running 16.1 with MetalFX, the 1280x720 source fits a 2732x1536 region
+of a 2732x2048 display. Using the window ratio for that region widened the
+camera and minimap by a third. A same-position city capture with the native
+projection restored a circular minimap. The following describes the optional
+fullscreen path on renderers that actually fill the window.
 
 The iOS 16/17 frontend derives the target camera/HUD aspect from the actual landscape window (`DM_ZA_ASPECT=auto`). The renderer only fills the canvas after the exact-build HUD gate, module layout, original camera constant and RW/non-executable mapping guards succeed. Unsupported builds retain aspect fitting. The camera/HUD callback tests pass at 76:35, 683:512 and 4:3; the iOS executable compiles. Physical iPad HUD/scene validation and matching shader resources remain pending. Native face-button semantics are unchanged.
 

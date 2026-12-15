@@ -1564,6 +1564,7 @@ static void rt_comp_tick(uint64_t period_ns);
 static double g_rt_comp_ms;   // Currently declared real-time computation amount (ms; 0 = not declared)
 static double g_rt_period_ms;
 static void sleep_until_ns(uint64_t dl);
+static pthread_mutex_t direct_present_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t present_period(const win_t *o);
 static uint64_t rt_period_ns(const win_t *o, uint64_t period);
 static int present_itv(const win_t *o);
@@ -1606,13 +1607,31 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     g_acq_wait_ns += wait; trow(g_frame, "@late_ms", wait ? (now_ns() - at) / 1e6 : 0);
     // The previous present of this texture has not yet been processed by the present thread (display cannot keep up, a whole swapchain round behind): wait for it to be returned, then hand it to the game to draw
     uint64_t image_fence = UINT64_MAX;
-    uint64_t tk = *idx < 4 ? o->ticket[*idx] : 0;
+    // A game may reuse CPU-written data as soon as the acquire sync
+    // signals. The image's own read alone would release it a frame early.
+    // Snapshot the first replacement's fence together with the ticket.
+    uint64_t tk = 0, successor = 0;
+    if (*idx >= 0 && *idx < 4) {
+        pthread_mutex_lock(&direct_present_mu);
+        tk = o->ticket[*idx];
+        successor = o->successor[*idx];
+        pthread_mutex_unlock(&direct_present_mu);
+    }
     if (tk) {
         uint64_t w0 = now_ns();
         if (oot_queue_on()) { const tex_t *image = o->tex[*idx] ? CTX(o->tex[*idx]) : NULL;
             image_fence = nvn_queue_present_wait(tk, image ? image->serial : 0);
             nvn_queue_present_release(tk); o->ticket[*idx]=0; }
-        else mtl_present_wait(tk);
+        else {
+            mtl_present_wait(tk);
+            const tex_t *image = o->tex[*idx] ? CTX(o->tex[*idx]) : NULL;
+            const char *direct = getenv("DM_NVN_IMAGE_ACQUIRE");
+            if (direct && !strcmp(direct, "1") && image && successor &&
+                mtl_present_read_completed(tk, image->serial)) {
+                if (s) image_fence = successor;
+                else mtl_wait_acq(successor, UINT64_MAX);
+            }
+        }
         g_pq_wait_ns += now_ns() - w0;
     }
     if (s) {
@@ -1620,9 +1639,9 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         uint64_t fence = mtl_last_fence();
         if (image_fence != UINT64_MAX && image_fence <= fence) {
             atomic_fetch_add(&g_exact_acquire, 1);
-            if (fence > mtl_completed_fence()) atomic_fetch_add(&g_newer_acquire, 1);
+            if (fence > image_fence && fence > mtl_completed_fence()) atomic_fetch_add(&g_newer_acquire, 1);
             const char *mode = getenv("DM_NVN_OOT_IMAGE_ACQUIRE");
-            if (mode && !strcmp(mode, "1")) fence = image_fence;
+            if (!oot_queue_on() || (mode && !strcmp(mode, "1"))) fence = image_fence;
         }
         ((sync_t *)s)->fenced = 2;
         ((sync_t *)s)->fence = fence;
@@ -2170,11 +2189,23 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
             o->ticket[idx] = nvn_queue_present((queue_t *)q,t,present_period(o) / 1e9,crop);
         } else {
             nvn_cap_present(t,crop);
-            o->ticket[idx] = mtl_present(t,present_period(o) / 1e9,crop);
+            const uint64_t producer = mtl_last_fence();
+            const uint64_t ticket = mtl_present(t,present_period(o) / 1e9,crop);
+            pthread_mutex_lock(&direct_present_mu);
+            int previous = o->last_pres - 1;
+            if (previous >= 0 && previous < 4 && previous != idx && o->ticket[previous])
+                o->successor[previous] = ticket ? producer : 0;
+            o->successor[idx] = 0;
+            o->ticket[idx] = ticket;
+            o->last_pres = idx + 1;
+            pthread_mutex_unlock(&direct_present_mu);
         }
     }
     gfx_leave();
     atomic_fetch_add(&g_nvn_ns, now_ns() - t0);
+    // Keep the classic renderer on the same hitch clock as the modern one.
+    extern _Atomic uint64_t dm_present_ns;
+    atomic_store_explicit(&dm_present_ns, now_ns(), memory_order_relaxed);
     uint64_t f = g_frame, ps, dr; mtl_stats(&ps, &dr);
     if (nvn_real[0] || nvn_real[1]) {   // DM_NVN_PROF: record phase = time of all implemented functions except submit; submit phase = QueueSubmitCommands
         static unsigned isub = ~0u; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);

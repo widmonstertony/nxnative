@@ -126,6 +126,18 @@ static void gate_grow(void) {
 void gate_register(uint64_t ret_abs, const char *kind, int arg, uint64_t orig) {
     int k = !strcmp(kind, "svc") ? G_SVC : !strcmp(kind, "cntpct") ? G_CNTPCT : !strcmp(kind, "cntvct") ? G_CNTVCT : !strcmp(kind, "obs") ? G_OBS : !strcmp(kind, "spin") ? G_SPIN : -1;
     if (k < 0) die("unknown gate kind %s", kind);
+#ifdef DM_ARCEUS_V262144_INPUTS
+    // Only the low byte is a gate ID. Keep the original register or task
+    // parameter in the high bits, and leave every other cartridge alone.
+    if (k == G_OBS) {
+        switch (arg & 255) {
+            case 31: arg = (arg & ~255) | OBS_ARCEUS_ASPECT; break;
+            case 32: arg = (arg & ~255) | OBS_ARCEUS_HUD; break;
+            case 35: arg = (arg & ~255) | OBS_ARCEUS_TIMING; break;
+            case 36: arg = (arg & ~255) | OBS_ARCEUS_TASK_TRACE; break;
+        }
+    }
+#endif
     if (k == G_OBS) { if ((arg & 0xff) <= 0 || (arg & 0xff) >= OBS_MAX) die("observation gate number out of range %d", arg & 0xff); g_obs_have[arg & 0xff] = 1; }
     if (g_ngate == g_gate_cap / 4) gate_grow();
     size_t i = gate_h(ret_abs, g_gate_bits) & (g_gate_cap - 1);

@@ -1,5 +1,5 @@
 #include <TargetConditionals.h>
-#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER)
+#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER) && !defined(DM_RETAINED_CURRENT_HOST)
 #include "front_ios_legacy.inc"
 #else
 // iOS front end (the iOS implementation of front.h): a Metal view of the picture's shape (16:9, or what the game presents: front_picture_shape) + a full-screen virtual gamepad layer (DmGamepad.m). Where they go is DmLayout.h's: in landscape the picture

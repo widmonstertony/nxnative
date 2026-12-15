@@ -4147,6 +4147,14 @@ Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../
 
 ### Pipeline keys omit unused colour state
 
+The classic iOS renderer also calls `pso_key_norm` in `pso_key_fill`.
+This covers both the draw lookup and parallel lookahead. Historical rows
+already pass through the same routine in `pso_skey_parse`. The shared
+classic host now uses the bounded background writer from the Ocarina
+renderer to keep new rows for the next launch. The writer deduplicates
+against the seed and user lists. See the [Pokopia reload](../../dm/games/0400A3A01EE4C000/README.md#m2-village-reload-on-ipados-161-v327680)
+and run `make -C dm/gfx/tests GAME=0400A3A01EE4C000 check_t_legacy_pso_learning`.
+
 - **Symptom:** identical render pipelines compile repeatedly under different keys, lengthening startup prewarm and adding pipeline misses during play.
 - **Cause:** NVN blend and channel-mask state persists between draws, including state for colour targets absent from the current pass. `pso_desc` skips targets without a format and reads blend factors only when blending is enabled, but the old keys retained unused state. Deduplicating manifest lines alone also misses old rows whose unused state differs. Likewise, the 17 unnamed upper bits of `blend_st` could retain uninitialized guest stack bits across `NVNblendState` binds, and `pso_skey_parse` did not reject non-zero struct padding (`pso_pad`, the alignment gap before `pso_skey.k`) or out-of-range flag values from external builds, which caused prewarm to compile pipelines under keys live draws could never match.
 - **Fix:** `pso_key_norm` in `nvn_pso_skey.h` clears blend factors when blending is disabled, clears `blend_st.pad` (the 17 unused upper bits, also zeroed on bind in `state_bind_state`) when enabled, and for normal passes clears the blend-enable bit and write-mask nibble of every target without a format. Merged passes retain their logical blend-enable and mask state because `lmap` maps physical attachments to logical targets; a missing physical format does not imply the same logical target is unused. `pso_skey_parse` rejects non-zero struct padding (`pso_pad` and the gap between `fz_desc` and `k`) and out-of-range boolean flag values before normalization. `pso_key_fill` normalizes live keys, `pso_skey_parse` normalizes historical prewarm rows, and `warm_worker` deduplicates the parsed keys across all input lists before compiling. Depth and stencil formats remain in the key because the `MTLDevice` path needs them, even though Metal 4 bases omit them.
@@ -4600,6 +4608,11 @@ The legacy Mario Kart World renderer can load selected non-point vertex
 variants from `nonpoint-metal3-v1` under the game's MSL resource directory.
 `dm/ios/tools/build_nonpoint_metal3.py` builds keys from the on-device
 compile log against the exact companion source manifest and base libraries.
+Repeat `--log` to combine menu and race runs. The selection keeps previously
+compiled keys from `--keys`, includes both verified hits and successful
+runtime compiles, and rejects keys outside the companion manifest.
+Use `--all` alone for a complete companion manifest when the full source
+and base libraries are available. This also covers unseen courses.
 The loader checks the chain, source and library hashes, and argument buffer
 length before using the variant. Missing or incompatible variants keep using
 the existing compiler path. The original point and transform-feedback entry

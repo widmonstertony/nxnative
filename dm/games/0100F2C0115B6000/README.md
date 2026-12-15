@@ -1,5 +1,44 @@
 # The Legend of Zelda: Tears of the Kingdom (`0100F2C0115B6000`)
 
+### Classic iOS 16.1 M2 pacing
+
+For 1.4.3 with the frame-step and render-scale stubs, use per-game
+`DM_FPS_TARGET=60`, `DM_PRESENT_HZ=60` and `DM_RENDER_SCALE=0.72` on
+60.577. The new classic host also accepts `DM_RENDER_SCALE=adaptive`.
+It starts at 0.72 and adjusts 3D views from 0.60 to 0.80. It leaves the
+thermal frame cap in place. Use a numeric scale on older hosts. The original
+60 Hz step stub cannot produce a steady 40 Hz step.
+
+The jump-effect vertex key `2ea963eaa70441f9_b` can be built with
+`dm/ios/tools/build_nonpoint_metal3.py` using the matching `nonpoint-v1`
+sources and base libraries. Include the resulting `nonpoint-metal3-v1`
+beside the sources. The classic renderer checks the chain, source, original
+library, transformed source and offline library before using the variant.
+Keep the original vertex entry for point draws and transform feedback.
+
+For 60.580 use `scripts/tonton_retained_scene.py` with the 60.577 FR
+framework and a new output path. It verifies the title, main hash, build
+ID, section hashes and frame-step layout. The retained shell only reads
+offline libraries for another profile, so this wrapper warms the verified
+Metal 3 source on a utility queue. Use these per-game settings in
+`UserData/env.txt` only with the retained M2 wrapper.
+
+```ini
+DM_FPS_TARGET=60
+DM_RENDER_SCALE=0.72
+DM_PRESENT_HZ=60
+DM_TOTK_M2=1
+DM_FPS_HOLD=off
+```
+
+The wrapper samples complete 300-frame timing records. Four consecutive
+GPU p95 measurements over 16.67 ms lower scene scale one level. Two at
+fair thermal pressure or one at serious pressure accelerate the reduction.
+Eight cool windows below 13.5 ms allow a step back toward 0.72. The lower
+limit is 0.60. The thermal cap remains enabled. `DM_FPS_HOLD=off` removes
+extra display holds after loading stalls. Check game time against wall
+time when testing this mode on a new route.
+
 Update 1.4.3 (v720896) over the base game, SDK 20.5.22. Nintendo EPD's engine (sead / agl / gsys, NintendoWare G3d2 / Ui2d / Vfx2, Havok) on NVN. Modules `main`, `subsdk0` (the movie library) and `sdk`; `subsdk0` and `sdk` are the same builds as Breath of the Wild 1.9.0's ([01007EF00011E000](../01007EF00011E000/README.md)). Plays on the iPhone; 60 fps (30 on the Switch) through the host's frame step.
 
 ## What it needs
@@ -86,6 +125,30 @@ Game-specific findings. The general host changes they led to are listed under [F
 - Focus handling mode 2 (focus notifications are sent).
 
 ## Files and shaders
+
+### M2 iPadOS 16.1, retained partial library (2026-12-14)
+
+Build 60.577 reached the prologue with six missing material keys in
+`b-a3a5cfdab59c`, inputs `ed3afea18bbf`. The missing vertex keys were
+`0f49c369723c6fe8`, `476804f53ac77d63`, `9e4c406ed39d91e7`,
+`27ef93798667be4c`. The pixel keys were `5a5f059e21372e70` and
+`8cac072f6f952665`. The archived MSL required the wide-load pass and,
+for fragments, sampler border handling and integer outputs. The primary,
+pull, alpha, logic and fetch variants reproduced all 16 reference binaries
+on their original Metal 4 target. Only fresh iOS 16.1 builds went to the M2,
+with six reflection records, four hash-bound non-point sources and an
+updated companion manifest. The existing partial input stamp was preserved.
+
+Continue loaded the underground autosave. Touch movement worked. Walking down
+the stairs exposed a seventh key, pixel shader `12af70e2c4e23d0a`, near
+frame 4,599. Rebuilding its four variants as above added five files, all
+verified by readback. The first run played the opening and subsequent runs
+loaded autosaves. The last run loaded the 21:23 autosave at the foot of the
+stairs, with cloud sync current and no missing-library or GPU address errors
+through frame 2,978. Compressed render-target and index-buffer warnings
+remain. Later material coverage is unverified.
+
+### Packaging and prewarm
 
 - **Resolved in the shader builder (#283): BAHS pipeline interfaces.** The local 1.4.3 libraries reproduce all 11 reported pairs: four vertex shaders omit `locn1` or `locn6`, which their pixel partners read. Every failing pair is in the split's 4,159 BAHS pairs; none of the profile's 20,016 other pairs has a missing output. The shared fix makes padding read both tables; see [Pixel shader inputs the vertex shader does not write](../../../docs/reference/shaders.md#pixel-shader-inputs-the-vertex-shader-does-not-write). Targeted validation: the affected vertex sources compile for Mac and iOS, and every affected pair builds into `g13s` and `g16s` Metal archives with both depth entry points. This uses Metal 32023.921; the original TotK sources reproduce the reported rejection on that toolchain too. Full Mac rebuild: 28,669 of 28,669 shaders successful, no binding or pulling-library failures, no regressions, and no interface mismatches across all 24,175 pairs. The Mac host also rebuilt with the regenerated uniform tables. The complete `g16s` archive also succeeds: all 24,153 eligible bases, 1,306 MiB, Metal 32023.921 (2,494 s in the compiler with other builds running). The compiler peaked around 36 GB; a late sample was releasing `AIRNTDispose` / `LLVMContext` contexts. No new gameplay or iPhone run.
 - **Current: prewarm capture reported in [PR #261](https://github.com/seedds/nxnative/pull/261).** The seed in `pso_manifest.tsv` contains 1,537 shader, 2,512 render-pipeline and 43 compute-pipeline rows, recorded on an M2 iPad Pro with update 1.4.3 on 2026-10-25 over about 33 minutes: boot, title, a save load and overworld exploration. The author reports no pipeline compilations in the second session's long frames with this list. This covers the recorded route, not the whole game; no new gameplay or cold-install validation here. The capture is separate from the shared deswizzle and symbol-index optimizations.

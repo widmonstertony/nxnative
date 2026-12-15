@@ -38,3 +38,38 @@ queue and its GPU readers finish. It uses the private serial/residency registry,
 without modern ownership records or the NVN-only deferred queue. The upstream
 140-recreation scenario passes through both backend selections; mobile deployment
 remains separate from this source check.
+
+## Direct image acquisition and draw learning on iOS 16
+
+In the classic direct NVN path, `DM_NVN_IMAGE_ACQUIRE=1` records the producer
+fence of the first present that replaces each image, following the
+[successor rule](../../../../docs/reference/frame-rate.md#an-acquired-image-comes-back-once-the-present-after-it-has-run).
+Acquire waits for the image's own ticket. If the GPU read of that exact
+texture serial and ticket completed, the sync still waits through the
+replacement's producer fence. An absent successor or a missing, dropped,
+failed or overwritten read receipt retains the global fence for the sync. The deferred queue keeps its separate acquire policy. Compare
+`@exact_acq`, `@newer_acq` and `@acq_sync_ms` in the per-frame TSV. An exact
+receipt by itself does not prove that the game avoided a wait.
+
+The submit thread keeps speculative render pipelines separate until first
+use. Only a draw that selects a prediction records it for later runs.
+`DM_PSO_DRAW_ONLY=1` uses a separate `pso_draws.tsv` next to the default
+user manifest. It warms ordinary vertex/fragment render entries only, omitting
+standalone shader, compute, merged and fused replay records.
+`DM_PSO_DRAW_ONLY=seed` reads only `pso_draw_seed.tsv` in the same directory
+and keeps learning in `pso_draws.tsv`. This separates an approved subset
+from new candidates even across application container moves. An explicit
+`DM_PSO_USER` overrides the filename. `DM_PSO_MANIFEST=off` still disables
+all replay. The first run with no draw list learns on demand.
+
+
+## Large BC texture uploads
+
+When the classic CPU fallback deswizzles BC6H or BC7 into a private linear
+copy, `legacy_decode_staged` splits images of at least 65,536 pixels and
+16 rows into four independent bands of block rows. All work joins before
+cache publication or GPU upload. Small images, cache hits and direct
+copies keep the previous path. The serial reference and the staging path
+must agree on padding, partial blocks and both output formats for BC6H.
+Run `python3 -m unittest dm.ios.tests.test_classic_kart_timing` on macOS
+for these checks and the three-image acquire simulation.

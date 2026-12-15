@@ -250,3 +250,33 @@ the starter Pokémon rendered again. The update reused the game image and
 shaders already on the device. The playtest used a separate QA save with
 CloudKit writes disabled; the Z-A shader marker and save listing matched
 before and after the update. Later areas and long sessions were not tested.
+
+### Retained v262144 on M2 iPadOS 16.1 (2026-12-14)
+
+60.580 accepted `DM_ARCEUS_FPS=60` but never initialized the timing
+callbacks. In Jubilife Village the game requested interval two and four
+300-frame windows averaged 30.0 fps, with a GPU median around 10 ms.
+Host startup now initializes the clock after module registration when
+the timing gate and an explicit target are present. The build, layout and
+original duration checks remain in place. The clock tests and unsigned
+16.1 build passed. Control speed at 60 fps on the iPad remains unverified.
+
+Builds 60.572 and 60.573 linked a historical host that did not include
+CloudKit. The retained-framework builder now links the merged host and
+checks the resulting binary for the save mount, teardown, fetch and store
+functions. It accepts the original FR modules or an already upgraded FH
+framework with the same three build IDs. The iOS 16.1 backend reads the
+original `b-ea90ed511690` reflection with input stamp `e654725b39b5`.
+Keep the shader version intact. The embedded observation IDs for camera,
+HUD, timing and task tracing also belong to that build.
+
+60.574 downloaded the existing cloud save before the first mount.
+60.575 confirmed that the save was current. With automatic aspect selection
+the frontend fits 1280x720 into 2732x1536 on the 4:3 screen. The iPad now
+uses the reflected 64-byte vertex argument at slot 14 for skinning, as on
+tvOS. Capture was observed on `3374449f919e50db_b` (975 vertices). The
+player and NPC were visible in Jubilife Village. A right-side swipe
+rotated the camera and a left-side drag moved the player. The centered
+gear opened both the main menu and the touch controls. No manual save or
+cloud upload test was performed. Render-target creation and visibility
+query warnings remain open. This check covers one village scene.

@@ -29,6 +29,16 @@ int main(int argc, char **argv) {
     m->base = (uint8_t *)addr; m->size = len;
     m->text_end = 0x3163f70; m->ro_off = 0x3164000; m->data_off = 0x3bc2000;
     uint32_t *p = (uint32_t *)(addr + 0x319fc7c); *p = 0x3fe38e39;
+    // MetalFX fits a 16:9 picture within the iPad window. Even with a valid
+    // window ratio and supported build, leave the camera and HUD untouched.
+    setenv("DM_ZA_FULLSCREEN", "0", 1); setenv("DM_ZA_ASPECT", "1366:1024", 1);
+    dm_za_display_init();
+    assert(!dm_za_fullscreen_active() && *p == 0x3fe38e39 && hud_callback);
+    struct { uint32_t unused; float rect[4]; } fitted = {0, {0, 0, 1280, 720}};
+    uint64_t initial[31] = {[9] = (uint64_t)(uintptr_t)&fitted};
+    hud_callback(initial, 0);
+    assert(initial[9] == (uint64_t)(uintptr_t)&fitted);
+    assert(fitted.rect[0] == 0 && fitted.rect[1] == 0 && fitted.rect[2] == 1280 && fitted.rect[3] == 720);
     setenv("DM_ZA_FULLSCREEN", "1", 1); setenv("DM_ZA_ASPECT", ratio, 1);
     m->build_id[0] = '0'; dm_za_display_init();
     assert(!dm_za_fullscreen_active() && *p == 0x3fe38e39);

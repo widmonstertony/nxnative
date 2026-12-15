@@ -106,18 +106,16 @@ def write_launcher(path, build, extracted, out):
     path.chmod(0o755)
 
 
-def prepare_payload(extracted, stock, speedfix, stage, env):
-    """Prepare matching code and data in a private staging directory for either packer."""
-    source = extracted / 'ExeFS/main'
-    original = source.read_bytes()
-    module = nso.load(original, str(source))
+def speedfix_patch(module, speedfix):
     bid = module.build_id[:16].hex().upper()
     if bid not in MAIN_PATCHES:
         raise ValueError(f'no 60 fps SpeedFix for Animal Crossing main build {bid}')
     ips = speedfix / 'switch/atmosphere/exefs_patches/ACNH_60FPS_SpeedFix' / f'{bid}.ips'
-    patch = checked(ips, MAIN_PATCHES[bid])
-    rom = romfs.Path(extracted / 'RomFS.img')
-    pack = bytearray(checked(rom / PACK, PACK_ORIGINAL))
+    return checked(ips, MAIN_PATCHES[bid])
+
+
+def timing_overlay(pack_path, speedfix):
+    pack = bytearray(checked(pack_path, PACK_ORIGINAL))
     for offset, data in records(checked(speedfix / 'pack/StaticParam.pack.ips', PACK_PATCH), b'PATCH', b'EOF'):
         if offset + len(data) > len(pack):
             raise ValueError(f'StaticParam.pack record at {offset:#x} is outside the file')
@@ -127,6 +125,16 @@ def prepare_payload(extracted, stock, speedfix, stage, env):
     mod_rom = speedfix / f'switch60/atmosphere/contents/{GAME}/romfs'
     overlay = {name: checked(mod_rom / name, digest) for name, digest in BCSV.items()}
     overlay[PACK] = pack
+    return overlay
+
+
+def prepare_payload(extracted, stock, speedfix, stage, env):
+    """Prepare matching code and data in a private staging directory for either packer."""
+    source = extracted / 'ExeFS/main'
+    original = source.read_bytes()
+    module = nso.load(original, str(source))
+    patch = speedfix_patch(module, speedfix)
+    overlay = timing_overlay(romfs.Path(extracted / 'RomFS.img') / PACK, speedfix)
 
     # Borrow the other modules from the stock rewrite of this extraction. A variant is only usable when both the code and the overlay are complete.
     for name in ('main', 'sdk', 'subsdk0'):

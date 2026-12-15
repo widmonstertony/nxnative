@@ -1755,6 +1755,13 @@ Stable 30 fps at the starting village view is still open.
 
 ### M2 follow-up with the merged host (2026-12-14)
 
+60.580 in Kokiri Forest with the 1152x648 to 1536x864 MetalFX path ran
+at 27.4–27.8 fps during a short walk. GPU time was about 32 ms. A separate
+trial with a 60 fps target, fixed 0.75 render scale and dynamic resolution
+disabled reached 60 fps on the title screen but only showed the HUD over
+black in the village. The device profile was restored. That combination
+is unsuitable for play.
+
 The iPadOS 16.1 compatible framework uses the independent shelf lifecycle
 with the current touch overlay. Its button labels and input bits both use
 the launcher face mapping. The quit menu, prompt and status read the
@@ -1887,6 +1894,26 @@ wall time was 32.07 ms. Those intervals can overlap. This part of the
 route averaged 20.39 fps. The final return released Metal allocations
 from 11495 to 579 MiB. Save hashes were identical before and after.
 Sustained 30 fps at 648p remains open.
+
+#### Kokiri circuit on 60.572, same M2 and 1152x648
+
+The route from Saria through the creek, stone platforms, tree-house steps
+and back ran at 25.55 fps over frames 2100 through 11100. This includes
+stops for position checks. The last 300 frames averaged 21.19 fps at
+thermal state 2. The per-frame trace medians were 38.69 ms GPU, 34.17 ms
+submission wall time and 30.75 ms submission thread CPU time. Do not add
+these intervals. The save digest was unchanged after returning to TonTon.
+
+With DM_NVN_OOT_SLOW_RECEIPT_TRACE=2, frame 5132 during water entry spent
+128.34 ms awaiting publication and 5.78 ms waiting for GPU completion.
+The corresponding capture 5131, queue 1, job 41061, node 22, submission
+92540 spent 123.77 ms in replay but only 12.21 ms on CPU for the node.
+The frame built no pipeline or library and spent 0.28 ms uploading textures.
+A second crossing had a separate 70.19 ms execution interval on node 6
+in capture 8042. Investigate both nodes before attributing all waits to
+one draw. During the return the 15 sampled node 22 submissions after
+frame 9400 had median 660 draws and 18.35 ms GPU time. The color foliage
+compute in frame 11086 took 2.04 ms within that submission.
 
 The original address-fault attribution is recorded on the iOS 16/17
 compatibility branch at `117bfe2bc`. At 960×540, 60.235 isolated draw

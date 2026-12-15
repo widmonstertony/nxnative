@@ -1,4 +1,4 @@
-#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER)
+#if !defined(DM_NVN_MODERN_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER) && !defined(DM_RETAINED_CURRENT_HOST)
 #include "DmGamepad_legacy.inc"
 #else
 // Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
@@ -267,6 +267,10 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
 @implementation DmGamepad {
     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
     UITouch *_stick[2]; CGPoint _stickNow[2];      // the touch holding each stick and where it is now (0 left, 1 right)
+    CGPoint _leftAnchor;
+    BOOL _swipeEnabled;
+    CFTimeInterval _swipeTime;
+    NSUInteger _swipeSequence;
     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
     uint64_t _faceBits, _dpadBits, _btnBits;
     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
@@ -395,6 +399,8 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         else _menuMode = DmMenuModeDim;
         _menu.hidden = _menuMode == DmMenuModeOff;   // read once per start: the gear is the only way into the in-game menu, so that menu does not offer this switch
         [self showMenu];
+        NSNumber *swipe = [NSUserDefaults.standardUserDefaults objectForKey:self.swipeKey];
+        _swipeEnabled = swipe ? swipe.boolValue : getenv("DM_LIBRARY_GAME_ID") != NULL;
         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
         _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
@@ -437,12 +443,21 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (BOOL)dpadOn { return !_hidden[P_DPAD]; }
 - (BOOL)rightStickOn { return !_hidden[P_RSTICK]; }
 - (BOOL)stickClicksOn { return !_hidden[P_L3R3]; }
+- (NSString *)swipeKey {
+    return [@"TonTonSwipeCamera." stringByAppendingString:@(getenv("DM_LIBRARY_GAME_ID") ?: "standalone")];
+}
+- (BOOL)usesSwipe { return _swipeEnabled && !_layout.separated; }
+- (void)toggleSwipe {
+    [self reset];
+    _swipeEnabled = !_swipeEnabled;
+    [NSUserDefaults.standardUserDefaults setBool:_swipeEnabled forKey:self.swipeKey];
+}
 - (BOOL)customOffered { return !_padOff && !_tap; }
 - (BOOL)swapFace { return _swapFace; }
 - (int)padScale { return _padScale; }
 - (int)padOpacity { return _padOpacity; }
 - (BOOL)customChanged {
-    if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;
+    if (_menuMoved || _swipeEnabled != (getenv("DM_LIBRARY_GAME_ID") != NULL) || _swapFace || _padScale != 100 || _padOpacity != 100) return YES;
     for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
     return NO;
 }
@@ -537,9 +552,11 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     _swapFace = NO;
     memset(_hidden, 0, sizeof _hidden);
     _padScale = 100; _padOpacity = 100;
+    _menuMoved = NO;
+    _swipeEnabled = getenv("DM_LIBRARY_GAME_ID") != NULL;
     if (!_ignoreSaved) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key]) [d removeObjectForKey:k];
+        for (NSString *k in @[k_swap_face_key, k_show_key, k_scale_key, k_opacity_key, k_menu_position_key, self.swipeKey]) [d removeObjectForKey:k];
     }
     [self applyOpacity]; [self applyLayout]; [self setNeedsLayout];
 }
@@ -633,7 +650,7 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     CGRect s = self.corner;
     return side(s, 0, K_STICK_X * self.u, CGRectGetMaxY(s) - K_PAD_Y * self.u);
 }
-- (CGPoint)stickCentre:(int)i { return i ? _rCentre : self.stickHome; }
+- (CGPoint)stickCentre:(int)i { return i ? _rCentre : (_stick[0] && self.usesSwipe ? _leftAnchor : self.stickHome); }
 - (CGFloat)stickR:(int)i { return (i ? K_RSTICK_R : K_STICK_R) * self.u; }
 - (BOOL)inRightArea:(CGPoint)p { CGRect b = _layout.controls; return p.x >= CGRectGetMaxX(b) - b.size.width * K_RSWIPE; }
 - (CGPoint)dpadCenter {
@@ -840,6 +857,8 @@ int front_web_touch(void);
     if ([self btnAt:p] >= 0) return YES;
     if ([self faceDistance:p] <= 1) return YES;
     if (self.dpadOn && dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
+    if (self.usesSwipe && CGRectContainsPoint(_layout.game, p))
+        return p.x < CGRectGetMidX(_layout.game) ? self.leftStickOn && !_stick[0] : self.rightStickOn && !_stick[1];
     if (self.leftStickOn && !_stick[0] && dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0) < 1) return YES;
     return self.rightStickOn && !_stick[1] && [self inRightArea:p];
 }
@@ -878,11 +897,19 @@ static BOOL isDirectScreenTouch(UITouch *t) {
         CGFloat best = 1; int kind = C_NONE, idx = 0;
         CGFloat f = [self faceDistance:p]; if (f <= best) { best = f; kind = C_FACE; }
         if (self.dpadOn) { CGFloat d = dist(p, self.dpadCenter) / MAX(self.dpadR * K_DPAD_GRAB, _layout.separated ? 22 : 0); if (d < best) { best = d; kind = C_DPAD; } }
-        if (self.leftStickOn && !_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
-        if (kind == C_NONE && self.rightStickOn && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
+        if (self.usesSwipe && kind == C_NONE && CGRectContainsPoint(_layout.game, p)) {
+            if (p.x < CGRectGetMidX(_layout.game)) {
+                if (self.leftStickOn && !_stick[0]) { kind = C_STICK; _leftAnchor = p; }
+            } else if (self.rightStickOn && !_stick[1]) {
+                kind = C_STICK; idx = 1; _rCentre = p; _swipeTime = t.timestamp;
+            }
+        } else if (!self.usesSwipe && self.leftStickOn && !_stick[0]) { CGFloat s = dist(p, self.stickHome) / MAX([self stickR:0] * K_STICK_GRAB, _layout.separated ? 22 : 0); if (s < best) { best = s; kind = C_STICK; } }
+        if (!self.usesSwipe && kind == C_NONE && self.rightStickOn && !_stick[1] && [self inRightArea:p]) { kind = C_STICK; idx = 1; _rCentre = p; }   // the right stick: centred where the touch lands
         if (kind == C_FACE) { [_owner setObject:@(C_FACE) forKey:t]; [_faceOf setObject:@([self faceAt:p]) forKey:t]; }
         else if (kind == C_DPAD) [_owner setObject:@(C_DPAD) forKey:t];
-        else if (kind == C_STICK) { [_owner setObject:@(C_STICK | (uint64_t)idx << 8) forKey:t]; _stick[idx] = t; _stickNow[idx] = p; }
+        else if (kind == C_STICK) {
+            if (!idx && self.usesSwipe && !CGRectContainsPoint(_layout.game, p)) _leftAnchor = self.stickHome;
+            [_owner setObject:@(C_STICK | (uint64_t)idx << 8) forKey:t]; _stick[idx] = t; _stickNow[idx] = p; }
         else game |= [self gameBegin:t];
     }
     if (game) [self pushGame];
@@ -893,7 +920,25 @@ static BOOL isDirectScreenTouch(UITouch *t) {
     for (UITouch *t in ts) {
         uint64_t v = [_owner objectForKey:t].unsignedLongLongValue; int c = (int)(v & 0xff); CGPoint p = [t locationInView:self];
         if (c == C_FACE) [_faceOf setObject:@([self faceAt:p]) forKey:t];
-        else if (c == C_STICK) { _stickNow[v >> 8] = p;
+        else if (c == C_STICK) {
+            if (self.usesSwipe && (v >> 8) == 1) {
+                // Relative right-side motion. A stationary finger must not
+                // keep turning the camera or continue after a quick flick.
+                CGPoint old = _stickNow[1];
+                CGFloat dt = MAX(1.0 / 160, MIN(1.0 / 22, t.timestamp - _swipeTime));
+                CGFloat k = [self stickR:1] / (MAX(1, _layout.game.size.height) * dt);
+                _swipeTime = t.timestamp;
+                _rCentre = CGPointMake(p.x - (p.x - old.x) * k, p.y - (p.y - old.y) * k);
+                NSUInteger token = ++_swipeSequence;
+                __weak DmGamepad *weak = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45000000), dispatch_get_main_queue(), ^{
+                    DmGamepad *pad = weak;
+                    if (pad && pad->_stick[1] && token == pad->_swipeSequence) {
+                        pad->_rCentre = pad->_stickNow[1]; [pad recompute];
+                    }
+                });
+            }
+            _stickNow[v >> 8] = p;
             if ((v >> 8) == 1) { CGFloat d = dist(p, _rCentre), R = [self stickR:1];   // the right stick's centre follows a finger past its radius, so turning back responds at once
                 if (d > R) _rCentre = CGPointMake(p.x - (p.x - _rCentre.x) * R / d, p.y - (p.y - _rCentre.y) * R / d); } }
         else if (c == C_GAME) game = YES;
@@ -998,7 +1043,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (int b = 0; b < B_N; b++) { BOOL on = (all >> b) & 1;
         _key[b].fillColor = (on ? _cOn : _cIdle).CGColor; _label[b].foregroundColor = (on ? _cTextOn : _cText).CGColor; }
-    CGPoint h = self.stickHome, o = [self knobOffset:0];
+    CGPoint h = [self stickCentre:0], o = [self knobOffset:0];
+    _ring.position = CGPointMake(h.x - self.stickHome.x, h.y - self.stickHome.y);
     _knob.position = CGPointMake(h.x + o.x, h.y + o.y); _knob.fillColor = (_stick[0] ? _cOn : _cIdle).CGColor;
     [CATransaction commit];
 }
@@ -1499,6 +1545,8 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+bool dm_pad_swipe(void) { return [g_view usesSwipe]; }
+void dm_pad_swipe_toggle(void) { [g_view toggleSwipe]; }
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
 bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
 void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }

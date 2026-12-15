@@ -1,5 +1,112 @@
 # iOS 16 / iOS 17 compatibility status
 
+## M2 on iPadOS 16.1 (2026-12-15)
+
+The latest test on TonTon 60.586 covered [Mario Kart World](../dm/games/0400C3F00006E000/README.md#m2-ipados-161-v0-moo-moo-meadows).
+The repaired ground textures were visible on Moo Moo Meadows. The kart
+crossed the lap line and the gear menu returned to the library. With 3,500
+local draw records, 16,800 frames averaged 39.68 fps at thermal state 2.
+There were 70 frames over 100 ms. Of those, 69 involved no new pipelines
+or libraries. The run included an off-course black transition followed
+by recovery. Sustained 60 fps and the long CPU stalls remain open. The
+device-specific draw list is not part of the source tree.
+
+The last wider check used 60.580. A ready entry alone does not verify play.
+
+| Game | Last observed result on M2 | Still open |
+|---|---|---|
+| [Storm 4](../dm/games/01003F800CF5C000/README.md#retained-ipados-161-build) | Boot heap fixed, black picture after the intro | Missing GL stages, title and combat |
+| [Fate/stay night](../dm/games/010023301E41C000/README.md#classic-ipad-renderer) | Exit after the Chinese disclaimer | Verify the rebuilt host on device |
+| Fate/EXTELLA LINK | Loading screen in two samples | Menu and combat |
+| Grand Theft Auto V | Mode selection | Sandbox play |
+| Ocarina of Time | Kokiri Forest movement at 648p, 27.4–27.8 fps in three windows | Sustained 30 fps when hot |
+| Pokémon Legends: Arceus | Walking in Jubilife Village at 30 fps | Verify the timing update on device |
+| Pokémon Legends: Z-A | Walking in the city at 60 fps in five windows | Combat and extended thermal testing |
+| Pokémon Pokopia | Walking after reload at 59.9 fps in seven windows | A 3.63 s loading hitch |
+
+## Local M2 checks on iPadOS 16.1 (2026-12-14)
+
+### TonTon 60.580
+
+The retained M2 installation now includes the 1.4.3 Tears of the Kingdom
+scene wrapper and the Animal Crossing 3.0.3 timing patch. All 28 library
+entries reported ready. Only these two games were run on this build.
+Checks of file contents in five save directories and image metadata
+matched before and after the update. No game image was transferred.
+
+- **Tears of the Kingdom.** Reloaded the same castle basement autosave.
+  The jump vertex variant took 0.2 ms with launch-time source warming.
+  With the original hold policy, loading changed the hold to two refreshes
+  from present 2762 to 4497. With extra holds off, the first complete
+  window after loading reached 60.0 FPS. Across frames 3601–42300, 129
+  windows measured 59.9–60.1 FPS, zero display drops and a worst window
+  display p99 of 20.85 ms. Each of the last 21 game-time samples measured
+  1.000 times wall time. Scene scale went from 0.72 to 0.66 and then
+  0.60. System thermal pressure remained nominal. This run included
+  stick movement, jumps and stationary observation. It does not cover
+  sustained serious thermal pressure, surface exploration or combat.
+  Loading still took 352.5 ms at frame 3399 with 321.9 ms of pipeline
+  creation. Compressed texture, index buffer and pipeline archive warnings
+  remain.
+- **Animal Crossing.** At the airport, frames 1201–8100 measured
+  59.9–60.0 FPS in 23 windows with one display drop. A advanced the
+  Chinese dialogue. A separate read trace matched the sizes and FNV-1a
+  hashes of all four SpeedFix files. Save sync reported no local or cloud
+  save. No island was created, so island movement remains untested.
+
+Device build 60.577 listed 28 ready entries. Readiness checks packaging.
+It does not establish sustained gameplay. The Z-A profile uses a 16:9 camera
+and HUD for a fitted 16:9 MetalFX picture. The same city save on 60.575 and
+60.576 showed a circular minimap after disabling the second aspect correction.
+
+The classic Metal upload path reuses a shared buffer of up to 4 MiB per
+completed upload slot. In the Arceus village check the counter reached 6,144
+reuses and 5,550 MiB of cumulative allocations avoided. These are allocation
+counts, not a change in peak memory or a sustained frame-rate measurement.
+
+The original Storm 4 v1 profile left 128 MiB for a 2,078 MiB heap request.
+The isolated build profile now provides 2,176 MiB. It loaded a cloud save
+and reached the opening movie. Missing GL shaders still cause skipped draws.
+Fate/hollow retains its GL manifest field and reached slot selection after
+cloud fetch. The slots displayed START. Emiya reached its title screen with
+the original matching shader inputs, and Witch reached story text using the
+matching retained module layout. Ocarina's 648p thermal target remains
+unverified with this update.
+
+Follow-up on the same M2 and build, with no game image replacement:
+
+- [Animal Crossing](../dm/games/01006F8002326000/README.md) rendered the
+  airport and advanced Chinese dialogue with A after restoring 3,735
+  verified raster sources. No new character was created.
+- [Mario Kart World](../dm/games/0400C3F00006E000/README.md) passed the
+  frame 176 GPU fault and reached the animated title with per-game
+  manifest replay off. A cold compilation stall remains. The corresponding
+  source default was compiled separately for iOS 16.1 and 17.0.
+- Samurai Remnant reached the title at the 42-second sample and still
+  displayed 30 FPS at 87 and 147 seconds. No code change was needed to
+  reach the title. Battle was not tested in this run.
+- [Tears of the Kingdom](../dm/games/0100F2C0115B6000/README.md) reached
+  the underground opening, then reloaded the autosave after a six-shader
+  repair. The touch stick moved Link down the stairs. This triggered an
+  in-game autosave and exposed one more missing pixel shader, since restored.
+
+### M2 frame pacing on 60.577
+
+Tears of the Kingdom 1.4.3 used a per-title target of 60, 60 Hz presentation
+and fixed 0.72 scene scale. At Hyrule Castle's underground stairs, 105
+successive 300-frame windows (4201–35700) measured 59.9–60.0 FPS with one
+display drop. Loading at frame 4063 took 736 ms. At present 35745 the OS
+reported serious thermal pressure and the host capped at 30. The second run
+started capped and recovered to 60 at present 3984.
+
+Two missing jump-effect shaders were restored between runs. On the second
+run, frame 5853 took 432.6 ms, including 414.9 ms of pipeline and library work.
+Frames 6001–14100 included repeated movement and jumps and measured 60.0 FPS
+in all 27 windows with zero display drops. This covers the opening area only.
+The native adaptive controller and offline vertex variant require a new
+host. The 60.580 route above uses a separate per-game controller and
+launch-time shader warming on the retained host.
+
 ## Published source
 
 [`main`](https://github.com/widmonstertony/nxnative/tree/main) is the default branch for

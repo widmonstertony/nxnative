@@ -109,14 +109,14 @@ void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t 
     pthread_once(&g_pad_swap_once, pad_swap_init);
     // The Mac and current iOS pads apply DM_PAD_MAP before press-to-join.
     // The frozen shelf pad is the only Apple frontend sending raw positions.
-#if !TARGET_OS_OSX && (!TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER)))
+#if !TARGET_OS_OSX && (!TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER) && !defined(DM_RETAINED_CURRENT_HOST)))
     buttons = pad_map_apply(&g_button_map, buttons);
 #endif
     // All physical controller paths publish Switch button positions here. Swap before latching presses,
     // keeping simultaneous buttons, other controls, keyboard input and scripted input intact.
     uint64_t face = buttons & g_pad_swap_mask;
     buttons = (buttons & ~g_pad_swap_mask) | ((face & (DM_BTN_A | DM_BTN_X)) << 1) | ((face & (DM_BTN_B | DM_BTN_Y)) >> 1);
-#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER))
+#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER) && !defined(DM_RETAINED_CURRENT_HOST))
     stick_deadzone_apply(&lx, &ly, stick_dz(0)); stick_deadzone_apply(&rx, &ry, stick_dz(1));
 #endif
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
@@ -566,7 +566,7 @@ void dm_joy_attach(int p, uint32_t sides) {
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
-#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER))
+#if !TARGET_OS_IPHONE || (defined(DM_CLASSIC_SHELF_LIFECYCLE) && !defined(DM_OOT_LEGACY_RENDERER) && !defined(DM_RETAINED_CURRENT_HOST))
     stick_deadzone_apply(&sx, &sy, stick_dz(side));
 #endif
     uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old);

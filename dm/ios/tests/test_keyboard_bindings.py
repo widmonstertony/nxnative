@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class KeyboardBindings(unittest.TestCase):
     def test_original_keys_and_native_publication(self):
-        source = (ROOT / "dm/ios/Sources/DmGamepad.m").read_text()
+        source = (ROOT / "dm/ios/Sources/DmGamepad_legacy.inc").read_text()
         start = source.index("static uint64_t keyboard_button(")
         end = source.index("\nstatic void read_key(", start)
         code = source[start:end]
@@ -56,20 +56,33 @@ int main(void) {
         self.assertIn("g_key_k || g_key_backspace", source)
         self.assertIn("g_key_j = g_key_enter = g_key_k = g_key_backspace = NO;", source)
 
-    def test_touch_dpad_is_available_in_simple_and_full_layouts(self):
+    def test_current_pad_controls_and_hit_testing(self):
         source = (ROOT / "dm/ios/Sources/DmGamepad.m").read_text()
+        began = source[source.index("- (void)touchesBegan:"):source.index("- (void)touchesMoved:")]
+        self.assertLess(began.index("kind = C_DPAD"), began.index("if (self.usesSwipe"))
+        self.assertIn("CGRectContainsPoint(_layout.game, p)", began)
+        self.assertIn("pad_map_apply(&_touchFaceMap, face) | dpad | btn", source)
+        self.assertIn("!self.dpadOn", source)
+        self.assertIn("self.defaultMenuCenter", source)
+        self.assertNotIn("inSwap:", source)
+
+    def test_touch_dpad_is_available_in_simple_and_full_layouts(self):
+        source = (ROOT / "dm/ios/Sources/DmGamepad_legacy.inc").read_text()
         self.assertIn("static BOOL fullOnly(int b) { return b == B_LS || b == B_RS; }", source)
         began = source[source.index("- (void)touchesBegan:"):source.index("- (void)touchesMoved:")]
         self.assertIn("kind = C_DPAD", began)
         self.assertNotIn("if (_full) { CGFloat d = dist(p, self.dpadCenter)", began)
 
     def test_game_profiles_preserve_complete_touch_surface_without_external_input(self):
-        source = (ROOT / "dm/ios/Sources/DmGamepad.m").read_text()
+        source = (ROOT / "dm/ios/Sources/DmGamepad_legacy.inc").read_text()
         for title_id in ("0100F43008C44000", "0100152000022000"):
             with self.subTest(title_id=title_id):
                 profile = (ROOT / f"dm/games/{title_id}/game.tsv").read_text()
                 environment = (ROOT / f"dm/games/{title_id}/ios.env").read_text()
-                self.assertIn("pad_layout\tfull", profile)
+                # The unified gamepad renders all keys for both full and
+                # simple (the implicit mode). The classic pad needs FORCE_FULL.
+                modes = [r.split()[1] for r in profile.splitlines() if r.startswith("pad_layout\t")]
+                self.assertIn(modes, ([], ["full"], ["simple"]))
                 self.assertIn("DM_PAD_FORCE_FULL=1", environment)
                 self.assertIn("DM_PAD_KEEP_TOUCH=1", environment)
 

@@ -13,9 +13,12 @@ class RelocatedShaderEnvironment(unittest.TestCase):
         new = '/var/mobile/Containers/Data/Application/BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB'
         title = '010029b0118e8000'
         resources = f'{old}/Documents/Games/{title}/Resources'.encode()
-        repair = (b' DM_MSL_DIR=' + resources + b'/msl\r\n'
+        repair = (b'DM_ROMFS_OVERLAY=' + resources + b'/romfs-overlay\r\n'
+                  b' DM_MSL_DIR=' + resources + b'/msl\r\n'
                   b'DM_NVN_SHMAP=' + resources + b'/dm/shader_map.tsv\n')
         retain = (b'# DM_MSL_DIR=' + resources + b'/msl\n'
+                  b'DM_ROMFS_OVERLAY=' + resources + b'/romfs-overlay:/other\n'
+                  b'DM_ROMFS_OVERLAY=' + resources + b'/romfs-overlay-custom\n'
                   b'DM_SAVE=' + resources + b'/save\n'
                   b'DM_MSL_DIR=' + resources + b'/msl-custom\n'
                   b'DM_NVN_SHMAP=' + resources.replace(title.encode(), b'010029b0118e8010') + b'/dm/shader_map.tsv')

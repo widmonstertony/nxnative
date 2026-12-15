@@ -189,6 +189,7 @@ static inline const char *dm_main_build(void) { for (int i = 0; i < g_nmod; i++)
 extern pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
 
 void load_modules(const char *dir, const char **names, int n);
+void dm_arceus_timing_init(void);
 const char *dm_module_dir(void);   // the folder load_modules read the modules and the rewriter's tables from (the cheat engine reads main.changed.tsv there)
 uint8_t *dm_mod_rtld_slot(size_t *page_out);   // Mac contiguous startup reservation's 3-page slot below main for a stand-in rtld (loader.c); NULL if none
 void run_module_inits(void);

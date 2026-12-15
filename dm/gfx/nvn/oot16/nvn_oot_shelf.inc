@@ -115,6 +115,7 @@ static void classic_drop_registered_resources(void) {
 // only the descriptor tables leaves arena, upload and frame history storage
 // attached to the old game even after the final draw has completed.
 static void classic_drop_working_resources(void) {
+    up_cpu_drop();
     g_sub_samplers = nil; g_sub_sample_notes = nil;
     g_cur_arena = nil; g_arenas = nil; g_sub_arenas = nil;
     g_ubs_buf = nil;

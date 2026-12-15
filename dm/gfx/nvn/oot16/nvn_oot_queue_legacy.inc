@@ -406,7 +406,7 @@ static void *nq_worker(void *unused) {
         // The village changes its logical queue layout as the camera moves.
         // Small submissions can also be expensive when they contain calls.
         const bool scene_commands = n->kind == NQ_COMMANDS && q->serial == 1 &&
-            (n->length >= 64 * 1024 || n->ordinal == 3 || n->ordinal == 20 || n->ordinal == 22);
+            (n->length >= 64 * 1024 || n->ordinal == 3 || n->ordinal == 6 || n->ordinal == 20 || n->ordinal == 22);
         const bool operations = j->slow_mode == 3 && scene_commands;
         const bool detailed = probe || operations || (j->slow_mode == 2 && n->kind == NQ_COMMANDS &&
             (scene_commands || n->length >= 128 * 1024 || (q->serial == 1 && n->ordinal == 2)));

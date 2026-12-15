@@ -16,6 +16,17 @@ Switch update 1.1.0 (v65536), SDK 8.2.1, NVN API 53.312, `main` build `d3016fc0c
 - [A generated profile omits the OpenGL library from the app](../../../docs/reference/packing.md#a-generated-profile-omits-the-opengl-library-from-the-app). Both bundles need the OpenGL library for the game's UI.
 - [A shorter mip chain lost the uploaded levels](../../../docs/reference/rendering.md#a-shorter-mip-chain-lost-the-uploaded-levels). The character colour maps are BGR565, which the view of the longer texture did not cover; characters drew black in battles and cutscenes.
 
+### Retained iPadOS 16.1 build
+
+On the M2, the provisional profile allowed 128 MiB for a 2,078 MiB heap
+request. The compatible builder provides 2,176 MiB for that profile.
+60.577 fetched the cloud save and reached the opening movie with skipped
+draws. On 60.580 the picture was still black at frame 1,200 after the
+intro despite a running frame counter. The installed OpenGL table had
+337 stages. The matching 387-stage set reached the title on the older
+iPad. The gap is a candidate explanation for the M2 failure. A visible
+title and a playable battle on the M2 remain unverified.
+
 ## Frame rate
 
 Storm 4 runs unpatched at its stock 30 fps (30.0 fps, 33.26 ms median in a 300-frame 1600 × 900 VS Battle sample on an Apple M4 Pro with macOS 27.2.1). The game already asks NVN to present on every refresh, while its display thread waits for two vertical blanks derived from the 30 fps content rate (`60 / 30`).

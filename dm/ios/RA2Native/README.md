@@ -47,7 +47,12 @@ replacement for `SDL_uikitview.m`; compile it with this directory on the include
 path and the original UIKit source directory on the quote include path. Replace
 only that object in a copy of the SDL2 archive used by the two Red Alert
 frameworks. The overlay maps taps to left click, drags to box selection, and
-stationary two-finger taps to right click at their midpoint. It passes actual
+stationary two-finger taps to right click at their midpoint. Two fingers
+travelling together produce a right-button drag to scroll the map. Pinches
+and a third contact during a chord cancel the command. The Mac and UIKit
+adapters share `TTGesture.h`. The iOS view measures movement in points, then
+converts positions once to SDL window coordinates. A cancelled touch or
+a size or window change releases the held button. The overlay passes actual
 mouse and trackpad input to the original SDL path. This affects neither the
 BoxedWine fallback nor Switch games. Device gesture usability still needs review.
 

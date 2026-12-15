@@ -40,7 +40,9 @@ static void cache_init(id<MTLDevice> device) {
     const char *override = getenv("DM_PIPELINE_CACHE_DIR");
     const char *enabled = getenv("DM_PIPELINE_CACHE");
     if (enabled && !strcmp(enabled, "off")) { stats.disabled = 1; return; }
-#if TARGET_OS_IOS && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+#if TARGET_OS_IOS && (defined(DM_CLASSIC_SHELF_LIFECYCLE) || DM_GAME_PROGRAM_ID == 0x0400C3F00006E000ull)
+    // Standalone Kart builds also hit the 16.1 GPU archiver failure on
+    // entering a race. They do not always define the shelf lifecycle flag.
     // On 16.1 a legacy binary archive can fail GPU unit serialization and
     // then crash in Metal's release path after the submission queue is idle.
     // Keep the shader libraries and prewarmed pipelines; never create that

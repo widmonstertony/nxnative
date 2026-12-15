@@ -39,6 +39,14 @@
 #include "nvn_cover.h"
 #include "nvn_border.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree (in the game profile folder, -I from the Makefile)
+// The Arceus v262144 cartridge uses the previous named reflection fields.
+// Its c2 handle offsets and stride are unchanged. Read the original files
+// with today's parser and keep the checks on each library and its metadata.
+#ifdef DM_RETAINED_INPUT_STAMP
+#define NVN_INPUT_CHAIN DM_INDEPENDENT_SHADER_CHAIN
+#else
+#define NVN_INPUT_CHAIN DMSH_CHAIN
+#endif
 #include "game_profile.h"   // game profile constants (NVN driver constant segment bases, profile id)
 // Texture slots 0-127 hold combined NVN handles. Slots 128-255 hold the
 // separate texture bindings produced by nvnCommandBufferBindSeparateTexture.
@@ -1673,14 +1681,7 @@ static NSString *pso_user_path(void) {
     if (u && *u) return @(u);
     return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_user.tsv"] : nil;
 }
-// The current generic host no longer ships the older fork's private PSO-learning
-// helper. Keep its public counters inert while the Metal 3 backend is brought
-// forward; on-demand pipeline creation remains functional.
-typedef struct { uint64_t attempted, accepted, written, dropped, failed; } pso_learning_stats;
-static inline pso_learning_stats pso_learning_snapshot(void) { return (pso_learning_stats){0}; }
-static inline void pso_learning_drain_timeout(unsigned ms) { (void)ms; }
-static inline void pso_learning_start(void) {}
-static inline void pso_user_record(const char *fmt, ...) { (void)fmt; }
+#include "nvn_legacy_pso_learning.h"
 
 void mtl_pso_user_stats(uint64_t *attempted, uint64_t *accepted, uint64_t *written, uint64_t *dropped, uint64_t *failed) {
     pso_learning_stats s = pso_learning_snapshot();
@@ -2245,12 +2246,15 @@ static void up_flush(void) {
     g_nup_blits = 0; g_nup_decs = 0; g_nup_asts = 0;
 }
 
+#include "../nvn_shared_upload.inc"
+
 static void up_begin(void) {
     up_owner_check("up_begin");
     if (g_up_cb) return;
     unsigned slot = g_up_seq++ % 3;
     up_wait_zero(&g_up_alloc_busy[slot]);
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
+    g_cpu_upload_taken = false;
     g_up_cb = [g_q commandBuffer];
     g_up_ce = [g_up_cb computeCommandEncoder];
 
@@ -2421,9 +2425,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             return mt;
         }
         up_begin();
-        id<MTLBuffer> stg = [g_dev newBufferWithLength:tight * h options:MTLResourceStorageModeShared];
+        id<MTLBuffer> stg = up_cpu_stage(tight * h, reupload);
         if (!stg) return mt;
-        res_add(stg); [g_up_keep addObject:stg];
         for (size_t y = 0; y < h; y++) memcpy((uint8_t *)stg.contents + y * tight, t->mem + y * linear_row, tight);
         up_blit_add(stg, 0, tight, tight * h, MTLSizeMake(w, h, 1), mt, 0, 0);
         g_bp_up_bytes += tight * h;
@@ -2520,8 +2523,8 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         if (cached.hit) diag->path = "cpu-bc-cached";
     }
     up_begin();
-    id<MTLBuffer> stg = [g_dev newBufferWithLength:total ? total : 16 options:MTLResourceStorageModeShared];
-    res_add(stg); [g_up_keep addObject:stg];
+    id<MTLBuffer> stg = up_cpu_stage(total ? total : 16, reupload);
+    if (!stg) MDIE("[RED] Cannot allocate shared texture upload (%zu bytes)", total);
     const uint8_t *decode_source = cached.entry ? cached.source : t->mem;
     uint8_t *decode_target = cached.entry ? cached.decoded : stg.contents;
     int decoded_ok = 1;
@@ -2533,7 +2536,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
             if (astc) {
                 uint8_t *cb = malloc(pitch * rows); size_t ap = (size_t)((w + 3) / 4) * 16;
                 if (!cb || nvn_deswizzle(&t->d, l, y, t->mem, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
-                if (nvn_bc2astc((uint32_t)t->d.format, cb, pitch, w, h, (uint8_t *)stg.contents + off, ap)) decoded_ok = 0;
+                if (nvn_bc2astc((uint32_t)t->d.format, cb, pitch, w, h, (uint8_t *)stg.contents + off, ap)) {
+                    decoded_ok = 0;
+                    memset((uint8_t *)stg.contents + off, 0, ap * ((h + 3) / 4));
+                }
                 free(cb);
                 up_blit_add(stg, off, ap, ap * ((h + 3) / 4), MTLSizeMake(w, h, 1), mt, y, l);
                 off += ap * ((h + 3) / 4);
@@ -2545,7 +2551,10 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     uint8_t *cb = malloc(pitch * rows * z);
                     if (!cb || nvn_deswizzle(&t->d, l, y, decode_source, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
                     for (uint32_t zi = 0; zi < z; zi++)
-                        if (nvn_bc_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) decoded_ok = 0;
+                        if (nvn_bc_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) {
+                            decoded_ok = 0;
+                            memset(decode_target + off + zi * up * h, 0, up * h);
+                        }
                     free(cb);
                 }
                 up_blit_add(stg, off, up, up * h, MTLSizeMake(w, h, z), mt, y, l);
@@ -3859,14 +3868,14 @@ static void shmap_load(void) {
     g_shmap_path = path;
     const char *m = getenv("DM_MSL_DIR");
     // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from the game profile's dmsh_chain.h (tools/dmsh_chain.py); a host built from an old source tree only accepts libraries of the old version
-    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
+    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], NVN_INPUT_CHAIN];
     if (nvn_shader_image_open(g_msl_dir, [NSData dataWithContentsOfFile:[g_msl_dir stringByAppendingPathComponent:@"inputs.tsv"]]))
         MLOG("shader image: %s.img", g_msl_dir.UTF8String);
-    if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) MLOG("【红】着色器库目录 %s 不存在：本源码树的翻译链版本 %s 还没出包（dm/gfx/tools/dmsh_build.py）", g_msl_dir.UTF8String, DMSH_CHAIN);
+    if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) MLOG("【红】着色器库目录 %s 不存在：本源码树的翻译链版本 %s 还没出包（dm/gfx/tools/dmsh_build.py）", g_msl_dir.UTF8String, NVN_INPUT_CHAIN);
     NSString *cp = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_full.tsv"];   // Same directory as the mapping table (Mac: dm/games/<id>; iOS: dm/ inside the App, copied along by build_ipa.sh)
     NSString *ct = cp ? [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:nil] : nil;
     NSString *head = ct ? [[ct componentsSeparatedByString:@"\n"] firstObject] : nil;
-    NSString *want = [NSString stringWithFormat:@"# chain b-%s", DMSH_CHAIN];
+    NSString *want = [NSString stringWithFormat:@"# chain b-%s", NVN_INPUT_CHAIN];
     if (!head || ![head hasPrefix:want]) {
         MLOG("【红】c1_full.tsv 清单过期或缺失，全部 c1 独占 64 KiB");
     } else {
@@ -3999,7 +4008,7 @@ static id<MTLLibrary> bounded_atomic_library(NSString *key, NSError **error) {
     NSDictionary *record = meta ? [NSJSONSerialization JSONObjectWithData:meta options:0 error:nil] : nil;
     NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".metal"]]];
     NSData *base = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
-    if (![record[@"schema"] isEqual:@1] || ![record[@"chain"] isEqual:@DMSH_CHAIN] || ![record[@"kind"] isEqual:@"bounded-image-atomics-v1"] || ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] || ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
+    if (![record[@"schema"] isEqual:@1] || ![record[@"chain"] isEqual:@NVN_INPUT_CHAIN] || ![record[@"kind"] isEqual:@"bounded-image-atomics-v1"] || ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] || ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
         if (error) *error = [NSError errorWithDomain:@"NVNLegacyAtomics" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Missing or mismatched bounded image-atomic source; export_legacy_atomics.py is required"}];
         return nil;
     }
@@ -4033,12 +4042,12 @@ static NvShader *shader_load(NSString *pc, int stage) {
     }
     id<MTLLibrary> lib = lib_from_file(lp, &e);
     if (!lib || !j) { MLOG("【红】加载着色器失败 %s：%s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "无反射 json"); return nil; }
-    if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
+    if (![j[@"chain"] isEqual:@NVN_INPUT_CHAIN]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], NVN_INPUT_CHAIN); return nil; }
     NvShader *o = [NvShader new];
     if (stage == 1) {
         NSDictionary *manifest = nonpoint_sources_manifest();
         NSDictionary *record = manifest[@"fragment_depth_outputs"][pc];
-        if (record && [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@DMSH_CHAIN]) {
+        if (record && [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN]) {
             NSData *bytes = nvn_shader_data(g_msl_dir, lp);
             if (![record[@"library_sha256"] isEqual:nonpoint_digest(bytes)]) {
                 MLOG("[RED] Shader %s depth-output metadata does not match its library", pc.UTF8String);
@@ -4941,7 +4950,7 @@ static id<MTLFunction> legacy_dual_function(NvShader *fs) {
         NSString *root = [g_msl_dir stringByAppendingPathComponent:@"nonpoint-v1"];
         NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".dual.metal"]]];
         NSData *base = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
-        if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN] ||
+        if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN] ||
             ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] ||
             ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
             MLOG("[RED] Dual-source variant %s missing or mismatched", fs->key); return nil;
@@ -5059,38 +5068,9 @@ static NSDictionary *nonpoint_sources_manifest(void) {
     return manifest;
 }
 
-// Optional Metal 3 libraries built from the exact, effective non-point source.
-// Keep the ordinary compiler fallback for missing files and incompatible GPUs.
-static id<MTLFunction> nonpoint_offline_function(NvShader *vs, NSString *key,
-                                                NSString *src, NSDictionary *record) {
-    if (DM_GAME_PROGRAM_ID != 0x0400C3F00006E000ull) return nil;
-    NSString *root = [g_msl_dir stringByAppendingPathComponent:@"nonpoint-metal3-v1"];
-    static NSDictionary *manifest; static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSData *data = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"manifest.json"]];
-        id decoded = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-        if ([decoded isKindOfClass:[NSDictionary class]]) manifest = decoded;
-    });
-    if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN]) return nil;
-    id entries = manifest[@"shaders"];
-    if (![entries isKindOfClass:[NSDictionary class]]) return nil;
-    id row = entries[key];
-    if (![row isKindOfClass:[NSDictionary class]] ||
-        ![row[@"source_sha256"] isEqual:record[@"source_sha256"]] ||
-        ![row[@"library_sha256"] isEqual:record[@"library_sha256"]] ||
-        ![row[@"effective_source_sha256"] isEqual:nonpoint_digest([src dataUsingEncoding:NSUTF8StringEncoding])]) return nil;
-    NSString *path = [root stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    if (!data || ![row[@"offline_sha256"] isEqual:nonpoint_digest(data)]) return nil;
-    id<MTLLibrary> lib = [g_dev newLibraryWithURL:[NSURL fileURLWithPath:path] error:nil];
-    if (!lib) return nil;
-    id<MTLFunction> fn = vs->specialized ?
-        [lib newFunctionWithName:vs->fn.name constantValues:[MTLFunctionConstantValues new] error:nil] :
-        [lib newFunctionWithName:vs->fn.name];
-    if (!fn || (vs->rf.nb && [fn newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len)) return nil;
-    vs->nonpoint_lib = lib;
-    return fn;
-}
+#define DM_NONPOINT_INPUT_CHAIN NVN_INPUT_CHAIN
+#include "../nvn_nonpoint_offline.inc"
+#undef DM_NONPOINT_INPUT_CHAIN
 static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
     @synchronized (vs) {
         if (!vs->nonpoint_tried) {
@@ -5107,14 +5087,14 @@ static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
             NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".metal"]]];
             NSData *library = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
             NSError *e = nil;
-            BOOL valid = [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@DMSH_CHAIN]
+            BOOL valid = [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN]
                 && [record[@"source_sha256"] isEqual:nonpoint_digest(source)]
                 && [record[@"library_sha256"] isEqual:nonpoint_digest(library)];
             if (valid) source = guarded_index_source(key, source, library, &e);
             NSString *src = valid ? [[NSString alloc] initWithData:source encoding:NSUTF8StringEncoding] : nil;
             if (!src || ![src containsString:@"[[point_size]]"]) {
                 if (!e) e = [NSError errorWithDomain:@"NVNNonPoint" code:1 userInfo:@{NSLocalizedDescriptionKey:
-                    [NSString stringWithFormat:@"Missing or mismatched non-point source for %@ (chain %s)", key, DMSH_CHAIN]}];
+                    [NSString stringWithFormat:@"Missing or mismatched non-point source for %@ (chain %s)", key, NVN_INPUT_CHAIN]}];
             } else {
                 src = [src stringByReplacingOccurrencesOfString:@"[[point_size]]" withString:@"[[user(dm_unused_point_size)]]"];
                 vs->nonpoint_fn = nonpoint_offline_function(vs, key, src, record);
@@ -5215,6 +5195,9 @@ static void pso_key_fill(pso_key *k, NvShader *vs, NvShader *fs, const uint32_t 
     for (int i = 0; i < 8; i++) if (k->cfmt[i] || lmap) k->blend[i] = S.blend[i];
     const nvn_refl *rf = &vs->rf;
     for (int v = 0; v < rf->nv; v++) { int a = rf->v[v].nvn; if (a < 16 && a < S.nattr) { k->attr[a] = S.attr[a]; int st = S.attr[a].stream; if (st < 16) k->stream[st] = S.stream[st]; } }
+    // Draws and lookahead must hash the same bytes as pso_skey_parse.
+    // Preserve logical colour slots when the render pass is merged.
+    pso_key_norm(k, lmap);
 }
 // ---- Parallel precompile: pipelines met for the first time used to be compiled synchronously one by one on the submit thread; 9 misses in a row in one frame = 284 ms (heavy scene on a real device).
 // Now: on the first pipeline miss in a submission, scan ahead once along the remaining commands (replaying state only, no drawing) and kick all the normal-pass pipelines that will also miss later to the background to compile in parallel;
@@ -5435,6 +5418,18 @@ int mtl_warm_wait(int timeout_ms) {
 static void warm_start(void) {
     if (g_warm_started++) return;
     const char *e = getenv("DM_PSO_MANIFEST");
+#if TARGET_OS_IOS
+    // MKW on iPadOS 16 faults on the first map mesh passes with learned
+    // PSOs. Keep the file intact and compile on demand unless overridden.
+    if ((!e || !*e) && DM_GAME_PROGRAM_ID == 0x0400C3F00006E000ull) {
+        if (@available(iOS 17.0, *)) {
+            // Use the normal manifest policy.
+        } else {
+            MLOG("MKW: skipping manifest replay on iOS 16");
+            e = "off";
+        }
+    }
+#endif
     if (e && !strcmp(e, "off")) { atomic_fetch_add(&g_prepare_skipped, 1); return; }
     NSArray<NSString *> *paths;
     if (e && *e) {
@@ -5467,7 +5462,7 @@ void mtl_prepare_start(void) {
         @autoreleasepool {
             if (!prepare_can_continue()) return;
             const char *map = getenv("DM_NVN_SHMAP"), *msl = getenv("DM_MSL_DIR");
-            NSString *libraries = msl ? [@(msl) stringByAppendingPathComponent:@"b-" DMSH_CHAIN] : nil;
+            NSString *libraries = msl ? [@(msl) stringByAppendingPathComponent:@"b-" NVN_INPUT_CHAIN] : nil;
             if (!map || !libraries || ![NSFileManager.defaultManager fileExistsAtPath:@(map)] ||
                 ![NSFileManager.defaultManager fileExistsAtPath:libraries]) {
                 atomic_fetch_add(&g_prepare_failed, 1); atomic_store(&g_prepare_state, NVN_PREP_FAILED);
@@ -8062,9 +8057,9 @@ _Static_assert(sizeof(legacy_tf_capture) == 64 && offsetof(legacy_tf_capture, fi
                "Metal dm_tf_capture buffer layout");
 static BOOL tf_uses_capture_reflection(void) {
     const uint64_t program = DM_GAME_PROGRAM_ID;
-#if TARGET_OS_TV
-    // The tvOS Arceus archive uses dm_tf_capture (slot 14) for skinning;
-    // older mobile Arceus archives retain their original capture path.
+#if TARGET_OS_TV || defined(DM_ARCEUS_V262144_INPUTS)
+    // Both the tvOS build and the v262144 iPad input set can use slot 14.
+    // Reflection decides per function. Absolute-ID writers have no slot 14.
     if (program == 0x01001F5010DFA000ull) return YES;
 #endif
     return program == 0x0100F43008C44000ull || program == 0x01008F6008C5E000ull;
@@ -10748,6 +10743,7 @@ static void classic_drop_registered_resources(void) {
 // only the descriptor tables leaves arena, upload and frame history storage
 // attached to the old game even after the final draw has completed.
 static void classic_drop_working_resources(void) {
+    up_cpu_drop();
     g_sub_samplers = nil; g_sub_sample_notes = nil;
     g_cur_arena = nil; g_arenas = nil; g_sub_arenas = nil;
     g_ubs_buf = nil;

@@ -309,9 +309,18 @@ t_fstep: t_fstep.c ../nvn/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep.c
 t_oot_pso: t_oot_pso.c ../nvn/oot16/nvn_pso_skey.h ../nvn/oot16/nvn_pso_ds.h ../nvn/oot16/nvn_obj.h
 	clang -O1 -Wall -I../nvn/include -o $@ $<
+.PHONY: check_t_legacy_pso_learning
+check_t_legacy_pso_learning: t_legacy_pso_learning.m ../nvn/legacy/nvn_legacy_pso_learning.h
+	mkdir -p build
+	$(CLANG) -O1 -Wall -fobjc-arc -fblocks -framework Foundation -o build/t_legacy_pso_learning $<
+	./build/t_legacy_pso_learning
+	$(CLANG) -O1 -Wall -I../nvn/include -DTEST_CLASSIC_SHARED -o build/t_legacy_pso_key t_oot_pso.c
+	./build/t_legacy_pso_key
 t_oot_targets: t_oot_targets.c ../nvn/oot16/nvn_oot_targets.h ../nvn/oot16/nvn_obj.h
 	clang -O1 -Wall -I../nvn/include -o $@ $<
-t_fstep_legacy: t_fstep_legacy.c t_fstep.c ../nvn/legacy/nvn_fstep.h
+t_scene_scale: t_scene_scale.c ../nvn/legacy/nvn_scene_scale.h
+	clang -O1 -Wall -o $@ $<
+t_fstep_legacy: t_fstep_legacy.c ../nvn/legacy/nvn_fstep.h
 	clang -O1 -Wall -o $@ t_fstep_legacy.c
 
 t_thread_rt: t_thread_rt.c ../nvn/nvn_rt.h

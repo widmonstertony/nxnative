@@ -1,5 +1,25 @@
 # Animal Crossing: New Horizons (`01006F8002326000`)
 
+### Retained 3.0.3 module on iPadOS 16.1
+
+`scripts/tonton_retained_acnh.py` stages an unsigned FR framework from
+the matching retained module, original main NSO, fixups, StaticParam.pack
+and [SpeedFix bf461498](https://github.com/tmouh/acnh-60fps/tree/bf461498)
+(CC BY-NC 4.0). It checks every patched range against the original bytes.
+Use the resulting module, four timing files in `romfs-overlay` and
+`pacing.env` together. The refresh counter alone cannot establish normal
+game speed. Verify real-time motion and dialogue before using this profile
+as a default. Keep all game-derived output in the local game folder.
+
+Stage the four files under `Resources/romfs-overlay` at their original
+relative paths. In this game's `UserData/env.txt` use the settings in
+`pacing.env` plus `DM_ROMFS_OVERLAY` set to the absolute path of that
+directory in the current app data container. The compatible installer
+relocates the standard path when iOS moves the container. Verify actual
+read sizes and hashes in a temporary `DM_FSLOG` and `DM_FSLOG_HASH=1`
+run. Remove both settings before measuring performance. The older host
+logs the initial `content:` mount before attaching the overlay.
+
 Update 3.0.3 (v2228224) over the base game, with the Happy Home Paradise add-on mounted. SDK 20.5.4. Nintendo EPD's own engine (code name Park; sead / agl / gsys, NintendoWare G3d / Ui2d / Vfx2 / Atk / Font, Havok, Pia and NEX for local and online play) on NVN. Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. The stock build plays on the iPhone at 30 fps, as on the Switch.
 
 On the Mac: a new game through Tom Nook's counter (name entry on the game's own keyboard, birthday, look, hemisphere, island choice), the in-flight movie with its sound, the island's creation and the arrival (Timmy's welcome, the player at the dock under control); no red line but the ones below. 1.85 GB resident and 1.15 GB of Metal allocations at the dock.
@@ -8,6 +28,26 @@ Gamebox 60.172 on the A10X iPad running iPadOS 17.7.11 drew the airport
 counter and both characters. The name and dialogue glyphs were missing or
 corrupted before and after a confirm input. The island arrival remains
 unverified on this device.
+
+### M2, iPadOS 16.1 (60.577, 2026-12-14)
+
+An installation with the base image and no `nonpoint-v1` reported 120 FPS
+over a black frame. The log named 84 missing non-point vertex functions.
+Restoring 2,919 sources bound to byte-identical libraries brought back
+the airport counter. The text bubble was still empty. The remaining rejected
+pipelines used `976839d3ba92c8f3_b` (paired with `0f1f2c66d3f64aa1_b`)
+and `65c2ecd055b28241_b` (particles).
+
+For input stamp `6aba4fa56189`, recover into a **new** directory with
+`python3 dm/ios/tools/recover_nonpoint_sources.py --wide b-a3a5cfdab59c.img out b-a1271ad569f8/nonpoint-v1`.
+The other 816 inputs reproduced the installed binaries after the wide-load
+pass and an iOS 16.1 recompile. Only the verified sources and manifest go
+beside the base image, under `b-a3a5cfdab59c/nonpoint-v1/`. The base image stays
+unchanged. The resulting 3,735 entries restored both Chinese dialogue pages
+and the name label on the M2. A advanced to the second page. No pipeline
+rejections appeared through frame 10,919. The speculative warm-up still
+reported 546 failures, and a texture-type warning remains. The test stopped
+before entering a name or creating an island.
 
 ## 60 fps
 

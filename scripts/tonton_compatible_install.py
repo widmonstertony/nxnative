@@ -296,8 +296,9 @@ find . -type f -ipath '*/userdata/save*/*' -exec sha256sum -- {{}} + | LC_ALL=C 
 
 def relocated_shader_env(contents, title, old_container, new_container):
     # Only rewrite a game's standard resource overrides. Preserve user paths,
-    # whitespace, line endings and every setting unrelated to shader discovery.
-    for key, resource in ((b'DM_MSL_DIR', b'msl'), (b'DM_NVN_SHMAP', b'dm/shader_map.tsv')):
+    # whitespace, line endings and custom overlay search lists.
+    for key, resource in ((b'DM_MSL_DIR', b'msl'), (b'DM_NVN_SHMAP', b'dm/shader_map.tsv'),
+                          (b'DM_ROMFS_OVERLAY', b'romfs-overlay')):
         suffix = b'/Documents/Games/' + title.encode('ascii') + b'/Resources/' + resource
         old_path = old_container.encode('ascii') + suffix
         new_path = new_container.encode('ascii') + suffix
@@ -600,7 +601,7 @@ def install(signed, runtime, conf, work):
     if new_container != old_container:
         repaired_envs = repair_relocated_shader_envs(bridge, old_container, new_container)
         if repaired_envs:
-            say(f'Updated relocated shader paths for {len(repaired_envs)} existing game(s)')
+            say(f'Updated relocated resource paths for {len(repaired_envs)} existing game(s)')
     for name, digest in changed.items():
         if name.endswith(('/Info.plist', '/DmGame', '/game.manifest.json')):
             live_path = installed['bundle_path'] + '/' + name.removeprefix(prefix)

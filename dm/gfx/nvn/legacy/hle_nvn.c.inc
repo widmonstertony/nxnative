@@ -16,6 +16,7 @@
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
 #include "nvn_fstep.h"
+#include "nvn_scene_scale.h"
 #include "nvn_timestamp.h"
 #include "../../../host/front.h"
 #include "../../../host/frame_limit.h"
@@ -1785,6 +1786,7 @@ static _Atomic uint64_t g_itv2_since;   // start of the game's current run of in
 // Frame step (patch_nso.py FRAME_STEP: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0): the game no longer picks an interval. The host hands it each frame's step in whole vsyncs
 // (fstep_tick, nvn_fstep.h) and presents follow the hold k it decides with it
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
+__attribute__((weak)) int dm_scene_scale_enabled;
 __attribute__((weak)) int dm_fps_step_max;   // loader.c: undeclared stubs retain FSTEP_MAX
 __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine frame limits in game memory (Monster Hunter Rise); graphics unit tests have no host
 static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
@@ -1936,10 +1938,24 @@ static void fstep_tick(const win_t *o, int c) {
     const double v = 1e9 / 60;
     uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait; g_fs_start = g_fs_wait = 0;
     double shown = prev ? (st - prev) / v : 0, gpu = 0; prev = st;
-    for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; break; } }
+    uint64_t gpu_frame = 0;
+    for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; gpu_frame = f; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
     int kmin = 60 / c, kmax = !fstep_hold() ? kmin : kmin >= 2 ? 2 : FSTEP_MAX, k0 = g_fs.k, kmin0 = g_fs.kmin, probe0 = g_fs.probe;
     int fixed = (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED);
+    if (dm_scene_scale_enabled) {
+        static nvn_scene_scale_t scene = { .level = 2 };
+        if (o->presents <= 1) scene = (nvn_scene_scale_t){ .level = 2 };
+        if (!fixed && !dm_movie_playing() &&
+            nvn_scene_scale_tick(&scene, gpu_frame, gpu * (1000.0 / 60), shown * (1000.0 / 60),
+                                 scene.frames + 1 == NVN_SCENE_WINDOW ? dm_thermal_now() : -1, c < 60)) {
+            float scale = nvn_scene_scale_value(scene.level);
+            uint32_t bits;
+            memcpy(&bits, &scale, sizeof bits);
+            __atomic_store_n((uint32_t *)(dm_fps_state + 0x10), bits, __ATOMIC_RELAXED);
+            LOG("[nvn] scene scale %.2f at present %llu", scale, (unsigned long long)o->presents);
+        }
+    }
     uint64_t probes0 = g_fs.probes, failed0 = g_fs.failed;
     // A screen whose rate is not a multiple of 60 (144, 165 Hz) shows the link's 1/60 s ticks on their nearest refreshes (nvn_mtl.m link_range), so a frame on time can show for one
     // refresh more than its hold: a cheap 50 ms frame shows 54.5 ms at 165 Hz, which counted as late kept the hold at 20 fps for good

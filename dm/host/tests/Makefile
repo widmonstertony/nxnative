@@ -13,7 +13,7 @@ GINC = $(if $(strip $(GAME)),-I../gen/$(GAME) -I../../games/$(GAME),$(error GAME
 $(B)/t_fs $(B)/t_fs_case $(B)/t_fs_commit_list $(B)/t_fs_commit_list_tsan: ../romfs_image.h ../programs_tsv.h
 GAME_H = ../gen/$(GAME)/game_profile.h
 run: $(B)/t_input_map $(B)/t_desktop_input $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_friends $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_crash_diag $(B)/t_memstat $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_clockwait $(B)/t_pause $(B)/t_pause_stress $(B)/t_pctl $(B)/t_sf $(B)/t_audren_sv $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid $(B)/t_switch2
-run: $(B)/t_launcher_contract $(B)/t_profile_runtime
+run: $(B)/t_launcher_contract $(B)/t_profile_runtime arceus-timing
 	$(B)/t_language
 	$(B)/t_input_map
 	$(B)/t_desktop_input
@@ -763,6 +763,14 @@ $(B)/t_profile_runtime: t_profile_runtime.c ../hle_profile.c ../hle_profile.h ..
 .PHONY: profile-runtime
 profile-runtime: $(B)/t_profile_runtime
 	TMPDIR="$(abspath $(B))" $(B)/t_profile_runtime
+
+$(B)/t_arceus_timing: t_arceus_timing.c ../hle_arceus_timing.inc ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. $(GINC) -o $@ $<
+
+.PHONY: arceus-timing
+arceus-timing: $(B)/t_arceus_timing
+	@for rate in 30 60 120 invalid; do DM_FRAMEGEN=0 $< $$rate || exit 1; done
+	DM_FRAMEGEN=opticalflow $< 120
 
 run: $(B)/t_pad_map $(B)/t_pad_motion $(B)/t_controllers_mac $(B)/t_stick_deadzone
 $(B)/t_stick_deadzone: t_stick_deadzone.c ../stick_deadzone.h ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../hle_bigstack.c ../dm_input.h ../hle.h ../dm.h $(GAME_H) | $(B)

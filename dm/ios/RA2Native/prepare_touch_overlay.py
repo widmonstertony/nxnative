@@ -28,20 +28,38 @@ METHOD = """#if !TARGET_OS_TV
 - (BOOL)raHandleDirectTouch:(UITouch *)touch phase:(enum ra_touch_phase)phase
 {
     if (touch.type != UITouchTypeDirect) return NO;
-    if (!sdlwindow) return YES;
-    CGPoint point = [self touchLocation:touch shouldNormalize:NO];
+    if (!sdlwindow) {
+        [raContacts removeAllObjects];
+        raGesture = (TTGesture){0};
+        return YES;
+    }
+    if (!raContacts) raContacts = [NSMutableSet new];
+    NSValue *key = [NSValue valueWithNonretainedObject:touch];
+    if (phase == RA_BEGIN) {
+        if (!raContacts.count) {
+            ttCancel(&raGesture, RAEmitPointer, sdlwindow);
+            raBounds = self.bounds.size;
+        }
+        [raContacts addObject:key];
+    }
+    if (![raContacts containsObject:key]) return YES;
     CGSize bounds = self.bounds.size;
-    if (bounds.width > 0 && bounds.height > 0) {
+    if (phase != RA_CANCEL && CGSizeEqualToSize(raBounds, bounds) &&
+        bounds.width > 0 && bounds.height > 0 && sdlwindow->w > 0 && sdlwindow->h > 0) {
+        CGPoint point = [touch locationInView:self];
         /* Keep the gesture threshold in UIKit points. SDL maps the synthetic
          * mouse position from window units to the game's letterboxed area. */
         const float sx = sdlwindow->w / bounds.width, sy = sdlwindow->h / bounds.height;
-        if (sx > 0 && sy > 0) {
-            struct RAWindowScale scale = {sdlwindow, sx, sy};
-            ra_touch_update(&raPointer, RAEmitScaledPointer, &scale,
-                            (uintptr_t)(__bridge void *)touch, phase, point.x, point.y);
-        }
-    } else if (phase == RA_CANCEL || phase == RA_END) {
-        ra_touch_reset(&raPointer, RAEmitPointer, sdlwindow);
+        struct RAWindowScale scale = {sdlwindow, sx, sy};
+        ttFinger(&raGesture, RAEmitScaledPointer, &scale,
+                 (uintptr_t)(__bridge void *)touch, phase, point.x, point.y);
+    } else {
+        ttCancel(&raGesture, RAEmitPointer, sdlwindow);
+        raGesture.blocked = 1;
+    }
+    if (phase == RA_CANCEL || phase == RA_END) {
+        [raContacts removeObject:key];
+        if (!raContacts.count) ttCancel(&raGesture, RAEmitPointer, sdlwindow);
     }
     return YES;
 }
@@ -61,7 +79,7 @@ def make_overlay(raw):
         raise ValueError("UIKit source differs from the reviewed SDL view")
     text = raw.decode()
     text = replace_one(text, '#include "SDL_uikitwindow.h"',
-                       '#include "SDL_uikitwindow.h"\n#include "TouchPointer.h"')
+                       '#include "SDL_uikitwindow.h"\n#include "TTGesture.h"')
     scaled = """struct RAWindowScale { SDL_Window *window; float x, y; };
 static void RAEmitScaledPointer(void *context, enum ra_pointer_event event, float x, float y)
 {
@@ -71,9 +89,9 @@ static void RAEmitScaledPointer(void *context, enum ra_pointer_event event, floa
 """
     bridge = replace_one(BRIDGE, "#endif\n", scaled + "#endif\n")
     text = replace_one(text, "@implementation SDL_uikitview {",
-                       bridge + "@implementation SDL_uikitview {\n    ra_touch_pointer raPointer;")
+                       bridge + "@implementation SDL_uikitview {\n    TTGesture raGesture;\n#if !TARGET_OS_TV\n    NSMutableSet *raContacts;\n    CGSize raBounds;\n#endif")
     text = replace_one(text, "    /* Remove ourself from the old window. */",
-                       "#if !TARGET_OS_TV\n    ra_touch_reset(&raPointer, RAEmitPointer, sdlwindow);\n#endif\n"
+                       "#if !TARGET_OS_TV\n    ttCancel(&raGesture, RAEmitPointer, sdlwindow); [raContacts removeAllObjects];\n#endif\n"
                        "    /* Remove ourself from the old window. */")
     for name, phase in (("Began", "BEGIN"), ("Moved", "MOVE"), ("Ended", "END")):
         sig = f"- (void)touches{name}:(NSSet *)touches withEvent:(UIEvent *)event"

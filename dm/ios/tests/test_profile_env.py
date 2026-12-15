@@ -57,10 +57,12 @@ class ProfileEnvironmentTests(unittest.TestCase):
 
     def test_device_documents_keep_precedence_over_bundled_defaults(self):
         source = (IOS / "Sources/main.m").read_text()
-        documents = 'for (NSString *ef in @[[doc stringByAppendingPathComponent:@"env.txt"]'
-        bundle = '[[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:@"env.txt"]])'
-        self.assertLess(source.index(documents), source.index(bundle))
-        self.assertIn("if (!getenv(k.UTF8String))", source)
+        files = source.split("for (NSString *ef in @[", 1)[1].split("]) {", 1)[0]
+        documents = '[doc stringByAppendingPathComponent:@"env.txt"]'
+        bundle = '[res stringByAppendingPathComponent:@"dm/env.txt"]'
+        self.assertLess(files.index(documents), files.index(bundle))
+        self.assertIn("if (required || !getenv(k.UTF8String))", source)
+        self.assertIn("setenv(k.UTF8String, v.UTF8String, required)", source)
 
     def test_za_profile_has_only_release_defaults(self):
         values = [
@@ -76,7 +78,7 @@ class ProfileEnvironmentTests(unittest.TestCase):
                 "DM_DISPLAY_HZ=120",
                 "DM_PRESENT_HZ=120",
                 "DM_ZA_FPS_MODE=dynamic120",
-                "DM_ZA_FULLSCREEN=1",
+                "DM_ZA_FULLSCREEN=0",
                 "DM_ZA_ASPECT=auto",
                 "DM_PAD_FORCE_FULL=1",
                 "DM_PAD_KEEP_TOUCH=1",
