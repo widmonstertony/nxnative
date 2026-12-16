@@ -136,6 +136,27 @@ Not run: the owner waived the combined iPhone retest as a landing requirement on
 
 From the same Kakariko save, walk into Hyrule Field and continue towards Castle Town and the castle grounds as time permits, within four minutes per build (under ten minutes of gameplay in all). Save each run's `Documents/log.txt` before the next launch. Compare the `pipelines up to frame` counters for background lookups found, `draws that waited: pulling base not made yet`, bases compiled and submit-thread pipeline time; check for new `[RED]` lines, crashes or missing geometry. The target is to remove draw compiles caused by a concurrent lookup that finds the archived pulling base. Other first-visit stalls need separate attribution. A run that does not overlap those lookups is inconclusive; phone validation remains open regardless of the Mac measurements.
 
+### TonTon on iPhone Duo and Air (1.1.1, Metal 4)
+
+The independent iOS 26 build uses [phone defaults](tonton-phone.h) only
+for v131072 with the matching main, subsdk0 and SDK build IDs on shader
+chain `3001f6435277`. It targets 60 real frames per second with the
+existing elapsed-time step, a 0.75 render scale and spatial MetalFX in
+place of eligible game upscaling passes. Explicit settings take priority.
+An explicit dynamic-resolution setting prevents the scale override.
+
+The phone renderer includes the dirty-page and sampled-texture indexing
+changes from [upstream da4f102de](https://github.com/seedds/nxnative/commit/da4f102de6c264de059a755da08dff3e5feb36c6)
+with cleanup on return to the library. While the FPS counter is visible,
+the app samples submissions, presentations, maximum presentation gap,
+thermal state and frame generation once a second in the foreground.
+The log rotates at 128 KiB in `Library/Caches/TonTon-OOT-performance.log`.
+A blocked UI thread may leave a gap in this log.
+
+**Open.** Duo stalled entering water. The module was built for both
+phones and installed on Duo. The cause of that stall, sustained frame
+rate and in-game time under load still need on-device verification.
+
 ## Dynamic resolution
 
 - The controller (v131072; found by fingerprint, so the addresses are only for reading): the parameters are `game__gfx__DynamicResolutionParam` (`LoadThreshold`, `ReduceCounterMax`, `IncreaseCounterMax`, and a list of levels, each a `ResolutionReduceScale` and a `Priority`). Once a frame the update (`main+0x805aa0`) reads the frame's GPU time, subtracts what its cost model predicts at the current size and keeps the trend of that residual. The level function (`main+0x8065e0`) adds the residual to the model's cost at each level and returns the best level under the threshold: 0, the full 1536x864, when the current size fits. The update moves down after `ReduceCounterMax` frames that ask for it and back up after `IncreaseCounterMax`. Scripted `GPULoad` hints from event data (`main+0x31c3de0`) and `OneshotSetDynamicResolutionLoadThreshold` adjust it in cutscenes.

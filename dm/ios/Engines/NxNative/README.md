@@ -332,3 +332,17 @@ larger than the input. The frame generator needs Metal 4, display pacing,
 and snapshots of successive frames. The external-event presentation
 path skips snapshots. The two counters report submitted game frames
 and presented drawables separately. Neither control changes game time.
+
+For independent Metal 4 modules the framework builder applies
+[the phone menu change](metal4-phone-menu.patch) to a private copy of
+`DmGamepad.m`. On iPhone the existing gear starts at the top centre for
+each game, stays visible at rest and can be dragged during play. It does
+not read or overwrite the shared gear position. The existing menu still
+owns input routing, graphics settings and return to the library.
+
+The builder also stages [the Ocarina renderer patch](metal4-ocarina.patch)
+in a separate source directory for [the matching phone build](../../../games/0400486024DEC000/README.md#tonton-on-iphone-duo-and-air-111-metal-4).
+Supply the live engine described above and the matching module tables.
+Do not apply these two patches to the shared engine before running the
+builder. The classic renderer and the shader translation tools stay
+unchanged.

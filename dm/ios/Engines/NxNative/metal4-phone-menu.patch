@@ -1,0 +1,55 @@
+diff --git a/DmGamepad.m b/DmGamepad.m
+--- a/DmGamepad.m
++++ b/DmGamepad.m
+@@ -272,4 +272,7 @@
+ static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down
+ static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 2 = Tap, any other value = touch gamepad (keeps earlier 0/1 saves compatible)
++// A shared library has only one defaults domain. Do not let another title's
++// last drag move this phone's only in-game menu away from the top centre.
++static BOOL ttPhoneGear(void) { return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone; }
+ static NSString *const k_menu_position_key = @"DmMenuPosition";
+ static NSString *const k_swap_face_key = @"DmPadSwapFace";   // NSUserDefaults: YES swaps A/B and X/Y on the touch diamond
+@@ -443,9 +446,15 @@
+         _menu.layer.shadowColor = UIColor.blackColor.CGColor; _menu.layer.shadowOpacity = 0.2; _menu.layer.shadowRadius = 3; _menu.layer.shadowOffset = CGSizeMake(0, 1);
+         _menu.tintColor = k_text; _menu.accessibilityLabel = @"Menu";
++        if (ttPhoneGear()) {
++            _menu.accessibilityIdentifier = @"TonTon.GameMenu";
++            _menu.accessibilityLabel = @"\u6E38\u620F\u83DC\u5355";
++            _menu.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.65];
++            _menu.tintColor = UIColor.whiteColor;
++        }
+         const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
+         _ignoreSaved = ignoreSaved && !strcmp(ignoreSaved, "0");
+         _padScaleOverride = 0; _padOpacity = 100;
+         CGPoint savedPos = CGPointZero;
+-        if (!_ignoreSaved && parseMenuPosition([NSUserDefaults.standardUserDefaults stringForKey:k_menu_position_key], &savedPos)) {
++        if (!ttPhoneGear() && !_ignoreSaved && parseMenuPosition([NSUserDefaults.standardUserDefaults stringForKey:k_menu_position_key], &savedPos)) {
+             _menuPosition = savedPos;
+             _menuMoved = YES;
+@@ -468,5 +477,5 @@
+         [_padHint.layer addSublayer:_padHintBg];
+         [self addSubview:_padHint];
+-        const char *menuMode = getenv("DM_MENU_BUTTON");
++        const char *menuMode = ttPhoneGear() ? "dim" : getenv("DM_MENU_BUTTON");
+         if (menuMode && !strcmp(menuMode, "off")) _menuMode = DmMenuModeOff;
+         else if (menuMode && !strcmp(menuMode, "fade")) _menuMode = DmMenuModeFade;
+@@ -762,5 +771,5 @@
+ - (void)fadeMenu {   // dim to 25% in Dimmed mode; fade to 0% in Auto-hide mode (UIKit hit-testing skips alpha 0)
+     if (_menu.hidden || _menuIsOpen || _menuDragging) return;
+-    CGFloat target = _menuMode == DmMenuModeFade ? 0 : K_MENU_IDLE_ALPHA;
++    CGFloat target = ttPhoneGear() ? 0.85 : (_menuMode == DmMenuModeFade ? 0 : K_MENU_IDLE_ALPHA);
+     [UIView animateWithDuration:0.4 delay:0 options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                      animations:^{
+@@ -899,10 +908,10 @@
+         if (dist(target, self.defaultMenuCenter) <= self.geo->swapR) {
+             _menuMoved = NO;
+-            [NSUserDefaults.standardUserDefaults removeObjectForKey:k_menu_position_key];
++            if (!ttPhoneGear()) [NSUserDefaults.standardUserDefaults removeObjectForKey:k_menu_position_key];
+         } else if ([self menuPositionLeavesControlsFree:target]) {
+             _menuPosition = CGPointMake((target.x - area.origin.x) / area.size.width,
+                                         (target.y - area.origin.y) / area.size.height);
+             _menuMoved = YES;
+-            [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_menuPosition) forKey:k_menu_position_key];
++            if (!ttPhoneGear()) [NSUserDefaults.standardUserDefaults setObject:NSStringFromCGPoint(_menuPosition) forKey:k_menu_position_key];
+         }
+     }

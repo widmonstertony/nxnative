@@ -30,6 +30,7 @@ KART_MODULES = dict(main='9e244438c3d8ef1c703a6a85ef99c4f0', subsdk0='d39a7a3d44
                     sdk='90ebba182862b9ecdc21fcb87b999012')
 OOT_TITLE = '0400486024DEC000'
 OOT_CHAIN = 'b-70fa6008c58d'
+OOT_PHONE_CHAIN = 'b-3001f6435277'
 OOT_BUILD = 'v131072'
 OOT_MODULES = {
     'main': 'e0f3ccfaf50065ae4ea01eb5aeb13b1a',
@@ -262,6 +263,48 @@ def retained_front_assembly(engine, tables, reference, assembly, modules, fixups
         env=dict(env, DM_IOS_SIGNED_FRONT='1'), text=True))
 
 
+def ocarina_phone(engine, patched, title, modules, minimum, package_version):
+    """Only the tested Metal 4 phone module uses this renderer backport."""
+    if (title != OOT_TITLE or minimum != '26.0' or package_version != OOT_BUILD
+            or set(modules) != OOT_MODULES.keys() or not live_metal4(engine, 'metal4')):
+        return False
+    header = engine / 'dm/gfx/nvn/dmsh_chain.h'
+    if f'#define DMSH_CHAIN "{OOT_PHONE_CHAIN[2:]}"' not in header.read_text().splitlines():
+        return False
+    return all(f'# BUILD_ID\t{build}' in (patched / f'{mod}.fixups.tsv').read_text().splitlines()
+               for mod, build in OOT_MODULES.items())
+
+
+def apply_phone_patch(stage, name):
+    patch = REPO / 'dm/ios/Engines/NxNative' / name
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    git_env['GIT_CEILING_DIRECTORIES'] = str(stage.parent)
+    cmd = ['git', 'apply', '--whitespace=error', str(patch)]
+    subprocess.run(cmd, cwd=stage, env=git_env, check=True)
+
+
+def stage_phone_menu(source, build_dir):
+    """Use the engine's existing button, menu actions and touch hit testing."""
+    with tempfile.TemporaryDirectory(prefix='phone-pad-', dir=build_dir.resolve()) as tmp:
+        stage = Path(tmp)
+        shutil.copyfile(source, stage / source.name)
+        apply_phone_patch(stage, 'metal4-phone-menu.patch')
+        dest = build_dir / source.name
+        if 'TonTon.GameMenu' not in (stage / source.name).read_text():
+            raise ValueError('TonTon phone menu patch was not applied')
+        (stage / source.name).replace(dest)
+        return dest
+
+
+def stage_ocarina_phone(engine, stage):
+    # Keep relative includes intact and never patch another queue worker's tree.
+    shutil.copytree(engine / 'dm', stage / 'dm', symlinks=True,
+                    ignore=shutil.ignore_patterns('gen', 'build', '__pycache__', '.DS_Store'))
+    apply_phone_patch(stage, 'metal4-ocarina.patch')
+    if 'tt_take_gap_us' not in (stage / 'dm/ios/Sources/front_ios.m').read_text():
+        raise ValueError('Ocarina renderer patch was not applied')
+
+
 def build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs=2, env=None,
                     package_version='', classic_shelf=False, shader_chain=None, retained_framework=None):
     if not re.fullmatch(r'[0-9A-F]{16}', title) or not modules or len(set(modules)) != len(modules) or any(
@@ -317,6 +360,16 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
         shader_chain = expected_chain
     kart = title == KART_TITLE and reference is not None
     if not kart and shader_chain != OOT_CHAIN:
+        if ocarina_phone(engine, patched, title, modules, minimum, package_version):
+            if work.resolve().is_relative_to((engine / 'dm').resolve()):
+                raise ValueError('Keep build outputs outside dm')
+            work.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='oot-phone-', dir=work.resolve()) as tmp:
+                stage = Path(tmp)
+                stage_ocarina_phone(engine, stage)
+                return _build_framework(stage, patched, work, title, modules, minimum, name, display_version,
+                                        jobs, env, package_version, classic_shelf, shader_chain,
+                                        phone_defaults=REPO / 'dm/games' / title / 'tonton-phone.h')
         return _build_framework(engine, patched, work, title, modules, minimum, name, display_version,
                                 jobs, env, package_version, classic_shelf, shader_chain)
     if kart:
@@ -400,7 +453,7 @@ def live_metal4(engine, renderer):
 
 def _build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs, env,
                      package_version, classic_shelf, shader_chain, reference=None, fixups=None,
-                     elapsed_ocarina=False):
+                     elapsed_ocarina=False, phone_defaults=None):
     nro = patched / 'nro.tsv'
     if nro.is_file() and any(line and not line.startswith(('#', 'refused\t')) for line in nro.read_text().splitlines()):
         raise ValueError('This version of the shared loader cannot validate additional NRO modules')
@@ -447,7 +500,10 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
 
     srcdir = ios / 'Sources'
     srcs = [(p.resolve(), p.name) for p in sorted((gen / 'src').iterdir())]
-    srcs += [(p, p.name) for p in sorted(srcdir.glob('*.m')) if p.name != 'main.m']
+    for p in sorted(srcdir.glob('*.m')):
+        if p.name != 'main.m':
+            source = stage_phone_menu(p, build_dir) if live and p.name == 'DmGamepad.m' else p
+            srcs.append((source, p.name))
     srcs.append((gen / 'main/main.c', 'dm_main.c'))
     # Objective-C class registration is process-global even with RTLD_LOCAL.
     class_sources = {p for p, _ in srcs if p.suffix == '.m'}
@@ -478,6 +534,9 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
         common.append('-DDM_TONTON_MODERN_GAME')
         if live:
             common.extend(['-DDM_TONTON_LIVE_METAL4=1', '-DDM_NVN_MODERN_RENDERER=1', '-mcpu=apple-a18'])
+    if phone_defaults:
+        shutil.copyfile(phone_defaults, build_dir / 'tonton-phone.h')
+        common.append('-DDM_TONTON_PHONE_DEFAULTS=1')
     if classic_shelf:
         common.append('-DDM_CLASSIC_SHELF_LIFECYCLE=1')
     # Glue normally sees the modern header in the include path. Report the

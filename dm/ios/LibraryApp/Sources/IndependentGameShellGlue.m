@@ -12,6 +12,9 @@
 #include <sys/stat.h>
 #include "front.h"
 #include "IndependentGameHost.h"
+#ifdef DM_TONTON_PHONE_DEFAULTS
+#include "tonton-phone.h"
+#endif
 #include "dmsh_chain.h"
 #define DM_GLUE_VERSION TONTON_GAME_HOST_VERSION
 
@@ -32,6 +35,10 @@ const char *dm_glue_start_game(const char *const *argv, int argc, const void *ga
     if (!tonton_returned) return "Missing TonTon return callback";
 #endif
     if (argc != 2 || !getenv("DM_LIBRARY_GAME_ID") || strcasecmp(getenv("DM_LIBRARY_GAME_ID"), DM_INDEPENDENT_GAME_TITLE) || !game_image) return "The game's start arguments are incomplete.";
+#ifdef DM_TONTON_PHONE_DEFAULTS
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone)
+        tonton_phone_defaults();
+#endif
     front_hud_env();   // before the early loading below can make a device (main.m's order)
     dm_set_game_image_header(game_image);
     for (int i = 0; i < g_argc; i++) free(g_argv[i]);
