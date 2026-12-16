@@ -305,3 +305,30 @@ matched to the original 16.1 libraries by hash and read back on M2. Tears
 of the Kingdom also needed two shared fonts from the local library. The
 caches are still partial and carry no ready stamp; manual resume requires
 both titles to render an actual game scene correctly.
+
+## Independent Metal 4 game menu on iOS 26
+
+Use `metal4-live-graphics.patch` in an isolated engine prepared from
+`seedds/nxnative` at `4a226034aec17df6577aa6a1b7dd2e41eddb97aa` with
+the corresponding NX2Apple series, including 0041 and 0050. Check the
+patch with `git apply --check` first. Keep the renderer ABI, generated
+Metal libraries and shader tools together for each engine revision.
+An engine with a newer guest memory map or mesh ABI needs the
+corresponding renderer changes before building.
+
+Apply `metal4-library-scene.patch` in the Gamebox host project that owns
+`Gamebox/LibraryScene.m`. This adapter registers the return callback with
+each independent module and restores the library before the next launch.
+
+The iOS 26 framework builder detects the local return handler, checks
+for the renderer controls and teardown, and links the shared in-game
+menu with the shell exports for every title. The launcher must call
+`TonTonPrepareIndependentReturn` before starting the game and
+`TonTonAbandonIndependentReturn` on failure. Restore the selected
+profile, environment and working directory in the return callback.
+
+The live controls last for the current session. MetalFX needs an output
+larger than the input. The frame generator needs Metal 4, display pacing,
+and snapshots of successive frames. The external-event presentation
+path skips snapshots. The two counters report submitted game frames
+and presented drawables separately. Neither control changes game time.

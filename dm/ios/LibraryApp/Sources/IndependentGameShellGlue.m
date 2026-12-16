@@ -24,9 +24,13 @@ __attribute__((used, visibility("default"))) const int dm_glue_version = DM_GLUE
 static char **g_argv __attribute__((section("__DATA,__dm_keep")));
 static int g_argc __attribute__((section("__DATA,__dm_keep")));
 static int g_boot_ok;
+static void (*tonton_returned)(void *);
 
 __attribute__((used, visibility("default")))
 const char *dm_glue_start_game(const char *const *argv, int argc, const void *game_image) {
+#ifdef DM_TONTON_LIVE_METAL4
+    if (!tonton_returned) return "Missing TonTon return callback";
+#endif
     if (argc != 2 || !getenv("DM_LIBRARY_GAME_ID") || strcasecmp(getenv("DM_LIBRARY_GAME_ID"), DM_INDEPENDENT_GAME_TITLE) || !game_image) return "The game's start arguments are incomplete.";
     front_hud_env();   // before the early loading below can make a device (main.m's order)
     dm_set_game_image_header(game_image);
@@ -86,7 +90,6 @@ bool dm_show_launcher(void *view_controller, void (*done)(void)) { (void)view_co
 // Compile this file only with NX2Apple's complete dm_host_teardown_for_shell.
 __attribute__((used,visibility("default"))) const int dm_glue_shell_lifecycle = 1;
 __attribute__((used,visibility("default"))) const char *dm_glue_shader_chain(void) { return "b-" DMSH_CHAIN; }
-static void (*tonton_returned)(void *);
 static void *tonton_return_context;
 __attribute__((used,visibility("default")))
 void dm_glue_set_return(void (*returned)(void *), void *context) {
@@ -103,6 +106,12 @@ UIViewController *TonTonInGameCatalogController(dispatch_block_t returned) {
 void dm_prewarm_upload_schedule(void) {}
 bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
 void *dm_quit_menu(void);
+#ifdef DM_TONTON_LIVE_METAL4
+#include "hle.h"
+int mtl_get_framegen(void);
+int mtl_get_present_upscale(void);
+#include "IndependentGameMenu.inc"
+#else
 void *dm_game_menu(void) {
     UIDeferredMenuElement *deferred = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
         NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
@@ -139,4 +148,5 @@ void *dm_game_menu(void) {
     }];
     return (__bridge_retained void *)[UIMenu menuWithTitle:@"" children:@[deferred]];
 }
+#endif
 __attribute__((used,visibility("default"))) const unsigned char dm_game_image_marker = 1;

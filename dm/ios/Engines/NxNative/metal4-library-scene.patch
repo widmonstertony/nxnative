@@ -1,0 +1,36 @@
+diff --git a/Gamebox/LibraryScene.m b/Gamebox/LibraryScene.m
+--- a/Gamebox/LibraryScene.m
++++ b/Gamebox/LibraryScene.m
+@@ -4,2 +4,3 @@
+ #import "LibraryFramework.h"
++#include "IndependentGameLifecycle.h"
+ #import "LibraryAvailability.h"
+@@ -44,3 +45,19 @@
+     if(!TonTonNonemptyFile(rom)){[self notice:@"游戏资源不完整。"];return;}
++    NSDictionary *environment=TonTonGameEnvironment();
++    NSString *cwd=fm.currentDirectoryPath;
+     if(!dm_profile_select(title.UTF8String))return;
++    const dm_game_profile *selected=dm_profile_current();
++    __weak typeof(self) weakOwner=self;
++    void (^restore)(void)=^{
++        LibrarySceneDelegate *owner=weakOwner;
++        if(owner)owner->active=(TonTonGameHost){0};
++        dm_profile_release_selection(selected);
++        TonTonRestoreGameEnvironment(environment);
++        [fm changeCurrentDirectoryPath:cwd];
++    };
++    if(!TonTonPrepareIndependentReturn(host,image,self.window,restore)){
++        restore();
++        [self notice:@"无法准备返回游戏匣，请稍后重试。"];
++        return;
++    }
+     NSDictionary *paths=@{@"DM_LIBRARY_GAME_ID":title.uppercaseString,@"DM_ROMFS":rom,
+@@ -52,2 +69,3 @@
+     TonTonApplyGlobalSettings(title);
++    if(host.setReturn)setenv("DM_HOME_QUIT_TEXT","继续按住以退出\n退出当前游戏？\n将返回 TonTon 游戏匣，未保存的进度会丢失。\n退出游戏\n取消",1);
+     if(host.setCatalog)host.setCatalog(showCatalog);
+@@ -55,3 +73,3 @@
+     const char *err=chdir(user.fileSystemRepresentation) ? "User directory unavailable" : host.start(args,2,image);
+-    if(err){dm_profile_release_selection(dm_profile_current());[self notice:@(err)];return;}
++    if(err){TonTonAbandonIndependentReturn();restore();[self notice:@(err)];return;}
+     active=host;

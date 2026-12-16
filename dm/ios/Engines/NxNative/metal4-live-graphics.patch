@@ -1,0 +1,242 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -34405,9 +34405,26 @@
+ typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out; uint64_t made_at, in_place_n, direct_n; int made; NSUInteger refused[6]; } fx_state;
+ static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
+ static id<MTL4Compiler> g_fx_comp;
+-static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
++static _Atomic int g_fx_mode = -1;
++static _Atomic int tt_fg_request = -1, tt_fx_request = -1;
++static _Atomic uint64_t tt_shown, tt_game;
++void tt_frame_counts(uint64_t *game, uint64_t *shown) {
++    *game = atomic_load(&tt_game);
++    *shown = atomic_load(&tt_shown);
++}
++int tt_fx_supported(void) { return g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]; }
++static _Atomic int tt_external_present;
++int tt_fg_supported(void) { return !atomic_load(&tt_external_present) && g_q4 && g_dm_present_link != 0; }
++int mtl_get_present_upscale(void) {
++    int request = atomic_load(&tt_fx_request);
++    return request < 0 ? atomic_load(&g_fx_mode) > 0 : request;
++}
++void mtl_set_present_upscale(int on) { atomic_store(&tt_fx_request, !!on && tt_fx_supported()); }
++   // 1 = metalfx, 0 = off
+ static int fg_on(void); static double fg_fixed_scale(void);
+ static int fx_mode(void) {
++    int request = atomic_load(&tt_fx_request);
++    if (request >= 0) return request;
+     if (g_fx_mode >= 0) return g_fx_mode;
+     const char *e = getenv("DM_PRESENT_UPSCALE"); int v = 0;
+     if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
+@@ -35175,8 +35192,11 @@
+     (void)period; [dr present];
+ #else
+     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
+-    if (!g_fg_owing) [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
++    const int tt_owed = g_fg_owing;
++    [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
+         CFTimeInterval tt = d.presentedTime;
++        if (tt > 0) atomic_fetch_add(&tt_shown, 1);
++        if (tt_owed) return;
+         nvn_present_history_put(&g_present_history, pn, tt > 0 ? tt : NVN_PRESENT_UNTIMED);
+         pres_seen(pn, tt);
+     }];
+@@ -36101,6 +36121,7 @@
+ uint64_t mtl_present_ext(uint64_t serial, double period, void *ev, uint64_t ev_val, const int crop[4], int origin_ll) {
+     unsigned flags = (mtl_hdr_vi_answer() ? PRESENT_VI_HDR : 0) | (origin_ll ? PRESENT_ORIGIN_LL : 0);
+     tex_t t; memset(&t, 0, sizeof t); t.magic = MAGIC('T', 'E', 'X', 0); t.serial = serial;
++    if (ev_val) atomic_store(&tt_external_present, 1);
+     if (ev && !g_ext_ev) g_ext_ev = (__bridge id<MTLSharedEvent>)ev;
+     return present_enqueue(&t, period, crop, ev ? ev_val : 0, flags, NULL);
+ }
+@@ -36136,15 +36157,31 @@
+     for (int i = 0; i < g_snap_n; i++) if (atomic_load(&g_snap[i].ev) == snap_v) atomic_store(&g_snap[i].pq, ticket);
+ }
+ #include "nvn_fg.inc"
++int mtl_get_framegen(void) {
++    int request = atomic_load(&tt_fg_request);
++    return request < 0 ? atomic_load(&g_fg_mode) > 0 : request;
++}
++void mtl_set_framegen(int on) { atomic_store(&tt_fg_request, !!on && tt_fg_supported()); }
++// The UI only publishes intent. Only the enqueue thread can change snapshot history.
++static void tt_apply_fg(void) {
++    int request = atomic_load(&tt_fg_request);
++    if (request < 0 || request == fg_on()) return;
++    g_fg_warm = 0;
++    g_fg_seq += SNAP_MAX + 1;
++    atomic_store(&g_fg_mode,request);
++    MLOG("frame generation: live request %d at a present boundary",request);
++}
+ int mtl_snap_on(void) {
+-    static int v = -1; if (v >= 0) return v;
++    static _Atomic int v = -1;
++    if (v >= 0) return v || fg_on();
+     const char *e = getenv("DM_PRESENT_SNAP");
+     int n = e ? atoi(e) : dm_prof()->present_snap ? 2 : 0;   // the profile's present_snap (a ring of 2)
+-    if (fg_on() && n < 3) { MLOG("frame generation: present snapshots on with a ring of 3 (DM_PRESENT_SNAP=%d)", n); n = 3; }
+-    v = n > 0; g_snap_n = n < 2 ? 2 : n > SNAP_MAX ? SNAP_MAX : n;
++    // Reserve a stable ring index range, without allocating textures while off.
++    g_snap_n = n < 3 ? 3 : n > SNAP_MAX ? SNAP_MAX : n;
++    v = n > 0;
+     if (v) MLOG("present snapshots (DM_PRESENT_SNAP=%d): each present is copied into a ring of %d host textures, so the screen never samples the game's texture", n, g_snap_n);
+     else MLOG("present snapshots off (%s): the screen shows the game's own texture", e ? "DM_PRESENT_SNAP" : "game profile present_snap");   // Frame buffering off: the log says so too
+-    return v;
++    return v || fg_on();
+ }
+ static void snap_commit_wait(uint64_t v) { if (v) rec_note_wait(&g_snap_cmt, v); }
+ static void snap_drain(int strict) {
+@@ -36356,6 +36393,7 @@
+         else if (st == 2 && now - t0 >= at + dur) { st = 3; atomic_store(&g_test_link_hold, 0); mtl_link_pause(0); MLOG("DM_TEST_LINK_STALL: resuming the display link (frame %llu)", (unsigned long long)atomic_load(&g_cur_frame)); }
+     }
+     if (ws_on()) { static uint64_t f0; uint64_t f = atomic_load(&g_cur_frame); if (!f0) f0 = f; else if (f >= f0 + 300) { ws_report(f, f - f0); f0 = f; } }
++    tt_apply_fg();
+     tex_t snap; uint64_t ss = 0; int slot = 0, whole = 0;
+     if (!ev_val && mtl_snap_on()) {
+         slot = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n); g_fg_seq++;
+@@ -36379,6 +36417,7 @@
+     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
+     if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); }
+     uint64_t tk = ++g_pq_in;
++    atomic_fetch_add(&tt_game, 1);
+     g_pres_tin[tk % PRING] = it->t_in;
+     g_pres_frm[tk % PRING] = it->frame;
+     if (ss) { g_snap[slot].ticket = tk + (fg_on() ? 1 : 0); atomic_fetch_add(&g_snap_next, 1); if (copy) *copy = g_snap[slot].ev; }
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+--- a/dm/gfx/nvn/nvn_fg.inc
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -8,10 +8,10 @@
+ //
+ // Included by nvn_mtl.m right after g_snap[] declarations and before snap_take.
+
+-static int g_fg_mode = -1;
++static _Atomic int g_fg_mode = -1;
+ static int fg_on(void) {
+     if (g_fg_mode >= 0) return g_fg_mode;
+-    const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
++    const char *e = getenv("DM_FRAMEGEN"); int v = e && (atoi(e) > 0 || !strcmp(e, "opticalflow"));
+     int sup = g_q4 != nil;
+     [[NSUserDefaults standardUserDefaults] setBool:!sup forKey:@"dm.framegen.unsupported"];
+     if (v && !sup) {
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -499,6 +499,9 @@
+     g_ep = nil; g_arch_q = nil; g_arch_pending = nil;
+     res_remove(g_fx_present.in); res_remove(g_fx_present.out);
+     g_fx_present = (fx_state){0};
++    tt_fg_request = tt_fx_request = -1;
++    tt_external_present = 0;
++    tt_shown = tt_game = 0;
+     g_fx_mode = -1;
+     for (int i = 0; i < UP_MFX_SCALERS; i++) {
+         res_remove(g_up_mfx[i].in);
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -1,3 +1,9 @@
++// The independent Objective-C menu has no GameMenuCheats.swift panel.
++#ifdef DM_TONTON_MODERN_GAME
++#define TT_SCANNER_CLOSE() ((void)0)
++#else
++#define TT_SCANNER_CLOSE() dm_cheat_scanner_teardown()
++#endif
+ // iOS front end (the iOS implementation of front.h): a Metal view of the picture's shape (16:9, or what the game presents: front_picture_shape) + a full-screen virtual gamepad layer (DmGamepad.m). Where they go is DmLayout.h's: in landscape the picture
+ // is centered (black bars) and the controls are drawn over it; in portrait, or on an iPhone Duo half folded, the picture sits above the controls. With a TV connected the Metal view
+ // is on the TV and the phone shows the pad (DmTVSceneDelegate).
+@@ -35,6 +41,7 @@
+ void dm_gamepad_pads_read(void);
+ void dm_host_teardown_for_shell(void);             // hle_lifecycle.c
+ typedef void (*dm_shell_return_fn)(void);
++extern dm_shell_return_fn dm_tonton_shell_return_handler(void);
+ static void quit_close(void);
+ #import "DmLayout.h"
+ #import "DmGameMenu.h"
+@@ -320,7 +327,7 @@
+     if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
+         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
+         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
+-        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
++        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 154, 22);
+     }
+ }
+ - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
+@@ -346,10 +353,10 @@
+ - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
+ - (void)viewDidDisappear:(BOOL)animated {
+     [super viewDidDisappear:animated];
+-    if (!self.view.window) dm_cheat_scanner_teardown();
++    if (!self.view.window) TT_SCANNER_CLOSE();
+ }
+ - (void)dealloc {
+-    dm_cheat_scanner_teardown();
++    TT_SCANNER_CLOSE();
+     dm_amiibo_picker_teardown();
+ }
+ @end
+@@ -438,6 +445,9 @@
+ // The settings the in-game menu offers (GameMenu.swift, from the gamepad's menu button), each taking effect while the game runs; the launcher's other settings need the next start.
+ // value NULL: only whether env is one of them; otherwise apply it (GameMenu.swift has saved it and put it in the environment). Console mode changes as on a Switch put in or taken out of its
+ // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
++int tt_fx_supported(void), tt_fg_supported(void), mtl_get_framegen(void);
++void mtl_set_present_upscale(int), mtl_set_framegen(int);
++void tt_frame_counts(uint64_t *, uint64_t *);
+ bool dm_setting_live(const char *env, const char *value) {
+     if (!env || !g_root.game) return false;
+     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
+@@ -464,6 +474,16 @@
+         return true;
+     }
+     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
++    if (!strcmp(env,"DM_PRESENT_UPSCALE")) {
++        if (!tt_fx_supported()) return false;
++        if (value) mtl_set_present_upscale(!strcmp(value,"metalfx") || atoi(value)>0);
++        return true;
++    }
++    if (!strcmp(env,"DM_FRAMEGEN")) {
++        if (!tt_fg_supported()) return false;
++        if (value) mtl_set_framegen(!strcmp(value,"opticalflow") || atoi(value)>0);
++        return true;
++    }
+     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
+     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
+     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
+@@ -535,11 +555,14 @@
+     l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
+     l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO;
+     l.text = @"-- fps";
+-    __block uint64_t n0 = mtl_present_count(); __block double t0 = CACurrentMediaTime();
++    __block uint64_t n0, shown0; tt_frame_counts(&n0,&shown0); __block double t0 = CACurrentMediaTime();
+     [g_fps_timer invalidate];
+     g_fps_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+-        (void)t; uint64_t n = mtl_present_count(); double now = CACurrentMediaTime();
+-        if (now - t0 < 1.5) l.text = [NSString stringWithFormat:@"%.0f fps", (n - n0) / (now - t0)];   // a longer span is the time in the background: no reading
++        (void)t; uint64_t n, shown; tt_frame_counts(&n,&shown); double now = CACurrentMediaTime();
++        double dt=now-t0;
++        if (dt>0 && dt<1.5 && n>=n0 && shown>=shown0)
++            l.text = mtl_get_framegen() ? [NSString stringWithFormat:@"游戏 %.0f · 显示 %.0f", (n-n0)/dt,(shown-shown0)/dt] : [NSString stringWithFormat:@"%.0f fps",(shown-shown0)/dt];
++        shown0=shown;   // a longer span is the time in the background: no reading
+         n0 = n; t0 = now;
+     }];
+     LOG("front end: frame-rate counter on");
+@@ -1254,9 +1277,9 @@
+
+ static void quit_now(void) {
+     if (atomic_exchange(&g_quitting, 1)) return;
+-    dm_cheat_scanner_teardown();
++    TT_SCANNER_CLOSE();
+     dm_amiibo_picker_teardown();
+-    dm_shell_return_fn shell_return = (dm_shell_return_fn)dlsym(RTLD_DEFAULT, "dm_shell_return_to_library");
++    dm_shell_return_fn shell_return = dm_tonton_shell_return_handler();
+     LOG("front end: quit from the quit prompt, %s", shell_return ? "returning to the shell library" : "the app closes (one game per process)");
+     g_hq_view.userInteractionEnabled = NO;
+     [CATransaction begin]; [CATransaction setAnimationDuration:0.2]; g_hq_view.actions.opacity = 0.4; [CATransaction commit];
+@@ -1301,7 +1324,7 @@
+         if (was == HQ_SETTLE) dm_gamepad_pads_read();   // the game reads the controllers again, as they are now
+         break;
+     case HQ_QUIT:
+-        dm_cheat_scanner_teardown();
++        TT_SCANNER_CLOSE();
+         quit_now();
+         break;
+     }

@@ -376,6 +376,28 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
                                 elapsed_ocarina)
 
 
+def live_metal4(engine, renderer):
+    """The linked engine, never the title ID, selects the independent shell ABI."""
+    if renderer != 'metal4':
+        return False
+    front = engine / 'dm/ios/Sources/front_ios.m'
+    if not front.is_file() or 'dm_tonton_shell_return_handler();' not in front.read_text():
+        return False
+    checks = {
+        'dm/host/hle_lifecycle.c': ('void dm_host_teardown_for_shell(void) {',),
+        'dm/gfx/nvn/nvn_mtl.m': ('void mtl_set_framegen(', 'void mtl_set_present_upscale(',
+                                'tt_apply_fg();', 'void tt_frame_counts('),
+        'dm/gfx/nvn/nvn_teardown.inc': ('tt_fg_request', 'tt_fx_request'),
+        'dm/ios/Sources/front_ios.m': ('dm_host_teardown_for_shell();', 'tt_fg_supported()', 'tt_fx_supported()'),
+    }
+    for rel, markers in checks.items():
+        source = engine / rel
+        text = source.read_text() if source.is_file() else ''
+        if not all(marker in text for marker in markers):
+            raise ValueError(f'Incomplete TonTon Metal 4 engine in {rel}')
+    return True
+
+
 def _build_framework(engine, patched, work, title, modules, minimum, name, display_version, jobs, env,
                      package_version, classic_shelf, shader_chain, reference=None, fixups=None,
                      elapsed_ocarina=False):
@@ -385,7 +407,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     renderer = 'metal4' if minimum == '26.0' else 'legacy'
     if classic_shelf and renderer != 'legacy':
         raise ValueError('Classic shelf lifecycle requires the legacy renderer')
-    exports = (*EXPORTS, *SHELF_EXPORTS) if classic_shelf else EXPORTS
+    live = live_metal4(engine, renderer)
+    exports = (*EXPORTS, *SHELF_EXPORTS) if classic_shelf or live else EXPORTS
     env = dict(env or os.environ, GAME=title, DM_IOS_RENDERER=renderer, DM_IOS_DEPLOYMENT_TARGET=minimum)
     ios = engine / 'dm/ios'
     host = engine / 'dm/host'
@@ -437,8 +460,12 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     classes = {c for p in class_sources for c in
                re.findall(r'^\s*@interface\s+(\w+)\s*:', p.read_text(), re.M)}
     glue = build_dir / 'IndependentGameGlue.m'
-    glue.write_text((abi / glue.name).read_text() +
-                    '\nDM_EXPORT const unsigned char dm_game_image_marker = 1;\n')
+    if live:
+        # This glue already defines the image marker and requires real teardown.
+        glue.write_text((abi / 'IndependentGameShellGlue.m').read_text())
+    else:
+        glue.write_text((abi / glue.name).read_text() +
+                        '\nDM_EXPORT const unsigned char dm_game_image_marker = 1;\n')
     srcs.append((glue, glue.name))
     cc = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', f'arm64-apple-ios{minimum}']
     cpu_flags = [] if renderer == 'metal4' else ['-mcpu=apple-a10']
@@ -449,6 +476,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
               f'-DDM_INDEPENDENT_GAME_TITLE="{title}"']
     if renderer == 'metal4':
         common.append('-DDM_TONTON_MODERN_GAME')
+        if live:
+            common.extend(['-DDM_TONTON_LIVE_METAL4=1', '-DDM_NVN_MODERN_RENDERER=1', '-mcpu=apple-a18'])
     if classic_shelf:
         common.append('-DDM_CLASSIC_SHELF_LIFECYCLE=1')
     # Glue normally sees the modern header in the include path. Report the
