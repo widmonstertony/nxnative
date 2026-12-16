@@ -283,3 +283,12 @@ rotated the camera and a left-side drag moved the player. The centered
 gear opened both the main menu and the touch controls. No manual save or
 cloud upload test was performed. Render-target creation and visibility
 query warnings remain open. This check covers one village scene.
+
+On 60.594 with the per-game Docked setting and spatial MetalFX, the
+effective picture in Jubilife Village was 1920 × 1080 before scaling
+to 2732 × 1536. Movement and camera turns over frames 1,501–6,000
+averaged 29.90 displayed fps with eight gaps over 50 ms (maximum
+104.23 ms). First visits incurred texture uploads and synchronous
+pipeline creation. On the repeated route, frames 3,601–5,100 averaged
+29.98 displayed fps with a maximum gap of 37.52 ms and 18.00 ms
+of GPU time at the 99th percentile. Thermal state stayed at zero.

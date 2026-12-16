@@ -17,4 +17,14 @@ Both audio outputs logged underruns in their first 2,000 callbacks. A 15-second 
 
 ## Open
 
-- The base build alone, later scenes, and other languages were outside the Mac smoke test. The packaged Mac app and iOS build and device validation were skipped for this port.
+- The base build alone, later scenes, and other languages were outside the Mac smoke test. The original Mac smoke test did not cover the packaged Mac app or iOS. The M2 results below cover the Chinese prologue.
+
+## M2 iPad on 16.1
+
+TonTon 60.594 advanced the Chinese prologue through the illustrated
+sequence with 27 confirm presses in each mode. For the moving artwork,
+Docked at 1920 × 1080 averaged 58.57 fps over 1,500 frames with
+19.63 ms GPU time at the 99th percentile. Handheld at 1280 × 720
+averaged 115.91 fps over 1,800 frames with 9.41 ms GPU time at the
+99th percentile. Static pages reached 120 fps in both modes. Handheld
+was restored to preserve the motion cadence.

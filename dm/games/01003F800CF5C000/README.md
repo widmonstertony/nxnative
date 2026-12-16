@@ -78,6 +78,18 @@ Peak submission CPU time fell to 13.49 ms. Movement and an eight-hit
 combo worked. Frames 3,380 through 4,279 averaged 30 fps and the longest
 frame in that interval took 34.54 ms.
 
+On the M2 running iPadOS 16.1 and TonTon 60.594, the regional build
+(`010020100CF62000`) kept the effective picture at 1600 × 900 in the
+same offline battle with the per-game Docked setting. With only
+`DM_OPMODE=1` in env.txt, the library applied its global Handheld
+setting and the picture settled at 1120 × 630. Check the last
+window crop after entering the match. Frames 4,701–8,100 averaged
+29.95 displayed fps with four gaps above 50 ms (maximum 133.41 ms).
+The first effects built pipelines and libraries on the submission
+thread. Frames 6,001–8,100 averaged 30.00 fps with a longest gap of
+41.69 ms, matching the earlier handheld sample. No frames were discarded
+in either interval. The download warning still appeared.
+
 ## Frame rate
 
 Storm 4 runs unpatched at its stock 30 fps (30.0 fps, 33.26 ms median in a 300-frame 1600 × 900 VS Battle sample on an Apple M4 Pro with macOS 27.2.1). The game already asks NVN to present on every refresh, while its display thread waits for two vertical blanks derived from the 30 fps content rate (`60 / 30`).

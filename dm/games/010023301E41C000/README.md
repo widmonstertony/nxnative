@@ -33,6 +33,13 @@ Chinese disclaimer and rendered the prologue narration and the first
 character scene. The log recorded 38 confirm presses, and the scene
 advanced beyond 7,440 presents. Later chapters remain untested.
 
+On M2 with TonTon 60.594 the per-game Docked setting raised the
+effective output from 1280 × 720 to 1920 × 1080 before spatial MetalFX.
+The prologue advanced through 38 confirm presses into the character
+scene. Display timestamps for tickets 1,800–5,520 gave 59.76 fps.
+The GL renderer samples every 120 presents, so individual frame
+intervals were unavailable.
+
 On the A10X iPad running iPadOS 17.7.11, Gamebox 60.172 reached a
 null call at guest `main+0x3ee158`. The guest's relocation identifies
 `g_nngllClearTexImage`. The classic OpenGL export table lacked the entry.

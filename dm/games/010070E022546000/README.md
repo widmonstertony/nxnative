@@ -30,3 +30,10 @@ iPadOS 17.7.11 device opened an empty Entrance slot, accepted Start,
 and displayed the Chinese prologue at 60 fps. A subsequent A input
 advanced to the next scene. The ROMFS and existing save fingerprints
 matched before and after installation.
+
+## M2 iPad on 16.1
+
+On TonTon 60.594, Docked raised the effective output from 1280 × 720 to
+1920 × 1080. Start reached the Chinese prologue. Sixteen confirm presses
+advanced the moon scene to the next passage. GL display timestamps for
+tickets 3,120–5,160 averaged 59.97 fps, sampled every 120 presents.

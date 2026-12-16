@@ -88,6 +88,18 @@ player position and facing. No display drops were reported in these
 windows and game time tracked active time. The load window averaged
 34.4 fps. This sample does not establish sustained performance in battle.
 
+On 60.594, Docked with spatial MetalFX produced 1920 × 1080 near
+Wild Zone 1. At thermal state 2, even frames 7,940–8,839 without new
+pipelines averaged 46.77 fps with 20.18 ms median GPU time. Frame
+4,641 took 2,415 ms including 2,391 ms in pipeline creation. Handheld
+with MetalFX at 1280 × 720 reached 56.04 fps over frames 6,001–9,600
+at the same thermal state, also without new pipelines. Its earlier
+frame 3,152 took 3,356 ms including 3,338 ms of pipeline creation.
+Cloud sync brought in a newer save on the second launch. The two
+samples cover the same district with different positions and parties.
+Keep the handheld setting for frame rate. Sustained 60 fps remains
+open under thermal load.
+
 The iOS legacy runtime lowers the transparent-material pass's unsigned
 fragment atomic max on an R32Uint 2D array (shader `2bd5037003980716`) to
 a buffer shadow on M2. The shader bounds the slice and coordinates, and the
