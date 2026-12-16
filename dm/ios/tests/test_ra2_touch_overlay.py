@@ -18,6 +18,23 @@ spec.loader.exec_module(overlay)
 
 
 class TouchOverlay(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('clang'), 'needs clang')
+    def test_phone_navigation(self):
+        with tempfile.TemporaryDirectory() as d:
+            binary = Path(d) / 'phone'
+            subprocess.run(['clang', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', RA,
+                            Path(__file__).with_name('ra2_phone_test.c'), '-lm', '-o', binary], check=True)
+            subprocess.run([binary], check=True)
+
+    @unittest.skipUnless(shutil.which('xcrun'), 'needs macOS Foundation')
+    def test_existing_workspace(self):
+        with tempfile.TemporaryDirectory() as d:
+            binary = Path(d) / 'workspace'
+            subprocess.run(['xcrun', '--sdk', 'macosx', 'clang', '-fobjc-arc', '-Wall',
+                            '-Wextra', '-Werror', '-I', RA, '-framework', 'Foundation',
+                            Path(__file__).with_name('ra2_workspace_test.m'), '-o', binary], check=True)
+            subprocess.run([binary, d], check=True)
+
     def test_source_guard(self):
         with self.assertRaisesRegex(ValueError, 'reviewed SDL view'):
             overlay.make_overlay(b'unreviewed')

@@ -23,6 +23,14 @@ static UIImage *TTLibraryPreferredArtwork(NSString *titleID, BOOL hero) {
     }
     UIImage *banner = TTLibraryArtworkInDirectory(art, @"hero") ?: TTLibraryArtworkInDirectory(art, @"banner") ?:
                       TTLibraryArtworkInDirectory(framework, @"banner");
+    NSString *key = titleID.lowercaseString;
+    if (!banner && ([key isEqual:@"redalert2"] || [key isEqual:@"yurisrevenge"])) {
+        NSString *root = NSBundle.mainBundle.resourcePath;
+        NSString *inside = [root stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"GameResources/%@/Resources", key]];
+        banner = TTLibraryArtworkInDirectory(inside, @"banner") ?:
+                 TTLibraryArtworkInDirectory(inside, @"icon") ?: TTLibraryArtworkInDirectory(root, key);
+    }
     if (banner || hero) return banner;
 
     // A cartridge can ship its own icon without any desktop-synced artwork.

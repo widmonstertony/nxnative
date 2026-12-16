@@ -2,6 +2,9 @@
 #include "game_profile_runtime.h"
 #include "dmsh_chain.h"
 #import "IndependentGameHost.h"
+#ifdef DM_RA2_NATIVE
+#import "../../Engines/TonTonRedAlert.h"
+#endif
 #ifdef DM_WEB_RUNTIME
 #import "../../Engines/TonTonWebRuntime.h"
 #endif
@@ -22,6 +25,10 @@ static BOOL TonTonDirectory(NSString *path) {
 }
 static NSDictionary *TonTonGameReadiness(NSString *titleID, NSString *gamesRoot, NSString *bundledRoot) {
     NSString *title = titleID.lowercaseString;
+#ifdef DM_RA2_NATIVE
+    if (TonTonRedAlertTitle(title))
+        return TonTonRedAlertReadiness(title, NSBundle.mainBundle.privateFrameworksPath);
+#endif
     NSString *frameworkManifest = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:
         [NSString stringWithFormat:@"DmGame%@.framework/game.manifest.json", title.uppercaseString]];
     NSData *manifestData = frameworkManifest ? [NSData dataWithContentsOfFile:frameworkManifest] : nil;

@@ -923,6 +923,20 @@ UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
     if(![self.installed containsObject:b]){[self showNotice:@"\u5361\u5E26\u5C1A\u672A\u5C31\u7EEA" detail:@"\u8FD9\u6B3E\u6E38\u620F\u7684\u7A0B\u5E8F\u6216\u8D44\u6E90\u5C1A\u672A\u5B8C\u6210\u6574\u5408\u3002"];return;}
 #endif
 #ifdef DM_LIBRARY_HOST
+#ifdef DM_RA2_NATIVE
+    NSString *edition = [g[@"id"] lowercaseString];
+    if (TonTonRedAlertTitle(edition)) {
+        UIWindow *window = self.view.window;
+        if (!window.windowScene || TonTonRedAlertIsActive()) return;
+        UIViewController *shelf = window.rootViewController;
+        __weak UIWindow *host = window;
+        UIViewController *game = TonTonRedAlertController(edition, ^{
+            host.rootViewController = shelf;
+        });
+        if (game) window.rootViewController = game;
+        return;
+    }
+#endif
     if(self.startGame){TTWatchGameControls(self,g[@"id"]);self.startGame(g[@"id"]);}
 #else
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{if(!NXOpenInstalledGame(b))dispatch_async(dispatch_get_main_queue(),^{UIAlertController *a=[UIAlertController alertControllerWithTitle:@"\u542F\u52A8\u5931\u8D25" message:@"\u8BF7\u4FDD\u6301 MCP \u670D\u52A1\u8FD0\u884C\u540E\u5237\u65B0\uFF0C\u518D\u8BD5\u4E00\u6B21\u3002" preferredStyle:UIAlertControllerStyleAlert];[a addAction:[UIAlertAction actionWithTitle:@"\u597D" style:UIAlertActionStyleCancel handler:nil]];[self presentViewController:a animated:YES completion:nil];});});

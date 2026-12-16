@@ -101,6 +101,7 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
 @property(nonatomic,copy)NSString *titleID;
 @property(nonatomic,copy)void (^finished)(void);
 @property(nonatomic,strong)UILabel *status;
+@property(nonatomic,strong)UIActivityIndicatorView *spinner;
 @property(nonatomic,strong)UIButton *back;
 @property(nonatomic)BOOL started;
 @property(nonatomic)BOOL cancelled;
@@ -109,7 +110,7 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
 - (void)viewDidLoad {
     [super viewDidLoad];self.view.backgroundColor=UIColor.blackColor;
     UIActivityIndicatorView *spinner=[[UIActivityIndicatorView alloc]initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
-    [spinner startAnimating];spinner.color=UIColor.whiteColor;
+    self.spinner=spinner;[spinner startAnimating];spinner.color=UIColor.whiteColor;
     self.status=[UILabel new];self.status.textColor=UIColor.whiteColor;self.status.numberOfLines=0;self.status.textAlignment=NSTextAlignmentCenter;
     self.status.text=@"\u6b63\u5728\u6821\u9a8c\u5e76\u51c6\u5907\u539f\u751f\u6e38\u620f\u8d44\u6e90\uff0c\u8bf7\u4fdd\u6301\u5e94\u7528\u6253\u5f00\u3002";
     self.back=[UIButton buttonWithType:UIButtonTypeSystem];[self.back setTitle:@"\u8fd4\u56de\u6e38\u620f\u5323" forState:UIControlStateNormal];
@@ -122,6 +123,7 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
 }
 - (void)goBack { self.cancelled=YES;if(self.finished)self.finished(); }
 - (void)fail:(NSString *)detail {
+    [self.spinner stopAnimating];
     NSLog(@"[RED] native Red Alert %@: %@",self.titleID,detail);
     self.status.text=[@"\u542f\u52a8\u672a\u5b8c\u6210\uff1a" stringByAppendingString:detail?:@"Unknown native entry error"];
     self.back.enabled=YES;
@@ -207,6 +209,14 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
             dispatch_async(dispatch_get_main_queue(),^{
                 if(self.cancelled)return;
                 if(!ready){[self fail:failure];return;}
+                // New SDL hosts must render in the scene that launched the game.
+                // Older frameworks own their window and have no binding API.
+                void (*bindHost)(void *)=dlsym(engineHandle,"TTBindHostWindow");
+                UIWindow *parent=self.view.window;
+                if(!parent.windowScene){[self fail:@"未能连接游戏匣当前窗口"];return;}
+                if(bindHost)bindHost((__bridge void *)parent);
+                [self.spinner stopAnimating];
+                self.status.text=@"资源校验通过，正在打开游戏画面…";
                 self.back.enabled=NO;nativeActive=YES;
                 setenv("SDL_RENDER_DRIVER","metal",1);
                 setenv("SDL_TOUCH_MOUSE_EVENTS","1",1);
@@ -214,7 +224,9 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
                 char *argv[]={"TonTonRedAlert","--run","--fullscreen",NULL};
                 NSLog(@"Native Red Alert entering %@ from verified private workspace",self.titleID);
                 int result=entry(3,argv);
-                pump(0);nativeActive=NO;
+                pump(0);
+                if(bindHost)bindHost(NULL);
+                nativeActive=NO;
                 [self fail:[NSString stringWithFormat:@"Native engine returned %d",result]];
                 [self.view.window makeKeyAndVisible];
             });

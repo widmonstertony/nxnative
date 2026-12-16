@@ -25,6 +25,12 @@ static void RAEmitPointer(void *context, enum ra_pointer_event event, float x, f
 
 """
 METHOD = """#if !TARGET_OS_TV
+- (void)ttStopPan
+{
+    if(!sdlwindow || !raGesture.panning || raBounds.width<=0 || raBounds.height<=0)return;
+    struct RAWindowScale scale={sdlwindow,sdlwindow->w/raBounds.width,sdlwindow->h/raBounds.height};
+    ttRestPan(&raGesture,RAEmitScaledPointer,&scale);
+}
 - (BOOL)raHandleDirectTouch:(UITouch *)touch phase:(enum ra_touch_phase)phase
 {
     if (touch.type != UITouchTypeDirect) return NO;
@@ -51,8 +57,12 @@ METHOD = """#if !TARGET_OS_TV
          * mouse position from window units to the game's letterboxed area. */
         const float sx = sdlwindow->w / bounds.width, sy = sdlwindow->h / bounds.height;
         struct RAWindowScale scale = {sdlwindow, sx, sy};
+        extern void TTMapZoom(float,float,float);
+        raGesture.width=bounds.width;raGesture.height=bounds.height;raGesture.zoom=TTMapZoom;
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(ttStopPan) object:nil];
         ttFinger(&raGesture, RAEmitScaledPointer, &scale,
                  (uintptr_t)(__bridge void *)touch, phase, point.x, point.y);
+        if(raGesture.panning)[self performSelector:@selector(ttStopPan) withObject:nil afterDelay:0.064];
     } else {
         ttCancel(&raGesture, RAEmitPointer, sdlwindow);
         raGesture.blocked = 1;
