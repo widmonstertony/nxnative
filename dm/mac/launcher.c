@@ -534,7 +534,7 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/control.nacp", res); if (!stat(p, &st) && S_ISREG(st.st_mode)) setenv("DM_CONTROL_NACP", p, 0);
     snprintf(p, sizeof p, "%s/html", res); if (!stat(p, &st) && S_ISDIR(st.st_mode)) setenv("DM_HTML", p, 0);
     if (*lang) setenv("DM_LANG", lang, 0);
-    setenv("DM_WINDOW", "1", 0); setenv("DM_AUDIO", "1", 0); setenv("DM_FULLSCREEN", "1", 0);
+    setenv("DM_WINDOW", "1", 0); setenv("DM_AUDIO", "1", 0); setenv("DM_FULLSCREEN", "0", 0);
     setenv("DM_SCREEN_MATCH", "0", 0);
     programs_table(contents, res, sup);
     if (chdir(sup)) { fprintf(stderr, "[RED] launcher: cannot enter %s\n", sup); boot_failed(id); return 1; }

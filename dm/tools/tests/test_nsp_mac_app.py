@@ -1035,11 +1035,14 @@ class App(unittest.TestCase):
         return out
 
     def test_fullscreen_refresh_matching_is_opt_in(self):
-        for environment, expected in (({}, '0'), ({'DM_SCREEN_MATCH': '1'}, '1')):
+        for environment in ({}, {'DM_SCREEN_MATCH': '1'}, {'DM_FULLSCREEN': '1'},
+                            {'DM_FULLSCREEN': '1', 'DM_SCREEN_MATCH': '1'}):
             with self.launch(**environment) as process:
                 process.communicate(timeout=15)
                 self.assertEqual(process.returncode, 7)
-            self.assertEqual(self.host_run()['DM_SCREEN_MATCH'], expected)
+            actual = self.host_run()
+            self.assertEqual(actual['DM_FULLSCREEN'], environment.get('DM_FULLSCREEN', '0'))
+            self.assertEqual(actual['DM_SCREEN_MATCH'], environment.get('DM_SCREEN_MATCH', '0'))
 
     def test_layout(self):
         c = self.app / 'Contents'
