@@ -216,7 +216,9 @@ def main():
                         # registers (764 hashes in 14 NRRs, 98 current), are never loaded and are left out
                         indexed += 1; nro = smash_arc.hash40('nro')
                         with open(p, 'rb') as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as m:
-                            for e in smash_arc.files(p):
+                            entries = smash_arc.files(p)
+                            if entries is None: raise ValueError(f'{p}: archive header changed during scan')
+                            for e in entries:
                                 if e[4] != nro: continue
                                 body = smash_arc.read(m, e); h = hashlib.sha256(body).digest()
                                 if h in want: found[h] = (f'{label_for(root, p)}#{e[0]:010x}', 'index', body)

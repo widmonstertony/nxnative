@@ -43,7 +43,9 @@ def index():
     for p in ref_files():
         e = entries(p)
         if not e: continue
-        title = re.match(r'# (.*)', p.read_text()).group(1)
+        heading = re.match(r'# (.*)', p.read_text())
+        if not heading: raise ValueError(f'{p}: missing reference title')
+        title = heading.group(1)
         lines += [f'## {title}', ''] + [f'- {sym} → [{h}](../reference/{p.name}#{a})' for h, a, sym in e] + ['']
     return '\n'.join(lines).rstrip() + '\n'
 

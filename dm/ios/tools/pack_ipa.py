@@ -301,7 +301,9 @@ def main():
         def one():   # write the oldest pending entry
             kind, e, value = pend.popleft()
             if kind == 'other': z.other(e); return 0
-            if kind == 'reuse': z.reuse(e, *value, old); return 0
+            if kind == 'reuse':
+                info, h = value
+                z.reuse(e, info, h, old); return 0
             method, crc, data, usize = value.result()
             if usize != e.st.st_size: sys.exit(f'[RED] pack_ipa: {e.path} changed size while it was packed')
             z.put(e, method, crc, data, usize); return usize

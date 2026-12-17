@@ -17,6 +17,7 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / 'scripts/build_ipa_from_nsp.py'
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', SCRIPT)
+assert spec is not None and spec.loader is not None
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 CHAIN, INPUTS = '0123456789ab', 'aaaaaaaaaaaa'
 LIVE, OLD, NEW = 'a' * 64, 'b' * 64, 'c' * 64
@@ -47,7 +48,7 @@ class Base(unittest.TestCase):
             log.write_text(f'macosx: 3 shaders{suffix}\n' + (f'iphoneos: 3 shaders{suffix}\n' if '--ios' in a else ''))
             if self.fail_partial: raise nsp.BuildError('simulated translator failure after partial write')
         elif tool == 'own_compilers.py':   # a full dmsh_build.py run: the libraries, their stamp, and the profile's tables naming it
-            outs = [self.sh / 'cache'] + ([Path(env['IOSOUT'])] if 'IOSOUT' in env else [])
+            outs = [self.sh / 'cache'] + ([Path(env['IOSOUT'])] if env and 'IOSOUT' in env else [])
             targets = (env or {}).get('DMSH_TARGETS', 'mac').split(',')
             for o in outs:
                 d = o / f'b-{CHAIN}'; shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)

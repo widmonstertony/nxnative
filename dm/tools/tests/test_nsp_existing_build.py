@@ -315,12 +315,16 @@ class ExistingBuild(unittest.TestCase):
 
         aoc = self.build / 'aoc'
         aoc.mkdir()
-        (aoc / '._1.img').write_bytes(b'appledouble')
+        (aoc / '._1.img').write_bytes(b'\x00\x05\x16\x07')   # AppleDouble magic, not just a ._ filename
         self.assertIsNone(nsp.extract_aoc(None, None, REPO, self.build, TID, fam, self.build / 'logs'))
 
         pack_romfs(aoc / '1.img', {'dlc.bin': b'ok'})
         self.assertEqual(nsp.extract_aoc(None, None, REPO, self.build, TID, fam, self.build / 'logs'), aoc)
 
+        (aoc / '._1.img').write_bytes(b'corrupt')   # a ._ name alone cannot hide a broken image
+        with self.assertRaisesRegex(nsp.BuildError, 'invalid DLC RomFS image'):
+            nsp.extract_aoc(None, None, REPO, self.build, TID, fam, self.build / 'logs')
+        (aoc / '._1.img').unlink()
         (aoc / '2.img').write_bytes(b'corrupt')
         with self.assertRaisesRegex(nsp.BuildError, 'invalid DLC RomFS image'):
             nsp.extract_aoc(None, None, REPO, self.build, TID, fam, self.build / 'logs')

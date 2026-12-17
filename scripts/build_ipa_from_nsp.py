@@ -37,6 +37,7 @@
 # DM_EXPERIMENTAL_BUILDER=1 with NXB_BIN=<path of nxbuild's nxb binary>: the extraction and the shader split run through nxbuild's binaries where it supports the case, with the same outputs and events; anything else runs as always (nxb_tool).
 import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
 from pathlib import Path
+from typing import Callable, TypedDict
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
 import game as gamemod   # game profiles and shared iOS PSO GPU selection
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
@@ -283,8 +284,8 @@ class Progress:
         head, frac, count, note, times = self._fields(st)
         head = f'{self.SPIN[int(time.time() * 8) % len(self.SPIN)]} {head}'
         pct = f'{frac * 100:.0f}%' if frac is not None else ''
-        for note in (note, ''):   # a narrow console loses the note first, then the bar
-            rest = '  '.join(x for x in (' · '.join(x for x in (count, note) if x), times) if x)
+        for candidate in (note, ''):   # a narrow console loses the note first, then the bar
+            rest = '  '.join(x for x in (' · '.join(x for x in (count, candidate) if x), times) if x)
             barw = min(20, width - len(f'{head}  {pct:>4}  {rest}') - 3)   # the bar takes what the console's width leaves, up to 20 cells; none below 8
             if frac is None or barw >= 8: break
         if frac is not None and barw >= 8:
@@ -3045,9 +3046,19 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g):
 CAPTURE_SECS = 120   # the longest run-time shader capture: Super Mario Galaxy creates its 3,089 Vulkan modules within 6 s of its first one (about 15 s after boot on an M4 Pro)
 # Run-time shader captures, by graphics API: the host's switch, the profile's table of the keys a capture must hold, and a capture file's name → its key (None: not a whole file;
 # the host writes each under a temporary name and renames it). Vulkan: <16 hex>.spv (dm/gfx/vk/hle_vk.m); GL: <16 hex>.vert / .frag (dm/gfx/gl/hle_gl.m sh_capture)
-CAPTURES = {'vk': dict(name='Vulkan', env='DM_VK_CAPTURE', table='vk_capture.tsv', what='SPIR-V shaders it generates', key=lambda n: n[:-4] if n.endswith('.spv') and len(n) == 20 else None),
-            'gl': dict(name='GL', env='DM_GL_CAPTURE', table='gl_capture.tsv', what='GLSL shaders it puts together',
-                       key=lambda n: n if re.fullmatch(r'[0-9a-f]{16}\.(vert|frag)', n) else None)}
+class Capture(TypedDict):
+    name: str
+    env: str
+    table: str
+    what: str
+    key: Callable[[str], str | None]
+
+
+CAPTURES: dict[str, Capture] = {
+    'vk': Capture(name='Vulkan', env='DM_VK_CAPTURE', table='vk_capture.tsv', what='SPIR-V shaders it generates', key=lambda n: n[:-4] if n.endswith('.spv') and len(n) == 20 else None),
+    'gl': Capture(name='GL', env='DM_GL_CAPTURE', table='gl_capture.tsv', what='GLSL shaders it puts together',
+                  key=lambda n: n if re.fullmatch(r'[0-9a-f]{16}\.(vert|frag)', n) else None),
+}
 
 
 def capture_wanted(g, api):   # the keys the profile's capture table lists; None without the table (a provisional profile)
@@ -4208,6 +4219,7 @@ class IpaWatch:
             elif self.state == 'list' and (m := re.match(r'pack: (\d+) entries, (\d+) bytes', s)):   # the files' bytes: the archive's size when nothing deflates, else the last IPA's size is closer
                 self.state, self.total = 'keep', self.last or int(m.group(2)); PROG.set(step='packing', unit='B', note=f'{int(m.group(1)):,} entries')
             elif self.state == 'keep' and (m := re.match(r'pack: keeping (\d+) bytes', s)):
+                assert self.total is not None   # set when entering the keep stage
                 self.kept = int(m.group(1)); self.state = 'pack'; self.most = 0; self.total = max(0, self.total - self.kept)
 
     def poll(self):   # from the poll thread

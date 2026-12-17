@@ -25,7 +25,9 @@ FILES = [REPO / 'dm/tools/sdk_patches.py'] + sorted((REPO / 'dm/games').glob('*/
 
 
 def load(path, n):
-    spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    spec = importlib.util.spec_from_file_location(f'patches_{n}', path)
+    assert spec is not None and spec.loader is not None
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     return m
 
 
@@ -1964,6 +1966,7 @@ class ExternalRegistry(unittest.TestCase):
 class RewriteKey(unittest.TestCase):
     def test_patch_files_of_the_games_builds(self):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert spec is not None and spec.loader is not None
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
         gid = '01000F0002BB6000'   # Wargroove: a kept build-bound main in its own patches.py, an sdk build in sdk_patches.py
@@ -1980,6 +1983,7 @@ class RewriteKey(unittest.TestCase):
 
     def test_patch_files_of_a_provisional_profile(self):
         spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert spec is not None and spec.loader is not None
         nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
         tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, tmp)
         bid = '5e' * 16   # a build that no repository profile knows

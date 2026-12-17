@@ -78,10 +78,12 @@ def register_project(workspace, project, name, derived):
     from gen_resources import workspace_settings
     workspace, project = Path(workspace), Path(project).resolve()
     tree = workspace_tree(workspace)
+    root = tree.getroot()
+    if root is None: raise ValueError(f'{workspace}: missing workspace root')
     location = f'absolute:{project}'
-    group = next((g for g in tree.getroot().findall('Group') if any(r.get('location') == location for r in g.findall('FileRef'))), None)
+    group = next((g for g in root.findall('Group') if any(r.get('location') == location for r in g.findall('FileRef'))), None)
     if group is None:
-        group = ET.SubElement(tree.getroot(), 'Group', location='container:')
+        group = ET.SubElement(root, 'Group', location='container:')
         ET.SubElement(group, 'FileRef', location=location)
     group.set('name', name)
     workspace.mkdir(parents=True, exist_ok=True)

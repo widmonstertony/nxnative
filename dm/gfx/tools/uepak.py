@@ -44,7 +44,7 @@
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
 import json, os, posixpath, re, struct, sys
-from typing import cast
+from typing import TypedDict, cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
 from decomp import lz4_block, zstd_block, zstd_mod
@@ -120,6 +120,7 @@ class OodleHost:
         self.p = subprocess.Popen([str(host), str(modules)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, env=dict(env or os.environ, DM_OODLE_SERVE='1'))
         self.n = 0
     def __call__(self, comp, n):
+        assert self.p.stdin is not None and self.p.stdout is not None   # both opened with PIPE
         try:
             self.p.stdin.write(struct.pack('<QQ', len(comp), n)); self.p.stdin.write(comp); self.p.stdin.flush()
             got = struct.unpack('<Q', self.p.stdout.read(8))[0]
@@ -131,7 +132,8 @@ class OodleHost:
         return self.p.stdout.read(n)
     def close(self):
         if self.p.poll() is None:
-            try: self.p.stdin.close()
+            try:
+                if self.p.stdin is not None: self.p.stdin.close()
             except OSError: pass
             try: self.p.wait(10)
             except Exception: self.p.kill()
@@ -143,12 +145,16 @@ class R:
         if n < 0 or not 0 <= self.o <= len(self.b) - n: raise ValueError(f'{self.what}: {n:#x} bytes at {self.o:#x} do not fit in its {len(self.b):#x}')
     def take(self, fmt):
         self.need(struct.calcsize(fmt))
-        v = struct.unpack_from(fmt, self.b, self.o); self.o += struct.calcsize(fmt); return v if len(v) > 1 else v[0]
+        v = struct.unpack_from(fmt, self.b, self.o); self.o += struct.calcsize(fmt); return v[0] if len(v) == 1 else v
+    def integer(self, fmt) -> int:
+        value = self.take(fmt)
+        if not isinstance(value, int): raise ValueError(f'{self.what}: expected one integer for {fmt}')
+        return value
     def raw(self, n): self.need(n); v = self.b[self.o:self.o + n]; self.o += n; return v
     def array(self, c, n): return struct.unpack(f'<{n}{c}', self.raw(struct.calcsize(c) * n))   # n elements of struct code c, checked before unpacking
     def count(self): return self.array('i', 1)[0]   # a TArray's length
     def fstr(self):
-        n = self.take('<i')
+        n = self.integer('<i')
         if n < 0: return self.raw(-2 * n).decode('utf-16-le')[:-1]
         return self.raw(n)[:-1].decode('utf-8', 'replace') if n else ''
 
@@ -364,8 +370,8 @@ def pak6_entries(r, count, data_end, compact):
         n = r.count() if method else 0
         if not 0 <= n <= (len(r.b) - r.o) // 16: raise ValueError('invalid version 6 block count')
         bounds = [r.take('<qq') for _ in range(n)]
-        flags = r.take('<B')
-        block_size = 65536 if compact else r.take('<I')
+        flags = r.integer('<B')
+        block_size = 65536 if compact else r.integer('<I')
         if flags & ~3: raise ValueError('unknown version 6 entry flags')
         encrypted, deleted = flags & 1, bool(flags & 2)
         header = stored_header + (4 + 16 * n if method else 0)
@@ -389,6 +395,16 @@ def pak6_entries(r, count, data_end, compact):
     return stored_header, files
 
 
+class PakEntry(TypedDict):
+    off: int
+    raw: int
+    size: int
+    method: str
+    encrypted: int
+    block_size: int
+    blocks: list[tuple[int, int]]
+
+
 class Pak:
     def __init__(self, path, key=None):
         self.path, self.key = path, key; self.f = open(path, 'rb')
@@ -401,7 +417,7 @@ class Pak:
             self.mount, self.files = frozen_pak_index(r.b, self.methods, r.what)
             self.count = len(self.files)
             return
-        self.mount = r.fstr(); self.count = r.take('<i')
+        self.mount = r.fstr(); self.count = r.integer('<i')
         if self.version == 6:
             start, errors = r.o, []
             for compact in (False, True):
@@ -414,50 +430,50 @@ class Pak:
             self.files = {}
             for _ in range(self.count):
                 name = r.fstr(); off, size, raw, meth = r.take('<qqqB' if short else '<qqqi'); r.raw(20)
-                blocks = [r.take('<qq') for _ in range(r.take('<i'))] if meth else []
+                blocks = [r.take('<qq') for _ in range(r.integer('<i'))] if meth else []
                 e, bsz = r.take('<BI'); head = self.stored_header + (4 + 16 * len(blocks) if meth else 0)
                 if self.version < 5: blocks = [(s - off, t - s) for s, t in blocks]
                 else: blocks = [(s, t - s) for s, t in blocks]
                 self.files[name] = dict(off=off, raw=raw, size=size, method=(LEGACY_METHODS.get(meth, f'flags {meth}') if self.version < 8 else self.methods[meth - 1] if 0 < meth <= len(self.methods) else f'method {meth}') if meth else '', encrypted=e, block_size=bsz, blocks=blocks or [(head, size)])
             return
-        r.take('<Q')
-        if r.take('<i'): r.take('<QQ'); r.raw(20)   # path hash index (not needed with the full directory index)
-        if not r.take('<i'): raise ValueError(f'{path}: no full directory index')
+        r.integer('<Q')
+        if r.integer('<i'): r.take('<QQ'); r.raw(20)   # path hash index (not needed with the full directory index)
+        if not r.integer('<i'): raise ValueError(f'{path}: no full directory index')
         doff, dsz = r.take('<QQ'); r.raw(20)
-        self.enc = r.raw(r.take('<i'))
-        if r.take('<i'): raise ValueError(f'{path}: unencoded entries are not read')
+        self.enc = r.raw(r.integer('<i'))
+        if r.integer('<i'): raise ValueError(f'{path}: unencoded entries are not read')
         d = R(self.read_at(doff, dsz, enc), what=f'{path}: the directory index'); self.files = {}
-        for _ in range(d.take('<i')):
+        for _ in range(d.integer('<i')):
             dn = d.fstr()
-            for _ in range(d.take('<i')): fn = d.fstr(); self.files[(dn + fn).lstrip('/')] = d.take('<i')
+            for _ in range(d.integer('<i')): fn = d.fstr(); self.files[(dn + fn).lstrip('/')] = d.integer('<i')
     def read_at(self, off, n, enc):
         if enc and not self.key: raise ValueError(f'{self.path}: {n:#x} encrypted bytes at {off:#x} and no key was given')
         b = read_range(self.f, off, (n + 15) & ~15 if enc else n, self.path)
         return aes_decrypt(self.key, b)[:n] if enc else b
-    def entry(self, path):
+    def entry(self, path) -> PakEntry:
         if self.version in LEGACY: return self.files[path]
-        r = R(self.enc, self.files[path], what=f'{self.path}: the entry of {path}'); v = r.take('<I')
+        r = R(self.enc, self.files[path], what=f'{self.path}: the entry of {path}'); v = r.integer('<I')
         bsz = (v & 0x3f) << 11
-        if v & 0x3f == 0x3f: bsz = r.take('<I')
+        if v & 0x3f == 0x3f: bsz = r.integer('<I')
         nblk, enc, meth = v >> 6 & 0xffff, v >> 22 & 1, v >> 23 & 0x3f
-        off = r.take('<I' if v >> 31 & 1 else '<Q'); raw = r.take('<I' if v >> 30 & 1 else '<Q')
-        size = r.take('<I' if v >> 29 & 1 else '<Q') if meth else raw
+        off = r.integer('<I' if v >> 31 & 1 else '<Q'); raw = r.integer('<I' if v >> 30 & 1 else '<Q')
+        size = r.integer('<I' if v >> 29 & 1 else '<Q') if meth else raw
         cur, blocks = 53 + (4 + 16 * nblk if meth else 0), []
         if nblk == 1: bsz = raw   # a single-block entry always holds raw bytes: UE 4.26 stores (raw >> 11) & 0x3f (truncated to 2 KB, e.g. 0x3800 for a ~15 KB file), UE 5.6 stores 0
         if nblk == 1 and not enc: blocks = [(cur, size)]
         else:
-            for _ in range(nblk): s = r.take('<I'); blocks.append((cur, s)); cur += (s + 15) & ~15 if enc else s
+            for _ in range(nblk): s = r.integer('<I'); blocks.append((cur, s)); cur += (s + 15) & ~15 if enc else s
         if meth > len(self.methods) or meth and not self.methods[meth - 1]: raise ValueError(f'{self.path}: {path} names compression method {meth}, which the footer does not')
-        return dict(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=enc, block_size=bsz, blocks=blocks)
+        return PakEntry(off=off, raw=raw, size=size, method=self.methods[meth - 1] if meth else '', encrypted=enc, block_size=bsz, blocks=blocks)
     def read(self, path, decode=None):
         """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib, LZ4 and Zstd blocks are decoded here (OCTOPATH TRAVELER II: Zlib, BRAVELY DEFAULT II: Zstd); any other
         method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
         if e.get('deleted'): raise ValueError(f'{self.path}: {path} is a deleted pak entry')
-        raw = cast(int, e['raw'])
+        raw = e['raw']
         # The result must fit in one Python bytes object. Zstd also needs a representable one-byte overrun check.
         if not 0 <= raw < sys.maxsize: raise ValueError(f'{self.path}: {path} has an out-of-range raw size {raw:#x}')
-        if not e['method']: return self.read_at(cast(int, e['off']) + self.stored_header, e['size'], e['encrypted'])
+        if not e['method']: return self.read_at(e['off'] + self.stored_header, e['size'], e['encrypted'])
         import zlib
         bad = (zlib.error,)   # a block its decoder refuses
         if e['method'] == 'Zlib': decode = zlib_block
@@ -467,7 +483,7 @@ class Pak:
         elif e['method'] == 'LZ4': decode = lz4_block; bad = (ValueError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         out, left = [], raw
-        bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])
+        bsz = left if len(e['blocks']) == 1 else e['block_size']
         if len(e['blocks']) > 1 and bsz <= 0: raise ValueError(f'{self.path}: {path} has non-positive block size {bsz:#x}')
         for i, (s, n) in enumerate(e['blocks']):
             k = min(left, bsz)
@@ -488,19 +504,19 @@ def zlib_block(b, k):
 def archive(b, what='shader code archive') -> dict:
     """A shader code archive's tables: {'maps': [(first index, count)], 'shaders': [(offset, size, raw size, frequency)], 'indices': [...], 'code': start of the code}; what names it in errors"""
     r = R(b, what=what)
-    if r.take('<I') != ARCHIVE_VERSION: raise ValueError('not a version 2 shader code archive')
-    nmap = r.take('<I'); r.raw(20 * nmap); nsh = r.take('<I'); r.raw(20 * nsh)
-    maps = [r.take('<IIII')[:2] for _ in range(r.take('<I'))]
-    shaders = [r.take('<QIIB') for _ in range(r.take('<I'))]
-    r.raw(16 * r.take('<I'))
-    indices = list(r.array('I', r.take('<I')))
+    if r.integer('<I') != ARCHIVE_VERSION: raise ValueError('not a version 2 shader code archive')
+    nmap = r.integer('<I'); r.raw(20 * nmap); nsh = r.integer('<I'); r.raw(20 * nsh)
+    maps = [r.take('<IIII')[:2] for _ in range(r.integer('<I'))]
+    shaders = [r.take('<QIIB') for _ in range(r.integer('<I'))]
+    r.raw(16 * r.integer('<I'))
+    indices = list(r.array('I', r.integer('<I')))
     return dict(maps=maps, shaders=shaders, indices=indices, code=r.o)
 
 def archive_v1_decoded(b, what):
     """Normalize the v1 table of hashes and stored or Zlib-compressed Switch records to v2, without any shader maps."""
     import zlib
     r = R(b, what=what)
-    if r.take('<I') != 1: raise ValueError(f'{what}: expected a version 1 shader archive')
+    if r.integer('<I') != 1: raise ValueError(f'{what}: expected a version 1 shader archive')
     count, = r.array('I', 1)
     r.need(37 * count)
     code = r.o + 37 * count
@@ -528,8 +544,8 @@ def archive_v1_decoded(b, what):
 def decoded_archive(b, raws):
     """The archive with every shader replaced by its decoded bytes (raws, in entry order): the same tables, each entry's size = its raw size, the code laid out again
     (the preload entries keep their old file ranges; only the shader tools read these copies)"""
-    a = archive(b); r = R(b, what='shader code archive'); r.take('<I')
-    for elem in (20, 20, 16): r.raw(elem * r.take('<I'))
+    a = archive(b); r = R(b, what='shader code archive'); r.integer('<I')
+    for elem in (20, 20, 16): r.raw(elem * r.integer('<I'))
     head, ents_at = b[:r.o + 4], r.o + 4; n = len(a['shaders']); tail_at = ents_at + 17 * n
     ents, off = bytearray(), 0
     for (_, _, raw, fr), d in zip(a['shaders'], raws):
@@ -657,13 +673,13 @@ def io_library_name(toc, i, names):
     return f'ShaderArchive-IoStore-{h.hex()}'
 
 def _io_library_tables(r: R, hash_size: int):
-    maph = r.raw(hash_size * r.take('<I'))
-    nsh = r.take('<I'); shh = r.raw(hash_size * nsh)
-    gids = [r.raw(12) for _ in range(cast(int, r.take('<I')))]
-    maps = [r.take('<II') for _ in range(cast(int, r.take('<I')))]
-    n = r.take('<I'); ents = r.array('Q', n)
-    groups = [r.take('<IIII') for _ in range(cast(int, r.take('<I')))]
-    idx = r.array('I', r.take('<I'))
+    maph = r.raw(hash_size * r.integer('<I'))
+    nsh = r.integer('<I'); shh = r.raw(hash_size * nsh)
+    gids = [r.raw(12) for _ in range(r.integer('<I'))]
+    maps = [r.take('<II') for _ in range(r.integer('<I'))]
+    n = r.integer('<I'); ents = r.array('Q', n)
+    groups = [r.take('<IIII') for _ in range(r.integer('<I'))]
+    idx = r.array('I', r.integer('<I'))
     if r.o != len(r.b) or n != nsh or len(gids) != len(groups): raise ValueError(f'{r.what} does not parse with {hash_size}-byte hashes')
     return maph, shh, gids, maps, ents, groups, idx
 
@@ -680,7 +696,7 @@ def io_archive(toc, i, decode, chunk=None):
     size (FINAL FANTASY RESONANCE: 5,919 groups of 74,244 shaders); a shader runs to the next shader's offset in its group, or to the group's end. chunk(chunk ID) → (container, index) looks a
     group up in every container under the RomFS: a patch container's library lists the groups it did not change from the base container's"""
     r = R(toc.read(i, decode), what=f'{toc.path}: shader library chunk {i}')
-    if r.take('<I') != 1: raise ValueError(f'{toc.path}: shader library chunk {i} is not version 1')
+    if r.integer('<I') != 1: raise ValueError(f'{toc.path}: shader library chunk {i} is not version 1')
     try:
         maph, shh, gids, maps, ents, groups, idx = _io_library_tables(r, 20)
     except ValueError:
@@ -777,8 +793,8 @@ def pak_shader_sources(path, key=None):
             return aes_decrypt(key, b)[:n] if enc else b
         r = R(at(ioff, isz), what=f'{path}: the index'); r.fstr(); count, _ = r.take('<iQ')
         if not count: return False, False
-        if r.take('<i'): r.take('<QQ'); r.raw(20)
-        if not r.take('<i'): return False, True
+        if r.integer('<i'): r.take('<QQ'); r.raw(20)
+        if not r.integer('<i'): return False, True
         doff, dsz = r.take('<QQ'); d = at(doff, dsz)
     def indexed(marker):
         return marker.encode('ascii') in d or marker.encode('utf-16-le') in d

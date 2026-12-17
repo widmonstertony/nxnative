@@ -16,8 +16,8 @@ from engine_patches import (
 from nso_match import MatchError
 
 try:
-    import unicorn as uc  # pyright: ignore[reportMissingImports]
-    from unicorn import arm64_const as arm  # pyright: ignore[reportMissingImports]
+    import unicorn as uc
+    from unicorn import arm64_const as arm
 except ImportError:
     uc = arm = None
 
@@ -26,7 +26,8 @@ except ImportError:
 class IdTechPresent(unittest.TestCase):
     def test_only_adaptive_live_play_uses_one_refresh(self):
         assert uc is not None and arm is not None
-        emulator = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+        from unicorn.unicorn import Uc
+        emulator = Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
         base, code, clock, getter = 0x10000, 0x12000, 0x13000, 0x14000
         emulator.mem_map(base, 0x9000)
         got = {0x11c: 0x15018, 0x130: 0x15028, 0x140: 0x15038, 0x160: 0x15048}
@@ -79,7 +80,8 @@ class IdTechPresent(unittest.TestCase):
 
     def test_immediate_tick_scale_executes_at_unit_scale(self):
         assert uc is not None and arm is not None
-        emulator = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+        from unicorn.unicorn import Uc
+        emulator = Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
         base, data = 0x10000, 0x12000
         emulator.mem_map(base, 0x4000)
         # Write 0.96f at data + 0xe3c so the unpatched load would scale dt_us by 0.96.

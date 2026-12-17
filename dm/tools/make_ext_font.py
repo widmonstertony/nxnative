@@ -43,7 +43,9 @@ def rot(pts, cx, cy, deg):
 
 class Letters:
     def __init__(self, path):
-        self.f = TTFont(path, fontNumber=0); self.gs = self.f.getGlyphSet(); self.cmap = self.f.getBestCmap()
+        self.f = TTFont(path, fontNumber=0); self.gs = self.f.getGlyphSet(); cmap = self.f.getBestCmap()
+        if cmap is None: raise ValueError(f'{path}: missing Unicode character map')
+        self.cmap = cmap
     def knock(self, pen, text, cx, cy, h):
         # knock text out of the plate, centred at (cx, cy) with height h
         names = [self.cmap[ord(ch)] for ch in text]; x = 0; parts = []

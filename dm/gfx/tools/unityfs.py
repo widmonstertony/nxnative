@@ -93,13 +93,17 @@ def common_strings(image):
 
 class Node:
     __slots__ = ('type', 'name', 'size', 'flags', 'kids')
-    def __init__(s, t, n, z, f): s.type, s.name, s.size, s.flags, s.kids = t, n, z, f, []
+    def __init__(self, t, n, z, f): self.type, self.name, self.size, self.flags, self.kids = t, n, z, f, []
 
 class Reader:
-    def __init__(s, d, le): s.d, s.p, s.e = d, 0, '<' if le else '>'
-    def u(s, fmt):
-        v = struct.unpack_from(s.e + fmt, s.d, s.p); s.p += struct.calcsize(s.e + fmt); return v[0] if len(v) == 1 else v
-    def align(s): s.p = (s.p + 3) & ~3
+    def __init__(self, d, le): self.d, self.p, self.e = d, 0, '<' if le else '>'
+    def u(self, fmt):
+        v = struct.unpack_from(self.e + fmt, self.d, self.p); self.p += struct.calcsize(self.e + fmt); return v[0] if len(v) == 1 else v
+    def i32(self) -> int:
+        value, = struct.unpack_from(self.e + 'i', self.d, self.p)
+        self.p += 4
+        return value
+    def align(self): self.p = (self.p + 3) & ~3
 
 PRIM = {'SInt8': 'b', 'UInt8': 'B', 'char': 'B', 'bool': '?', 'SInt16': 'h', 'short': 'h', 'UInt16': 'H', 'unsigned short': 'H',
         'SInt32': 'i', 'int': 'i', 'UInt32': 'I', 'unsigned int': 'I', 'Type*': 'i', 'SInt64': 'q', 'long long': 'q', 'UInt64': 'Q',
@@ -109,19 +113,19 @@ def _read(r, n):
     if n.type in PRIM and not n.kids:
         v = r.u(PRIM[n.type])
     elif n.type == 'string':
-        ln = r.u('i'); v = r.d[r.p:r.p + ln]; r.p += ln
+        ln = r.i32(); v = r.d[r.p:r.p + ln]; r.p += ln
         try: v = v.decode('utf-8')
         except UnicodeDecodeError: pass
         if n.kids and n.kids[0].flags & 0x4000: r.align()
     elif n.kids and n.kids[0].type == 'Array':
-        arr = n.kids[0]; cnt = r.u('i'); el = arr.kids[1]
+        arr = n.kids[0]; cnt = r.i32(); el = arr.kids[1]
         if el.type in ('UInt8', 'char', 'SInt8') and not el.kids: v = r.d[r.p:r.p + cnt]; r.p += cnt
         elif el.type in PRIM and not el.kids:
             f = PRIM[el.type]; w = struct.calcsize(f); v = list(struct.unpack_from(r.e + f * cnt, r.d, r.p)); r.p += w * cnt
         else: v = [_read(r, el) for _ in range(cnt)]
         if arr.flags & 0x4000: r.align()
     elif n.type == 'TypelessData':
-        cnt = r.u('i'); v = r.d[r.p:r.p + cnt]; r.p += cnt
+        cnt = r.i32(); v = r.d[r.p:r.p + cnt]; r.p += cnt
     else:
         v = {k.name: _read(r, k) for k in n.kids}
     if n.flags & 0x4000: r.align()
@@ -427,7 +431,9 @@ def serialized_objects(d, common, want=None, trees=None):
         if want and cid not in want: continue
         if root is None: raise NoTree(f'class {cid} (type hash {h.hex()}) has no type tree available')
         o = Reader(d, le); o.d = d[doff + start:doff + start + size]
-        yield cid, pid, _read(o, root)
+        obj = _read(o, root)
+        if not isinstance(obj, dict): raise ValueError(f'class {cid}, object {pid}: expected a structured root')
+        yield cid, pid, obj
 
 CLASS_TEXT_ASSET = 49
 
@@ -439,13 +445,13 @@ def text_assets(d, common):
         if tlist[ti][0] != CLASS_TEXT_ASSET: continue
         r = Reader(d, le); r.d = d[doff + start:doff + start + size]
         if len(r.d) < 8: continue
-        ln = r.u('i')
+        ln = r.i32()
         # A TextAsset is m_Name then m_Script, two aligned strings. The first 4 bytes are the name's length (already read), so the name must leave 4 more
         # for the script's length field after it: the -8 is those two 4-byte length fields. Anything else is not this layout, so leave it out.
         if not 0 <= ln <= len(r.d) - 8: continue
         name = r.d[r.p:r.p + ln].decode('utf-8', 'replace'); r.p += ln; r.align()
         if r.p + 4 > len(r.d): continue   # the name's padding left no room for the script's length
-        ln = r.u('i')
+        ln = r.i32()
         if not 0 <= ln <= len(r.d) - r.p: continue
         yield pid, name, r.d[r.p:r.p + ln]
 
@@ -456,17 +462,17 @@ def _tables(d, common, want, trees):
     p = 16; le = d[p] == 0; p += 4
     if ver >= 22: msz, fsz, doff, _ = struct.unpack_from('>Iqqq', d, p); p += 28
     r = Reader(d, le); r.p = p
-    _, r.p = _cstr(d, r.p); r.u('i'); tt = r.u('?')
+    _, r.p = _cstr(d, r.p); r.i32(); tt = r.u('?')
     tlist = []
-    for _ in range(r.u('i')):
-        cid = r.u('i'); r.u('B'); r.u('h')
+    for _ in range(r.i32()):
+        cid = r.i32(); r.u('B'); r.u('h')
         if cid == 114: r.p += 16   # script ID
         h = d[r.p:r.p + 16]; r.p += 16
         root = None
         if tt:
-            nn, sb = r.u('i'), r.u('i'); raw = [r.u('HBBIIiiiQ' if ver >= 19 else 'HBBIIiii') for _ in range(nn)]   # refTypeHash from format 19
+            nn, sb = r.i32(), r.i32(); raw = [r.u('HBBIIiiiQ' if ver >= 19 else 'HBBIIiii') for _ in range(nn)]   # refTypeHash from format 19
             buf = d[r.p:r.p + sb]; r.p += sb
-            def st(o):
+            def st(o, buf=buf):
                 if o & 0x80000000: return common.get(o & 0x7fffffff, f'?{o & 0x7fffffff}')
                 return buf[o:buf.index(b'\0', o)].decode('utf-8', 'replace')
             stack = []
@@ -476,13 +482,13 @@ def _tables(d, common, want, trees):
                 if stack: stack[-1].kids.append(nd)
                 else: root = nd
                 stack.append(nd)
-            if ver >= 21: n = r.u('i'); r.p += 4 * n   # type dependencies
+            if ver >= 21: n = r.i32(); r.p += 4 * n   # type dependencies
             if trees is not None and (want is None or cid in want): trees.setdefault((cid, h), root)
         elif trees is not None: root = trees.get((cid, h))
         tlist.append((cid, h, root))
     objs = []
-    for _ in range(r.u('i')):
-        r.align(); pid = r.u('q'); start = r.u('q') if ver >= 22 else r.u('I'); size = r.u('I'); ti = r.u('i')
+    for _ in range(r.i32()):
+        r.align(); pid = r.u('q'); start = r.u('q') if ver >= 22 else r.u('I'); size = r.u('I'); ti = r.i32()
         objs.append((pid, start, size, ti))
     return le, doff, tlist, objs
 
@@ -516,13 +522,13 @@ def shader_programs(sh, only=None):
 def subprogram(b):
     """subprogram header → (version, program type, keywords, local keywords, program code, offset after the code)"""
     r = Reader(b, True)
-    ver, ptype = r.u('i'), r.u('i'); r.p += 12
+    ver, ptype = r.i32(), r.i32(); r.p += 12
     if ver >= 201608170: r.p += 4
     def strs():
         out = []
-        for _ in range(r.u('i')):
-            ln = r.u('i'); out.append(b[r.p:r.p + ln].decode('utf-8', 'replace')); r.p += ln; r.align()
+        for _ in range(r.i32()):
+            ln = r.i32(); out.append(b[r.p:r.p + ln].decode('utf-8', 'replace')); r.p += ln; r.align()
         return out
     kw = strs(); lkw = strs() if 201806140 <= ver < 202012090 else []   # subprogram version 202012090 (Unity 2021.2 on) has no local keyword list (Ace Attorney Investigations Collection, Unity 2022.3)
-    ln = r.u('i'); code = b[r.p:r.p + ln]; r.p += ln; r.align()
+    ln = r.i32(); code = b[r.p:r.p + ln]; r.p += ln; r.align()
     return ver, ptype, kw, lkw, code, r.p

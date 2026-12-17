@@ -34,6 +34,7 @@ for k in range(tags.get(35, 0) // 8):
     e = struct.unpack_from('<Q', d, tags[36] + k * 8)[0]
     if not e & 1:
         rel[e] = struct.unpack_from('<Q', d, e)[0]; where = e + 8; continue
+    if where is None: raise ValueError('DT_RELR bitmap before first address')
     for b in range(63):
         if e >> (b + 1) & 1: rel[where + b * 8] = struct.unpack_from('<Q', d, where + b * 8)[0]
     where += 63 * 8

@@ -3,7 +3,6 @@ import ast
 from pathlib import Path
 import re
 import struct
-import sys
 import unittest
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
@@ -14,7 +13,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 tree = ast.parse((TOOLS / 'patch_nso.py').read_text())
 FUNCS = {'spin_ins', 'spin_norm', 'spin_rw', 'spin_kind', 'spin_rmw', 'spin_lock', 'spin_store', 'spin_quick', 'spin_region', 'spin_region1'}
 CONSTS = {'SPIN_PATHS', 'SPIN_STEPS', 'SPIN_STORES', 'SPIN_LSE', 'SPIN_BAD', 'SPIN_STOP'}
-body = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in FUNCS) or (isinstance(n, ast.ClassDef) and n.name == 'SpinNo')
+body: list[ast.stmt] = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name in FUNCS) or (isinstance(n, ast.ClassDef) and n.name == 'SpinNo')
         or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Tuple) and any(getattr(e, 'id', None) in CONSTS for e in t.elts) or getattr(t, 'id', None) in CONSTS for t in n.targets))]
 
 # A job queue poll (the shape of Breath of the Wild's main+0xef6354): take the queue's spin lock, look whether the wait is over, release the lock, again.
@@ -52,6 +51,14 @@ def patched(**at):
 
 
 class SpinWaits(unittest.TestCase):
+    def test_missing_register_name_and_aliases(self):
+        norm = make_scope(POLL)['spin_norm']
+        self.assertIsNone(norm(None))   # Capstone may not know the register name
+        self.assertIsNone(norm('wzr'))
+        self.assertEqual(norm('w7'), 'x7')
+        self.assertEqual(norm('d7'), 'v7')
+        self.assertEqual(norm('fp'), 'x29')
+
     def test_lock_poll_without_clrex(self):
         # The same poll as Breath of the Wild 1.6.0's compiler writes it (main+0x12c0e48): the acquire's failed test and the release's failed compare go straight back to
         # the exclusive load (0x18 cbnz w14, L1; 0x74 b.ne U), no clrex; two nops keep the branches below in place

@@ -28,6 +28,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 RYU = ROOT / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader'
 spec = importlib.util.spec_from_file_location('dmsh_atomic', ROOT / 'dm/gfx/tools/dmsh_atomic.py')
+assert spec is not None and spec.loader is not None
 atomic = importlib.util.module_from_spec(spec); spec.loader.exec_module(atomic)
 sys.path[:0] = [str(ROOT / 'dm/gfx/tools'), str(ROOT / 'dm/ios/tools')]
 import dmsh_chain, ios_metal   # noqa: E402  (the builds' Metal compiles)
@@ -55,7 +56,9 @@ def offset(coord, extent):
 def synthetic_shader(x, y, layer=0, *, array=True, mode=0, discard=True, reduction=False, size=0, dim=None, bindless=None, consume_result=False, cas=None):
     table = (RYU / 'Decoders/InstTable.cs').read_text()
     def base(name):
-        pattern = re.search(r'Add\("([01x]{64})", InstName\.' + name + r'\s*,', table)[1]
+        match = re.search(r'Add\("([01x]{64})", InstName\.' + name + r'\s*,', table)
+        assert match is not None, name
+        pattern = match[1]
         return int(pattern.replace('x', '0'), 2)
     def mov(reg, value):
         return base('Mov32i') | ((value & 0xffffffff) << 20) | (7 << 16) | (15 << 12) | reg
@@ -248,7 +251,7 @@ class Compiler(unittest.TestCase):
                             dependencies.setdefault(args[1], set()).add(args[2])
                         elif op == 62:
                             dependencies.setdefault(args[0], set()).add(args[1])
-                    def reaches(value, target, seen=None):
+                    def reaches(value, target, seen=None, dependencies=dependencies):
                         seen = set() if seen is None else seen
                         if value == target: return True
                         if value in seen: return False

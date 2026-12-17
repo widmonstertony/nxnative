@@ -18,8 +18,10 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[3]
 TOOL = REPO / 'dm/gfx/tools/shader_regressions.py'
 spec = importlib.util.spec_from_file_location('shader_regressions', TOOL)
+assert spec is not None and spec.loader is not None
 sr = importlib.util.module_from_spec(spec); spec.loader.exec_module(sr)
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+assert spec is not None and spec.loader is not None
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 
 FAIL = 'NotSupportedException: MSL 2.3 image atomics require IGN with a discarded result'

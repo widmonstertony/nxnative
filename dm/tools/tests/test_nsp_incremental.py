@@ -17,8 +17,9 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import dmsh_chain, game, nacp, profile_guess
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+assert spec is not None and spec.loader is not None
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
-nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
+vars(nsp).update(pg=profile_guess, nacp=nacp)   # main sets them
 
 TID = 0x0100AAAA00000000
 BID, BID2 = 'ab' * 16, 'cd' * 16
@@ -200,10 +201,11 @@ class DeriveProfile(Base):
 
     def test_changed_arguments_derive_again(self):
         nso(self.ex / 'ExeFS/sdk', BID)   # in the build row only when the modules name it
-        for what, kw in (('version', {'ver': 'v131072'}), ('modules', {'mods': ('main', 'sdk')}), ('title', {'app': 0x0100AAAA00FFF000})):
+        for what, change in (('version', partial(self.derive, ver='v131072')), ('modules', partial(self.derive, mods=('main', 'sdk'))),
+                             ('title', partial(self.derive, app=0x0100AAAA00FFF000))):
             with self.subTest(what):
                 self.derive(); self.later_stages(); self.derive(); self.assert_kept()
-                self.derive(**kw); self.assert_fresh()
+                change(); self.assert_fresh()
         self.assertEqual(game.Game(self.pdir).title_id, 0x0100AAAA00FFF000)
 
     def test_a_file_the_split_does_not_read_refreshes_the_copies_and_keeps_later_stages(self):   # a geo_mesh.tsv row used to wipe the split's tables
@@ -2219,7 +2221,7 @@ class ExtractAocCleanup(unittest.TestCase):
         with mock.patch.object(nsp, 'PROG', mock.Mock()):
             (self.work / 'aoc.key').write_text('stale-nsp-key\n')
             with mock.patch.object(nsp.pack_nup, 'pack_dlc') as pack_nup_dlc:
-                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'nup': object(), 'dlc': [(tid, 0, 'k')]}, self.logs)
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'nup': mock.Mock(path=self.work / 'input.nup'), 'dlc': [(tid, 0, 'k')]}, self.logs)
             self.assertEqual(out, self.work / 'aoc')
             pack_nup_dlc.assert_called_once()
             self.assertFalse((self.work / 'aoc.key').exists())

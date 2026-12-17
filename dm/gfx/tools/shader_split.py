@@ -1400,8 +1400,7 @@ def pkz_entries(path):
 
 def pkz_jobs(files, parts=64):
     """Every entry of every PKZ in ranges of about equal stored length (all of Bayonetta 3's shaders are in root_000.pkz, but no file name is relied on). → ([(path, rel, entries), …], the PKZ paths)"""
-    pk = [(p, r, pkz_entries(p)) for p, r in files if p.endswith('.pkz')]
-    pk = [x for x in pk if x[2] is not None]
+    pk = [(p, r, entries) for p, r in files if p.endswith('.pkz') and (entries := pkz_entries(p)) is not None]
     jobs, step = [], sum(e[3] for _, _, es in pk for e in es) / parts
     for p, r, es in pk:
         cur, size = [], 0
@@ -3078,22 +3077,25 @@ def nlg_shaders(path, label, out):
         body = zlib.decompress(patch[boff:boff + bstored])
         if len(body) != bn: red(f'{label}: the patch body inflates to {len(body):#x} bytes, its header says {bn:#x}')
         bsec = struct.unpack_from('<16I', body)
+    def patched_sections(secs, tab, order, r):
+        sec = {}
+        def section(s):
+            if s not in sec:
+                old = chunk(secs[s]) if secs[s] else b''
+                sec[s] = nlg_patch_section(tab, order, s, old, body[bsec[s]:bsec[s + 1] if s < 15 else len(body)], r[36 + s], r[20 + s], r[4 + s])
+            return sec[s]
+        return section
     for v, (top, secs) in enumerate(recs):
         if any(chunks[ci][3] not in files for ci in [v] + [c for c in secs if c]): continue   # a variant of a file the game does not ship
-        if mask >> v & 1:
+        if patch is not None and mask >> v & 1:
             r = struct.unpack_from('<4I48I', patch, 0x18 + 0xd0 * bin(mask & ((1 << v) - 1)).count('1'))
             tab = bytearray(zlib.decompress(patch[r[0]:r[0] + r[1]]))
             if len(tab) != 12 * r[2]: red(f'{label}: variant {v} patch table has {len(tab)} bytes for {r[2]} entries')
             order = []; nlg_walk(tab, 0, r[3] & 0xffff, order)
-            sec = {}
-            def section(s):
-                if s not in sec:
-                    old = chunk(secs[s]) if secs[s] else b''
-                    sec[s] = nlg_patch_section(tab, order, s, old, body[bsec[s]:bsec[s + 1] if s < 15 else len(body)], r[36 + s], r[20 + s], r[4 + s])
-                return sec[s]
+            section = patched_sections(secs, tab, order, r)
             live = [s for s in range(16) if r[4 + s]]
         else:
-            section = lambda s: chunk(secs[s]); live = [s for s in range(16) if secs[s]]
+            section = lambda s, secs=secs: chunk(secs[s]); live = [s for s in range(16) if secs[s]]
         for c in [s for s in live if section(s)[:4] == CTL_MAGIC]:
             ctls = section(c); n = struct.unpack_from('<I', ctls, 0x20)[0]
             for k in live:   # the section whose data pairs with every control section in turn: code areas back to back from its start
@@ -3460,7 +3462,6 @@ class LzxState:
                     self.bb = 0; self.bl = 0
                 self.block_type = self._read(3)
                 self.block_remaining = self.block_length = (self._read(16) << 8) | self._read(8)
-                al_table = pre = None
                 if self.block_type == 2:
                     self.al_len = [self._read(3) for _ in range(8)]
                     self.al_tbl = _lzx_table(8, 7, self.al_len)
@@ -3584,19 +3585,22 @@ def xnb_decompress(d, first_block=False):
     return d[14:]
 
 class _Rd:   # a little-endian reader over bytes, with .NET's BinaryReader strings (7-bit encoded length + UTF-8)
-    def __init__(s, d, p): s.d, s.p = d, p
-    def u8(s): s.p += 1; return s.d[s.p - 1]
+    def __init__(self, d, p): self.d, self.p = d, p
+    def u8(self): self.p += 1; return self.d[self.p - 1]
     def i32(self) -> int:
         v: int = struct.unpack_from('<i', self.d, self.p)[0]
         self.p += 4
         return v
-    def un(s, f): v = struct.unpack_from(f, s.d, s.p); s.p += struct.calcsize(f); return v[0] if len(v) == 1 else v
-    def raw(s, n): s.p += n; return s.d[s.p - n:s.p]
-    def str(s):
+    def u32(self) -> int:
+        v, = struct.unpack_from('<I', self.d, self.p)
+        self.p += 4
+        return v
+    def raw(self, n): self.p += n; return self.d[self.p - n:self.p]
+    def str(self):
         n = sh = 0
         while True:
-            b = s.u8(); n |= (b & 0x7f) << sh; sh += 7
-            if b < 0x80: return s.raw(n)
+            b = self.u8(); n |= (b & 0x7f) << sh; sh += 7
+            if b < 0x80: return self.raw(n)
 
 MGFX = b'MGFX'
 def mgfx_effect(d, p, label):
@@ -3634,7 +3638,7 @@ def mgfx_effect(d, p, label):
     out = []
     try:
         for i in range(nsh):
-            vs, n = r.u8(), r.un('<I')
+            vs, n = r.u8(), r.u32()
             if r.p + n > len(d):   # a shader whose length runs past the data: a stray 'MGFX' in other content, not an effect
                 if xnb: red(f'{label} MGFX @{p:#x}: shader {i} claims {n:#x} bytes past the end of the file')
                 return None
@@ -4100,7 +4104,7 @@ def raw_shaders(d, label, known=()):
         r = c - n - 0x14   # a SHAD record's start (shad_record), when this control section ends one
         if c not in code_of and r >= 0 and (r in targets or r in built) and shad_record(d, r, r + 0x14 + n + struct.unpack_from('<I', d, r + 4)[0]): code_of[c] = c - n
         ctl, why = d[c:c + nctl], 'no code area: no data record points at one, the code builds the address of none right after or right before it, and none of its length ends at it'
-        near = lambda k: min(abs(a - b) for a in built[k] for b in built[c])   # how close the code builds this code area's address to the control section's
+        near = lambda k, c=c: min(abs(a - b) for a in built[k] for b in built[c])   # how close the code builds this code area's address to the control section's
         for k in ([code_of[c]] if c in code_of else sorted((k for k in ((c + nctl + 15) & ~15, c - n) if k in built and c in built and near(k) < 0x400), key=near)):
             code = d[k:k + n]; st = glslc_stage(ctl, code) if k >= 0 and CTL_MAGIC not in code else None
             if st and not check(label, st, ctl, code):
@@ -4250,7 +4254,7 @@ def trpfs_jobs(files, parts=64):
         fr = fb_root(fd)
         hashes = struct.unpack_from(f'<{fb_vec(fd, fr, 0)[1]}Q', fd, fb_vec(fd, fr, 0)[0])
         names = [fd[s + 4:s + 4 + struct.unpack_from('<I', fd, s)[0]].decode() for s in fb_refs(fd, fr, 1)]
-        pack_of = {h: struct.unpack_from('<Q', fd, fb_field(fd, t, 0))[0] if fb_field(fd, t, 0) is not None else 0 for h, t in zip(hashes, fb_refs(fd, fr, 2))}
+        pack_of = {h: struct.unpack_from('<Q', fd, offset)[0] if (offset := fb_field(fd, t, 0)) is not None else 0 for h, t in zip(hashes, fb_refs(fd, fr, 2))}
         sizes = [struct.unpack_from('<Q', fd, sf)[0] if (sf := fb_field(fd, t, 0)) is not None else 0 for t in fb_refs(fd, fr, 3)]
         with open(p, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
             sr = fb_root(d, struct.unpack_from('<Q', d, 8)[0]); st, n = fb_vec(d, sr, 1)
@@ -4515,6 +4519,7 @@ def smash_arc_jobs(files, parts=128):
         with open(p, 'rb') as f:
             if f.read(8) != smash_arc.MAGIC: continue
         ents = smash_arc.files(p, regions=True); taken.add(p)   # every region's files: some effects exist only in other regions'
+        if ents is None: raise ValueError(f'{p}: archive header changed during scan')
         cur, size, step = [], 0, sum(e[2] for e in ents) / parts
         for e in ents:
             cur.append(e); size += e[2]
@@ -4567,6 +4572,7 @@ def oodle_ask(comp, n, *, legacy_lzna=False):
         _OODLE_FIN = Finalize(None, oodle_stop, exitpriority=0)
     p, err = _OODLE
     if p is None: return None, True
+    assert p.stdin is not None and p.stdout is not None   # both opened with PIPE
     try:
         request = n | (1 << 63) if legacy_lzna else n   # hle_oodle.c DM_OODLE_SERVE
         p.stdin.write(struct.pack('<QQ', len(comp), request)); p.stdin.write(comp); p.stdin.flush()

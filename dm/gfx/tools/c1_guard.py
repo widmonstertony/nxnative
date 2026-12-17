@@ -62,8 +62,9 @@ class Interval:
         kind, text = self.definitions[name]
         try: value = self.expression(text)
         finally: self.depth -= 1
+        low = value[0]
         if kind == "bool": value = (0, 1)
-        elif kind.startswith("u") and not (known(value[0]) and value[0] >= 0): value = (0, None)   # an unsigned variable: a possibly negative value wraps to a huge one
+        elif kind.startswith("u") and (low is None or low < 0): value = (0, None)   # an unsigned variable: a possibly negative value wraps to a huge one
         self.memo[name] = value
         return value
 
@@ -92,7 +93,7 @@ class Interval:
 
     def binary(self, level):
         left = self.unary()
-        while self.peek() in BINARY and BINARY[self.peek()] >= level:
+        while (token := self.peek()) is not None and token in BINARY and BINARY[token] >= level:
             op = self.take(); right = self.binary(BINARY[op] + 1)
             left = self.combine(op, left, right)
         return left
@@ -124,14 +125,14 @@ class Interval:
 
     def unary(self):
         t = self.peek()
-        if t == "-": self.take(); l, h = self.unary(); return (-h if known(h) else None, -l if known(l) else None)
+        if t == "-": self.take(); l, h = self.unary(); return (-h if h is not None else None, -l if l is not None else None)
         if t == "+": self.take(); return self.unary()
         if t == "!": self.take(); self.unary(); return (0, 1)
         if t in ("~", "*"): self.take(); self.unary(); return UNBOUNDED   # complement; a dereference reads memory
         return self.postfix(self.primary())
 
     def postfix(self, value):
-        while self.peek() is not None and (self.peek() == "[" or self.peek().startswith(".")):   # an array element or a member: unbounded
+        while (token := self.peek()) is not None and (token == "[" or token.startswith(".")):   # an array element or a member: unbounded
             if self.take() == "[": self.ternary(); self.take("]")
             value = UNBOUNDED
         return value
@@ -213,7 +214,7 @@ class Definitions:
 
 def proven(index, definitions, span):
     low, high = Interval(definitions).expression(index)
-    return span is not None and known(low, high) and low >= 0 and 16 * (high + 1) <= span
+    return span is not None and low is not None and high is not None and low >= 0 and 16 * (high + 1) <= span
 
 
 def outputs(version_dir, ext):

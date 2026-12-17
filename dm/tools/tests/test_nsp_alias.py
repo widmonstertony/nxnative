@@ -14,8 +14,9 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/tools'))
 import game, nacp, profile_guess
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+assert spec is not None and spec.loader is not None
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
-nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
+vars(nsp).update(pg=profile_guess, nacp=nacp)   # main sets them
 
 PROFILE, OTHER, PROGRAM = 0x0100AAAA00000000, 0x0100AAAA00FFF000, 0x0100AAAA00FFF000
 BID, UPD_BID = 'ab' * 16, 'cd' * 16
@@ -36,7 +37,9 @@ class Alias(unittest.TestCase):
             cm.__enter__(); self.addCleanup(cm.__exit__, None, None, None)
 
     def test_by_build(self):
-        self.assertEqual(game.by_build(BID).id, f'{PROFILE:016X}')
+        found = game.by_build(BID)
+        assert found is not None
+        self.assertEqual(found.id, f'{PROFILE:016X}')
         self.assertIsNone(game.by_build(UPD_BID))
         self.assertIsNone(game.by_title(OTHER))
 

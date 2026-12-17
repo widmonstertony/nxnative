@@ -175,8 +175,9 @@ class Driver:
         self.img, self.size = bytes(d), (len(d) + m.bss + 0xfffff) & ~0xfffff
 
     def fresh(self):
-        from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE   # pyright: ignore[reportMissingImports]  # an optional package, only this tool needs it
-        from unicorn.arm64_const import UC_ARM64_REG_X0, UC_CPU_ARM64_MAX   # pyright: ignore[reportMissingImports]
+        from unicorn.unicorn import Uc
+        from unicorn import UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
+        from unicorn.arm64_const import UC_ARM64_REG_X0, UC_CPU_ARM64_MAX
         mu = Uc(UC_ARCH_ARM64, UC_MODE_ARM); mu.ctl_set_cpu_model(UC_CPU_ARM64_MAX)   # pointer authentication (pacibsp / retab) as on the console
         mu.mem_map(BASE, self.size); mu.mem_write(BASE, self.img)
         for a in (0, OBJ, CMD, CTL, ARG, STK, RET, STUBS): mu.mem_map(a, 0x1000000)   # page 0 too: a field left at 0 reads zeros
@@ -197,8 +198,8 @@ class Driver:
         a = self.argp; self.mu.mem_write(a, data); self.argp = (a + len(data) + 15) & ~15; return a
 
     def call(self, name, *args, obj=True):
-        from unicorn import UcError   # pyright: ignore[reportMissingImports]
-        from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_PC   # pyright: ignore[reportMissingImports]
+        from unicorn.unicorn import UcError
+        from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_PC
         mu = self.mu
         for i, v in enumerate(((OBJ,) if obj else ()) + args): mu.reg_write(UC_ARM64_REG_X0 + i, v & 0xffffffffffffffff)
         mu.reg_write(UC_ARM64_REG_SP, STK + 0x800000); mu.reg_write(UC_ARM64_REG_LR, RET)
@@ -228,7 +229,7 @@ class Driver:
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or '').split('\n')[0]); ap.add_argument('sdk'); ap.add_argument('--names', action='store_true')
     a = ap.parse_args()
-    try: import unicorn  # noqa: F401  # pyright: ignore[reportMissingImports]
+    try: import unicorn  # noqa: F401
     except ImportError: sys.exit('needs unicorn: pip install unicorn')
     drv = Driver(a.sdk)
     if a.names:

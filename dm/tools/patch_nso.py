@@ -22,7 +22,7 @@ from itertools import combinations
 import capstone
 if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_ARCH_ARM64, ARM64_OP_*), which Capstone 6 renamed: see "Capstone API version" in docs/reference/rewriter.md
     sys.exit(f'[RED] Capstone {capstone.__version__} is unsupported; the rewriter requires Capstone 5.x. Run: {shlex.join([sys.executable, "-m", "pip", "install", "capstone>=5,<6"])}')
-from capstone import *
+from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 import exefs_patch, fps_target, mod_layout, nso, nso_asm, nso_code, nso_syms
 from nso_asm import *   # the instruction encoders (B, ADRP, LDRX, ...), shared with the per-build patch files
@@ -150,7 +150,9 @@ PATCH_FILES = list(patch_paths.values())
 def load_patches():
     tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'SDK_MATCH_STUBS': {}, 'CAPABILITIES': {}}, {}
     for n, path in enumerate(PATCH_FILES):
-        spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        spec = importlib.util.spec_from_file_location(f'patches_{n}', path)
+        if spec is None or spec.loader is None: raise ImportError(f'cannot load patches from {path}')
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         for kind, table in tables.items():
             if kind in ('SDK_MATCH_CUTS', 'SDK_MATCH_STUBS'): continue
             if kind in ('MATCH_CUTS', 'MATCH_STUBS') and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
@@ -414,7 +416,7 @@ def regs_in(ins):
     except Exception: pass
     return s
 def pick(avoid, n=2):
-    out = [r for r in range(0, 16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
+    out = [r for r in range(16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
 
 def subst(ins, S):
     """x18/w18 → xS/wS: only the 4 register field positions are changed, verified against the disassembly text."""
@@ -1825,7 +1827,7 @@ def spin_ins(a):
     return spin_dec[a]
 def spin_norm(n):
     n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
-    if n in ('wzr', 'xzr'): return None
+    if n is None or n in ('wzr', 'xzr'): return None
     m = re.fullmatch(r'[wx](\d+)', n)
     if m: return 'x' + m.group(1)
     m = re.fullmatch(r'[bhsdqv](\d+)', n)

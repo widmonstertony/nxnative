@@ -16,7 +16,8 @@ from pathlib import Path
 import struct
 import types
 
-from unicorn import Uc, UcError, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
+from unicorn.unicorn import Uc, UcError
+from unicorn import UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X22, UC_ARM64_REG_SP, UC_ARM64_REG_LR, UC_ARM64_REG_PC
 
 from nso2elf import load
@@ -32,6 +33,7 @@ class Replay:
         self.img = img
         self.text_end = segs[0][0] + segs[0][1]
         spec = importlib.util.spec_from_file_location('thread_cuts', GAMES / game / 'patches.py')
+        if spec is None or spec.loader is None: raise ImportError(f'cannot load thread cuts for {game}')
         cuts = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cuts)
         build = bid[:16].hex()

@@ -16,6 +16,7 @@
 # pipelines of the first frames are built, so runs compare the scene rather than its loading. Load on the Mac moves the numbers: compare variants of one invocation, not invocations.
 import argparse, contextlib, datetime, fcntl, json, math, os, re, shutil, signal, statistics, subprocess, sys, threading, time
 from pathlib import Path
+from typing import NoReturn
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / 'dm/tools'))
@@ -58,7 +59,7 @@ def _defer_stops():
             raise Stopped() if sig == signal.SIGTERM else KeyboardInterrupt()
 
 
-def fail(msg):
+def fail(msg) -> NoReturn:
     print(f'error: {msg}', file=sys.stderr); sys.exit(1)
 
 
@@ -125,7 +126,9 @@ def submit_metrics(tsv, t0, t1):
 def summary(ft, shown, gpu, dropped, n, secs, budget):
     d = {'frames': n, 'fps': round(n / secs, 1) if secs else None, 'dropped': dropped}
     for name, xs in (('frame', ft), ('shown', shown), ('gpu', gpu)):
-        for p in (50, 95, 99): d[f'{name}_p{p}'] = round(pct(xs, p), 2) if xs else None
+        for p in (50, 95, 99):
+            value = pct(xs, p)
+            d[f'{name}_p{p}'] = round(value, 2) if value is not None else None
         d[f'{name}_max'] = round(max(xs), 2) if xs else None
     d['over_budget'] = sum(1 for x in ft if x > budget * 1.5)   # frames taking more than 1.5 times the target's frame time: the spikes the Metal HUD shows
     return d
@@ -222,7 +225,7 @@ def run_one(a, gid, build, var, route, out, lock):
                 stop_host(p)
     budget = 1000.0 / (a.fps or 60)
     tsv_path = out / 'frames.tsv'
-    s = {**summary(*frames(tsv_path, route['from'], route['from'] + route['secs']), route['secs'], budget),
+    s: dict[str, int | float | None] = {**summary(*frames(tsv_path, route['from'], route['from'] + route['secs']), route['secs'], budget),
          **submit_metrics(tsv_path, route['from'], route['from'] + route['secs'])} if tsv_path.is_file() else {'frames': 0}
     log_text = (out / 'log.txt').read_text(errors='replace')
     m = re.findall(r'frame step: game time [\d.]+ s in [\d.]+ s \(([\d.]+) of real time\)', log_text)
@@ -317,7 +320,7 @@ def table(results, keys):
     rows = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
     for label, rs in results.items():
         ok = [r for r in rs if run_ok(r)]
-        def cell(k):
+        def cell(k, ok=ok):
             values = [r[k] for r in ok if r.get(k) is not None]
             if not values: return '–'
             return f'{statistics.median(values):g}' + (f' ({min(values):g}–{max(values):g})' if len(values) > 1 else '')
