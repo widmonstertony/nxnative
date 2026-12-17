@@ -13,7 +13,6 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import sys
 
 
 def load(path):

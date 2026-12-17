@@ -2122,6 +2122,7 @@ if os.environ.get('DM_SPIN_LIST'):
     for T, bes, n in spin_sites: print(f'{NAME} spin wait {T:#x} ({n} instructions), back-edges ' + ' '.join(f'{b:#x}' for b in bes))
 
 if os.environ.get('DM_IOS_RENDERER') == 'legacy' and os.environ.get('DM_LEGACY_TARGET') == 'a10x':
+    import guest_armv80
     # AUTxSP encodes in architectural HINT space on CPUs without PAuth.
     # The tail branch leaves SP, LR and flags as they were at RETAx.
     return_thunks = {}

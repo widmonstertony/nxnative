@@ -5,7 +5,6 @@ data is only read for verification; the signed update contains no game image.
 """
 import hashlib
 import json
-from pathlib import Path
 import re
 import struct
 import zipfile

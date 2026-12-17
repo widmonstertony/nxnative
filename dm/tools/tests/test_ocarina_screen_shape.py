@@ -75,9 +75,7 @@ class Placement(unittest.TestCase):
         for name in patch.screen_shape_functions:
             with self.subTest(name=name):
                 sites, capabilities = record_hooks(FUNCTIONS | {name: None})
-                scale = FUNCTIONS['render scale']
-                self.assertEqual(set(sites), {
-                    0xe4, FUNCTIONS['dynamic resolution'], scale + 0xce4, scale + 0xd48,
+                self.assertEqual(set(sites), other_sites | {
                     FUNCTIONS['window size'] + 0x200, FUNCTIONS['gfx init'],
                 })
                 self.assertEqual(capabilities, {'DYNAMIC_RESOLUTION', 'FPS_REALTIME', 'FRAME_STEP_120', 'WINDOW_SIZE'})

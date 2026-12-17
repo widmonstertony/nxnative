@@ -30,7 +30,9 @@ MSL_ZSTD = b'\0DMZMSL1'   # only source text in shader library images; the nativ
 
 def shader_zstd():
     try: from compression import zstd
-    except ImportError: from backports import zstd
+    except ImportError:
+        from importlib import import_module
+        return import_module('backports.zstd')
     return zstd
 
 

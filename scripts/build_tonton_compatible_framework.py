@@ -481,7 +481,10 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     classic_header = header.parent / 'legacy' / header.name
     if renderer == 'legacy' and classic_header.is_file():
         header = classic_header
-    chain = 'b-' + re.search(r'^#define DMSH_CHAIN "([0-9a-f]+)"', header.read_text(), re.M)[1]
+    chain_match = re.search(r'^#define DMSH_CHAIN "([0-9a-f]+)"', header.read_text(), re.M)
+    if not chain_match:
+        raise ValueError(f'{header}: missing DMSH_CHAIN')
+    chain = 'b-' + chain_match[1]
     # The shader input set is independent of the running host version.
     # Pin the compatible reader as well as the original game and inputs.
     retained_arceus = title == ARCEUS_TITLE and reference is not None and shader_chain == ARCEUS_CHAIN
@@ -604,6 +607,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     else:
         sys.path.insert(0, str(REPO / 'dm/ios/tools'))
         from build_game_framework import reference_assembly
+        if fixups is None:
+            raise ValueError('Reference assembly requires module fixups')
         text_ends = {}
         for module, table in fixups.items():
             match = re.search(r'^# TEXT_END\s+(0x[0-9a-f]+)$', table, re.M)

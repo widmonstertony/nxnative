@@ -142,7 +142,7 @@ def verify(full, split, title):
         require(len(parts) == 3 and parts[0] == 'Frameworks' and parts[1].endswith('.framework')
                 and parts[2] == plistlib.loads((full / 'Frameworks' / parts[1] / 'Info.plist').read_bytes())['CFBundleExecutable'],
                 f'Unexpected resource change: {name}')
-        def cdhash(app):
+        def cdhash(app, name=name):
             report = subprocess.check_output(['codesign', '-dvvv', app / name], stderr=subprocess.STDOUT, text=True)
             return next(line for line in report.splitlines() if line.startswith('CDHash='))
         require(cdhash(full) == cdhash(split), f'Engine changed: {name}')

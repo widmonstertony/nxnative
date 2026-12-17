@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location("inventory", Path(__file__).parents[1] / "tonton_air_inventory.py")
+assert spec is not None and spec.loader is not None
 inventory = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inventory)
 

@@ -2,7 +2,6 @@
 """Build TonTon's pinned NX2Apple frontend with its existing save transport."""
 import argparse
 import json
-import os
 from pathlib import Path
 import plistlib
 import shutil

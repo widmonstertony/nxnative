@@ -8,7 +8,6 @@ import gzip
 import hashlib
 import http.client
 import json
-import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
@@ -17,7 +16,6 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import sys
 import time
 import urllib.parse
@@ -49,8 +47,9 @@ def command(*args):
 class Bridge:
     def __init__(self, host):
         url = urllib.parse.urlsplit(host)
-        check(url.scheme == 'http' and url.hostname and not url.username and not url.path.strip('/')
-              and not url.query and not url.fragment and not url.password, 'Expected an HTTP device bridge address')
+        if (url.scheme != 'http' or not url.hostname or url.username or url.path.strip('/')
+                or url.query or url.fragment or url.password):
+            raise ValueError('Expected an HTTP device bridge address')
         # The trusted USB/Wi-Fi device service is local only.
         import ipaddress
         address = ipaddress.ip_address(url.hostname)
@@ -386,7 +385,7 @@ def relocated_shader_env(contents, title, old_container, new_container):
         old_path = old_container.encode('ascii') + suffix
         new_path = new_container.encode('ascii') + suffix
         pattern = rb'(?m)^([ \t]*' + key + rb'=)' + re.escape(old_path) + rb'([ \t]*\r?)$'
-        contents = re.sub(pattern, lambda m: m[1] + new_path + m[2], contents)
+        contents = re.sub(pattern, lambda m, path=new_path: m[1] + path + m[2], contents)
     return contents
 
 
@@ -599,7 +598,10 @@ def prepare_shader_resources(ipa, framework, work, romfs_sha=None):
             name = prefix + 'romfs.img'
             if name in arc.namelist():
                 with arc.open(name) as stream:
-                    romfs_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(1024 * 1024), b''):
+                        digest.update(block)
+                    romfs_sha = digest.hexdigest()
             else:
                 raise ValueError('This build needs an exact file-packed RomFS; provide its SHA-256 for a separate export')
         files = [n for n in arc.namelist() if not n.endswith('/') and n.startswith(prefix)
@@ -658,8 +660,9 @@ def install(signed, runtime, conf, work):
     chain = manifest['chain']
     check(re.fullmatch(r'b-[0-9a-f]{12}', chain), 'Invalid shader chain')
     tables = {}
-    pending = rolled = None
+    pending = None
     nonce = secrets.token_hex(8)
+    rollback_name = '/.tonton-previous-dm-' + nonce
     if runtime is not None:
         with zipfile.ZipFile(runtime) as arc:
             source_digest = arc.read('source.sha256').decode().strip()
@@ -694,7 +697,6 @@ def install(signed, runtime, conf, work):
     if runtime is not None:
         payload = bridge.upload(runtime, work)
         pending = slot + '/.tonton-runtime-' + nonce
-        rolled = target + '/.tonton-previous-dm-' + nonce
         bridge.job(f'set -eu; mkdir {Q(pending)}; unzip -q {Q(payload)} -d {Q(pending)}; '
                    f'test -s {Q(pending + "/msl/" + chain + ".img")}', bridge.send(b'\n'))
     staged_app = verify_device(bridge, conf)
@@ -725,7 +727,7 @@ def install(signed, runtime, conf, work):
     mv {Q(new_msl + chain + ".img")} {Q(old_msl + chain + ".img")}
     ''')
     local_receipt = work / 'install-pending.json'
-    local_receipt.write_text(json.dumps(dict(candidate=candidate, old_dm=rolled, staged_dm=pending+'/dm' if pending else None,
+    local_receipt.write_text(json.dumps(dict(candidate=candidate, old_dm=target + rollback_name if pending else None, staged_dm=pending+'/dm' if pending else None,
                                              expected=conf['app_version'], original_app=original['CFBundleVersion']),
                                         indent=2) + '\n')
     say('Installing the signed update over the existing TonTon gamebox')
@@ -751,8 +753,8 @@ def install(signed, runtime, conf, work):
         if installed['version'] == conf['app_version']:
             break
         time.sleep(5)
-    check(installed and installed.get('version') == conf['app_version'],
-          f'Install has not been observed. Verified installer and previous resource tables are recorded in {local_receipt}.')
+    if installed is None or installed.get('version') != conf['app_version']:
+        raise ValueError(f'Install has not been observed. Verified installer and previous resource tables are recorded in {local_receipt}.')
     old_container, new_container = initial['data_container'], installed['data_container']
     if new_container != old_container:
         # MobileInstallation may rename the data container during an in-place
@@ -767,7 +769,6 @@ def install(signed, runtime, conf, work):
         romfs = romfs.replace(old_container + '/', new_container + '/', 1)
         if pending:
             pending = pending.replace(old_container + '/', new_container + '/', 1)
-            rolled = rolled.replace(old_container + '/', new_container + '/', 1)
         check(save_fingerprint(bridge, games) == saved, 'Save data changed after the container rename')
         check(bridge.run(f'stat -c "%s %d %i %Y" {Q(romfs)}') == before_body,
               'The renamed library does not contain the original game data')
@@ -776,6 +777,7 @@ def install(signed, runtime, conf, work):
     if pending:
         # Publish the matching tables only after the shell update is observed.
         # The old tables remain available if promotion of the staged directory fails.
+        rolled = target + rollback_name
         live_dm = target + '/dm'
         staged_dm = pending + '/dm'
         bridge.run(f'''set -eu

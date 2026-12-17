@@ -14,8 +14,9 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/games')); sys.path.insert(0, str(REPO / 'dm/tools')); sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import nacp, profile_guess, romfs_image
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
+assert spec is not None and spec.loader is not None
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
-nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
+vars(nsp).update(pg=profile_guess, nacp=nacp)   # main sets them
 
 APP = 0x0100AAAA00000000
 

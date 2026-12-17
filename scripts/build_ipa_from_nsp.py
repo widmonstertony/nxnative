@@ -35,7 +35,7 @@
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
 # DM_EXPERIMENTAL_BUILDER=1 with NXB_BIN=<path of nxbuild's nxb binary>: the extraction and the shader split run through nxbuild's binaries where it supports the case, with the same outputs and events; anything else runs as always (nxb_tool).
-import ast, collections, contextlib, ctypes, errno, filecmp, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
+import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
 import game as gamemod   # game profiles and shared iOS PSO GPU selection
@@ -1029,7 +1029,8 @@ def survey_extracted(src, out):
 
 def survey_dump(src, out, under=None, siblings=None):
     """A dump's version folder as survey_nup leaves a NUP package's, including extracted Control metadata and any layered or sibling RomFS when present. Returns the files listed"""
-    if not pack_dump.is_version(src): raise BuildError(f'{src}: no exefs/main.npdm and romfs')
+    romfs = pack_dump.romfs_of(src)
+    if romfs is None or not pack_dump.has_code(src): raise BuildError(f'{src}: no exefs/main.npdm and romfs')
     out.mkdir(parents=True)
     pack_dump.exefs(src / 'exefs', out / 'ExeFS')
     rows, seen = [], set()
@@ -1040,7 +1041,7 @@ def survey_dump(src, out, under=None, siblings=None):
             if p.lower().endswith('.nro'):
                 o = out / 'romfs_nro' / p.lstrip('/'); o.parent.mkdir(parents=True, exist_ok=True)
                 pack_dump.clone(root / p.lstrip('/'), o)
-    add_root(rfs.Path(pack_dump.romfs_of(src)))
+    add_root(rfs.Path(romfs))
     if under is not None: add_root(under)
     for idx, sdir in sorted((siblings or {}).items()): add_root(sdir, f'program:{idx}')
     pack_dump.copy_control(src, out)

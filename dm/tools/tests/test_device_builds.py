@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location('device_builds', ROOT / 'scripts/tonton_device_builds.py')
+assert SPEC is not None and SPEC.loader is not None
 M = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M)
 
@@ -18,20 +19,22 @@ class DeviceBuilds(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        controller = self.root / 'continue.py'
+        self.config = self.root / 'config.json'
+        self.checkpoint = self.root / 'state.json'
         self.job = dict(id='game-m2', title='0123456789ABCDEF', name='Game', devices=['M2'],
                         folder=str(self.root), log=str(self.root / 'build.log'),
-                        state_file=str(self.root / 'state.json'), chain='testchain',
-                        controller=str(self.root / 'continue.py'), python=sys.executable,
-                        build_config=str(self.root / 'config.json'), reserve_bytes=100,
+                        state_file=str(self.checkpoint), chain='testchain',
+                        controller=str(controller), python=sys.executable,
+                        build_config=str(self.config), reserve_bytes=100,
                         lock_file=str(self.root / 'dispatch.lock'), pause_file=str(self.root / '.tonton-pause-request'))
-        controller = Path(self.job['controller'])
         controller.write_text('exit(0)\n')
         self.job['controller_sha256'] = hashlib.sha256(controller.read_bytes()).hexdigest()
-        Path(self.job['build_config']).write_text('{}')
+        self.config.write_text('{}')
         self.state(reused=70, finished=5, expected=100, failed=[], chain='testchain', phase='compiling')
 
     def state(self, **state):
-        (self.root / 'state.json').write_text(json.dumps(state))
+        self.checkpoint.write_text(json.dumps(state))
 
     def test_status_is_checkpoint_total_not_current_batch_count(self):
         self.assertEqual(M.observe(self.job, [])['completed'], 75)
@@ -39,7 +42,7 @@ class DeviceBuilds(unittest.TestCase):
         worker = [(9, ['python', self.job['build_config']])]
         self.assertEqual(M.observe(self.job, worker)['state'], 'running')
         # An unrelated process containing the name in one string is not a worker.
-        self.assertEqual(M.matches([(9, ['editor', 'view ' + self.job['build_config']])], self.job['build_config']), [])
+        self.assertEqual(M.matches([(9, ['editor', f'view {self.config}'])], self.job['build_config']), [])
 
     def test_disk_wait_is_not_falsely_reported_as_compiling(self):
         rows = [(9, ['python', self.job['controller']])]
@@ -96,7 +99,7 @@ class DeviceBuilds(unittest.TestCase):
         with self.assertRaises(AssertionError): M.action(self.job, 'resume', [])
 
     def test_lost_build_inputs_keep_progress_and_cannot_resume(self):
-        Path(self.job['build_config']).unlink()
+        self.config.unlink()
         observed = M.observe(self.job, [])
         self.assertEqual((observed['state'], observed['completed'], observed['total']), ('blocked', 75, 100))
         self.assertFalse(observed['canResume'])
@@ -105,11 +108,11 @@ class DeviceBuilds(unittest.TestCase):
         start.assert_not_called()
 
     def test_resume_preserves_existing_checkpoint(self):
-        saved = Path(self.job['state_file']).read_bytes()
+        saved = self.checkpoint.read_bytes()
         with patch.object(M.subprocess, 'Popen') as start:
             M.action(self.job, 'resume', [])
         self.assertEqual(start.call_args.args[0], [self.job['python'], '-u', self.job['controller']])
-        self.assertEqual(Path(self.job['state_file']).read_bytes(), saved)
+        self.assertEqual(self.checkpoint.read_bytes(), saved)
 
     def test_archived_checkpoint_and_transfer_use_different_units(self):
         checkpoint = dict(self.job, controller=None, checkpoint_only=True)

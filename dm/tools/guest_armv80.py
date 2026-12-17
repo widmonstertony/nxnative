@@ -3,7 +3,7 @@
 import re
 import struct
 
-from nso_asm import ADDI, B, BEQ, CBNZW, LDP_POST, STP_PRE
+from nso_asm import ADDI, B, CBNZW, LDP_POST, STP_PRE
 
 AUT_EPILOGUE = {
     0xD65F0BFF: 0xD50323BF,  # RETAA -> AUTIASP; RET
@@ -103,7 +103,7 @@ def atomic_thunk(word, kind, origin, target, jump=B):
         code.append(ADDI(address, 31, frame + 16))
         base = address
     flags = next(scratch) if is_minmax else None
-    if is_minmax:
+    if flags is not None:
         code.extend((STP_PRE(flags, 31, 31, -16), 0xD53B4200 | flags))
 
     pc = lambda: target + 4 * len(code)
@@ -162,7 +162,7 @@ def atomic_thunk(word, kind, origin, target, jump=B):
         code.extend((move(src, old, wide), move(src + 1, value, wide)))
     else:
         code.append(move(src if compare else dst, old, wide))
-    if is_minmax:
+    if flags is not None:
         code.extend((0xD51B4200 | flags, LDP_POST(flags, 31, 31, 16)))
     code.extend((LDP_POST(status, address, 31, 16), LDP_POST(old, value, 31, frame)))
     code.append(jump(pc(), origin + 4))

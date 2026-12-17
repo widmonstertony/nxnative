@@ -26,19 +26,25 @@ class RetainedKart(unittest.TestCase):
                              modules=list(builder.KART_MODULES), chain=builder.KART_CHAIN, loader='FR',
                              tonton_host_abi='tonton-signed-text-v1', min_os='16.1', package_version='v0',
                              shader_contract_sha256=builder.KART_CONTRACT, nro_count=0)
-        self.options = dict(engine=work / 'engine', patched=None, work=work / 'out', title=title,
-                            modules=list(builder.KART_MODULES), minimum='16.1', name='Mario Kart World',
-                            display_version='1.0', package_version='v0', retained_framework=self.fw)
+        self.engine = work / 'engine'
+        self.output = work / 'out'
 
-    def build(self, **overrides):
+    def build(self, *, minimum='16.1', shader_chain=None, package_version='v0', modules=None):
         (self.fw / 'game.manifest.json').write_text(json.dumps(self.manifest))
-        return builder.build_framework(**dict(self.options, **overrides))
+        return builder.build_framework(engine=self.engine, patched=None, work=self.output, title=builder.KART_TITLE,
+                                       modules=list(builder.KART_MODULES) if modules is None else modules,
+                                       minimum=minimum, name='Mario Kart World', display_version='1.0',
+                                       package_version=package_version, retained_framework=self.fw, shader_chain=shader_chain)
 
     def test_wrong_inputs(self):
-        for opts in (dict(minimum='17.0'), dict(shader_chain=builder.OOT_CHAIN), dict(package_version='v917504'),
-                     dict(modules=['main', 'sdk'])):
-            with self.subTest(opts=opts), self.assertRaises(ValueError):
-                self.build(**opts)
+        with self.assertRaises(ValueError):
+            self.build(minimum='17.0')
+        with self.assertRaises(ValueError):
+            self.build(shader_chain=builder.OOT_CHAIN)
+        with self.assertRaises(ValueError):
+            self.build(package_version='v917504')
+        with self.assertRaises(ValueError):
+            self.build(modules=['main', 'sdk'])
         self.manifest['shader_contract_sha256'] = 'a' * 64
         with self.assertRaisesRegex(ValueError, 'Kart'):
             self.build()
@@ -49,7 +55,7 @@ class RetainedKart(unittest.TestCase):
             self.build()
 
     def test_isolated_layout(self):
-        dm = self.options['engine'] / 'dm'
+        dm = self.engine / 'dm'
         nvn = dm / 'gfx/nvn'
         (nvn / 'oot16/tex').mkdir(parents=True)
         (nvn / 'legacy').mkdir()

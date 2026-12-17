@@ -81,7 +81,7 @@ class RetainedProfiles(unittest.TestCase):
             prepared = builder.retained_memory_profile(title, fixups, root / 'work', env)
             out = Path(prepared['DM_GAMES_DIR']) / title / 'game.tsv'
             signal = runpy.run_path(str(builder.REPO / 'dm/games/profile_guess.py'))['heap_signals']
-            values = dict(row.split('\t') for row in original.splitlines())
+            values = {key: value for key, value in (row.split('\t', 1) for row in original.splitlines())}
             measured = signal('SetHeapSize OOM: req 0x81e00000 > cap 0x8000000', values)
             self.assertEqual(out.read_text(), original.replace('0x118000000', measured['mem_alias'][0]))
             self.assertEqual(src.read_text(), original)
@@ -113,7 +113,7 @@ class RetainedProfiles(unittest.TestCase):
                            tonton_host_abi=builder.ABI if link else 'tonton-signed-text-v1',
                            framework=src.name, image_marker=builder.MARKER)
 
-                def validate(**changes):
+                def validate(title=title, src=src, row=row, ids=ids, package=package, **changes):
                     return builder.retained_profile_inputs(title, src, dict(row, **changes), list(ids),
                                                            package, '16.1', {'DM_GAMES_DIR': temp})
 

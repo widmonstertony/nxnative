@@ -8,6 +8,7 @@ import unittest
 import zipfile
 
 SPEC = importlib.util.spec_from_file_location('build_tonton_ios', Path(__file__).resolve().parents[3] / 'scripts/build_tonton_ios.py')
+assert SPEC is not None and SPEC.loader is not None
 TOOL = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(TOOL)
 

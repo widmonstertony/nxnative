@@ -18,8 +18,9 @@ class SceneStage(unittest.TestCase):
         self.src = self.root / 'source'
         self.dest = self.root / 'output'
         (self.src / 'dm').mkdir(parents=True)
+        self.modules = ['main', 'subsdk0', 'sdk']
         self.manifest = dict(title_id=scene.TITLE, framework='DmGame' + scene.TITLE + '.framework',
-                             modules=['main', 'subsdk0', 'sdk'], min_os='16.1', loader='FR',
+                             modules=self.modules, min_os='16.1', loader='FR',
                              chain='b-a3a5cfdab59c', tonton_host_abi='tonton-signed-text-v1',
                              reference_code_sections=[{'sha256': 'bad'}])
         self.fields = dict(TEXT_END='0x2bb9c00', BUILD_ID='277178b7dba1b6d4949a84778d4abc58',
@@ -27,7 +28,7 @@ class SceneStage(unittest.TestCase):
 
     def write(self):
         (self.src / 'game.manifest.json').write_text(json.dumps(self.manifest))
-        for name in self.manifest['modules']:
+        for name in self.modules:
             (self.src / 'dm' / (name + '.fixups.tsv')).write_text(
                 ''.join(f'# {key}\t{value}\n' for key, value in self.fields.items()))
 
