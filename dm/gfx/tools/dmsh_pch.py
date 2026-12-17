@@ -13,7 +13,16 @@ SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturec
 WRITTEN = ('texture2d', 'texture2d_array', 'texture3d')
 CLASSES = ([f'metal::{k}<float, metal::access::sample, metal::memory_coherence_{c}>' for k in SAMPLED for c in ('threadgroup', 'device')] +
            [f'metal::{k}<float, metal::access::write, metal::memory_coherence_threadgroup>' for k in WRITTEN])   # what shaders of eight games instantiated (-ftime-trace): float, sampled or written
-HEADER = '#include <metal_stdlib>\n#include <simd/simd.h>\n' + ''.join(f'static_assert(sizeof({c}) > 0);\n' for c in CLASSES)
+# The third texture template argument is public starting in MSL 3.2. Older
+# targets still benefit from precompiling the default-coherence classes.
+LEGACY_CLASSES = ([f'metal::{k}<float, metal::access::sample>' for k in SAMPLED] +
+                  [f'metal::{k}<float, metal::access::write>' for k in WRITTEN])
+def _instantiate(classes):
+    return ''.join(f'static_assert(sizeof({c}) > 0, "texture size");\n' for c in classes)
+
+HEADER = ('#include <metal_stdlib>\n#include <simd/simd.h>\n'
+          '#if __METAL_VERSION__ >= 320\n' + _instantiate(CLASSES) +
+          '#else\n' + _instantiate(LEGACY_CLASSES) + '#endif\n')
 PROBE = '''#include <metal_stdlib>
 #include <simd/simd.h>
 using namespace metal;

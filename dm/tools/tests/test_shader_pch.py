@@ -93,7 +93,13 @@ class Choice(Tmp):
             self.assertEqual(dmsh_pch.make(['metal', '-c']), (None, 'a test shader compiled with it differs'))
 
     def test_the_header_declares_no_name(self):
-        self.assertEqual({ln.split('(')[0].split(' ')[0] for ln in dmsh_pch.HEADER.splitlines()}, {'#include', 'static_assert'})
+        modern, legacy = dmsh_pch.HEADER.split('#else\n')
+        self.assertIn('#if __METAL_VERSION__ >= 320', modern)
+        self.assertIn('memory_coherence_device', modern)
+        self.assertNotIn('memory_coherence_', legacy)
+        self.assertIn('texture2d<float, metal::access::write>', legacy)
+        self.assertEqual({ln.split('(')[0].split(' ')[0] for ln in dmsh_pch.HEADER.splitlines()},
+                         {'#include', '#if', '#else', '#endif', 'static_assert'})
 
 
 class RealCompiler(Tmp):

@@ -1,16 +1,12 @@
 """The offline dual-source entry must preserve normal MRT and fetch variants."""
-import ast
 from pathlib import Path
-import re
 import sys
 import unittest
-from typing import Any
+
 TOOLS = Path(__file__).resolve().parents[2] / 'gfx/tools'
 sys.path.insert(0, str(TOOLS))
-import dmsh_fetch
-ns: dict[str, Any] = {'re': re}
-nodes: list[ast.stmt] = [n for n in ast.parse((TOOLS / 'dmsh_build.py').read_text()).body if isinstance(n, ast.FunctionDef) and n.name == 'fs_dual']
-exec(compile(ast.Module(body=nodes, type_ignores=[]), 'dmsh_build.py', 'exec'), ns)
+import dmsh_entry, dmsh_fetch, dmsh_side
+
 SOURCE = """#include <metal_stdlib>
 using namespace metal;
 struct main0_out
@@ -28,22 +24,45 @@ fragment main0_out main0()
     return out;
 }
 """
+
+
 class DualSource(unittest.TestCase):
+    def typed(self, source):
+        result = dmsh_entry.fs_uint(source)
+        if result is None:
+            self.fail('expected a typed entry point')
+        return result
+
     def test_secondary_remap_preserves_values_and_depth(self):
-        extra = ns['fs_dual'](SOURCE)
-        self.assertIn('float4 b [[color(0), index(1)]];', extra)
-        self.assertIn('float z [[depth(any)]];', extra)
-        self.assertIn('return main0_out_d{out.a, out.b, out.z};', extra)
-        self.assertIn('out.b = float4(.6);', extra)
-        self.assertIn('float4 b [[color(1)]];', SOURCE + extra)
-    def test_no_secondary_and_integer_outputs_do_not_get_float_variant(self):
-        for src in [SOURCE.replace('color(1)', 'color(2)'), SOURCE.replace('float4 b', 'uint4 b')]:
-            self.assertIsNone(ns['fs_dual'](src))
+        extra = self.typed(SOURCE)
+        self.assertTrue(dmsh_entry.typed_ops(extra)['dual'])
+        self.assertIn('float4 b_du [[color(0), index(1), function_constant(dm_du)]];', extra)
+        self.assertIn('if (dm_du) r.b_du = out.b;', extra)
+        self.assertIn('if (dm_wd) r.z = out.z;', extra)
+        unit = dmsh_side.shared_body(SOURCE + extra)
+        assert unit is not None
+        self.assertIn('out.b = float4(.6);', unit)
+        self.assertIn('float4 b [[color(1)]];', unit)
+        self.assertEqual(unit.count('main0_out out = dm_body_main0();'), 2)
+
+    def test_missing_or_mismatched_secondary_has_no_dual_output(self):
+        for src in [SOURCE.replace('color(1)', 'color(2)'), SOURCE.replace('float4 b', 'float2 b')]:
+            self.assertFalse(dmsh_entry.typed_ops(self.typed(src))['dual'])
+
+    def test_integer_secondary_preserves_bits_for_the_float_output(self):
+        extra = self.typed(SOURCE.replace('float4 b', 'uint4 b'))
+        self.assertIn('if (dm_du) r.b_du = as_type<float4>(out.b);', extra)
+
     def test_fetch_generator_uses_only_original_entry(self):
         plain = SOURCE.replace('float z [[depth(any)]];','').replace('    out.z = .75;\n','').replace(' a ', ' m_0 ').replace(' b ', ' m_1 ').replace('out.a', 'out.m_0').replace('out.b', 'out.m_1')
-        base, _ = dmsh_fetch.variant(plain, [], om_only_ok=True)
-        with_dual, _ = dmsh_fetch.variant(plain + ns['fs_dual'](plain), [], om_only_ok=True)
-        self.assertIsNotNone(base)
+        base, meta = dmsh_fetch.fold(plain, [], om_only_ok=True)
+        with_dual, other = dmsh_fetch.fold(plain + self.typed(plain), [], om_only_ok=True)
+        self.assertEqual(meta, other)
         assert base is not None and with_dual is not None
-        self.assertEqual(base.rstrip(), with_dual.rstrip())
+        entry = 'fragment main0_out_f main0_f('
+        self.assertIn(entry, base)
+        self.assertEqual(base[base.index(entry):], with_dual[with_dual.index(entry):])
+        self.assertIn('function_constant(dm_du)', with_dual)
+
+
 if __name__ == '__main__': unittest.main()

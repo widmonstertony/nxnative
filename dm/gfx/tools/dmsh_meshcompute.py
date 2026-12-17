@@ -105,11 +105,11 @@ def mesh_kernels(s):
         primitives = re.findall(member, pm.group(1), re.M)
         if not primitives or len(primitives) != pm.group(1).count(';'):
             return None, 'unsupported primitive output'
-        primitive_attrs = [re.fullmatch(r'\[\[user\((locn\d+)\)\]\]', attr) for _, _, attr in primitives]
-        if not all(primitive_attrs): return None, 'unsupported primitive output'
         vertex_locs = set(re.findall(r'user\((locn\d+)\)', vm.group(1)))
-        if vertex_locs & {attr[1] for attr in primitive_attrs}:
-            return None, 'overlapping vertex and primitive outputs'
+        for _, _, attr in primitives:
+            location = re.fullmatch(r'\[\[user\((locn\d+)\)\]\]', attr)
+            if not location: return None, 'unsupported primitive output'
+            if location[1] in vertex_locs: return None, 'overlapping vertex and primitive outputs'
     fields = vertices + primitives
     record_vertices = maxp * 3 if primitives else maxv
     out = [f'\n// ---- mesh as compute (genk.py): MAXV {maxv} MAXP {maxp}\n']
@@ -176,7 +176,7 @@ def mesh_kernels(s):
     pad = [i for i in range(16) if i not in have]   # a fragment input no output feeds fails the link: those are 0
     out_t = out_t[:-1] + [f'    float4 dm_z{i} [[user(locn{i})]];' for i in pad] + ['};']
     def widen(t, n):
-        d = int(re.fullmatch(r'\w+?([234]?)', t).group(1) or 1)
+        d = int(t[-1]) if t.endswith(('2', '3', '4')) else 1
         return f'float4(float{d if d > 1 else ""}(r.{n})' + ', 0.0' * (4 - d) + ')' if d < 4 else f'float4(r.{n})'
     vs = out_t + [f'vertex dm_kvout_t main0_kv(uint dm_vid [[vertex_id]], const device dm_kvrec_t* dm_kv [[buffer({KV})]])', '{',
           '    dm_kvrec_t r = dm_kv[dm_vid]; dm_kvout_t v;'] + [f'    v.{n} = {widen(t, n)};' for t, n, _ in fields] + [f'    v.dm_z{i} = float4(0.0);' for i in pad] + ['    return v;', '}']

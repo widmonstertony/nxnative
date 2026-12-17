@@ -26,6 +26,7 @@
 import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from typing import NoReturn
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -45,7 +46,7 @@ VIEWPORT_FORWARD = {'287e364d4b97a5be': '5dad8be0fb07c39e'}
 # that the fill light (from the camera's left) faces came out white (GitHub issue 72)
 PRECISE = re.compile(r'\bfast::(min|max|clamp)\(')
 
-def red(msg): sys.exit('[RED] ' + msg)
+def red(msg) -> NoReturn: sys.exit('[RED] ' + msg)
 
 def spirv_files(root):
     for d, _, fs in os.walk(root):
@@ -162,6 +163,7 @@ def one(path, tmp, root):
             s0, s1 = m.start(1) + a.start(1), m.start(1) + a.end(1)
             src = src[:s0] + str(pc_slot) + src[s1:]; open(msl, 'w').write(src)
             m = re.search(r'\bvk_' + key + r'\((.*?)\)\s*\{', src, re.S)
+            if not m: red(f'{path}: lost entry point vk_{key} after remapping push constants')
             res.append(f'p:0.0={pc_slot}')
     used = {(c, int(n)) for c, n in re.findall(r'\[\[(buffer|texture|sampler)\((\d+)\)\]\]', m.group(1))}
     if use_arguments:
@@ -226,8 +228,9 @@ def main():
             seen[key] = (stage, res, msl, src)
         if skipped: print('[RED] skipped shader stages Metal does not have: ' + ', '.join(f'{k} {v}' for k, v in sorted(skipped.items())))
         msls = [m for v in seen.values() for m in v[2]]
+        revision = subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True)
         tsv = ['# Vulkan shaders (dm/gfx/tools/vk_shaders.py): key = sha256(SPIR-V)[:16], Metal function vk_<key>; resources kind:set.binding=slot (u uniform buffer, b storage buffer, t image, s sampler, c combined, p push constants)',
-               '# spirv-cross ' + ' '.join((lambda r: r.stdout + r.stderr)(subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True)).split())]
+               '# spirv-cross ' + ' '.join((revision.stdout + revision.stderr).split())]
         tsv += [f'{k}\t{v[0]}\t{" ".join(v[1])}\t{v[3]}' for k, v in sorted(seen.items())]
         dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG])]   # the Mac host's minimum macOS, as the NVN chain's libraries (dmsh_chain.py MAC_MIN)
         # The iPhone library is compiled with -fmetal-math-mode=relaxed, as the NVN chain's (dm/ios/tools/ios_metal.py): the default fast mode lets the GPU compiler assume there is
