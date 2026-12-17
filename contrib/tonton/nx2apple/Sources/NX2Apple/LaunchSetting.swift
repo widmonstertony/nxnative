@@ -27,9 +27,12 @@ struct LaunchSetting: Decodable, Identifiable {
     /// A setting this launcher adds itself (launcher.json has no row for it) is not a saved choice: the store has no rule for it.
     var storeBacked: Bool { unsetValue == nil }
     var id: String { env }
+    var symbolName: String {
+        Symbols.rows[env] ?? (env == MacGameMode.optionEnv ? "gamecontroller" : "gearshape")
+    }
     var sectionTitle: String { section ?? "Game" }
     /// The rows the sheet shows first, as seedds/nxnative#374 groups them; the rest are under Advanced settings.
-    static let basicByDefault: Set = ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_FULLSCREEN", "DM_OPMODE", "DM_LANG", "DM_RUMBLE"]
+    static let basicByDefault: Set = ["DM_FPS_TARGET", "DM_RENDER_SCALE", "DM_FULLSCREEN", "DM_SCREEN_MATCH", "DM_OPMODE", "DM_LANG", "DM_RUMBLE"]
     var isBasic: Bool { level.map { $0 == "basic" } ?? Self.basicByDefault.contains(env) }
     var onValue: String { on ?? "1" }
     var offValue: String { off ?? "0" }

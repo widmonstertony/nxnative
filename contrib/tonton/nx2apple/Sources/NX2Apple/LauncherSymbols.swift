@@ -1,0 +1,1 @@
+../../Generated/LauncherSymbols.swift

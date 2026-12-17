@@ -70,6 +70,23 @@ final class LaunchOptionsTests: IsolatedDefaultsTestCase {
         for (code, name) in langs { XCTAssertEqual(L10n.string("launch.opt.DM_LANG." + code, .en), name, code) }
     }
 
+    func testPackedRowsUseSharedIconsAndLegacyRefreshStaysOptIn() throws {
+        let refresh = #"{"env":"DM_SCREEN_MATCH","kind":"toggle","label":"Match","note":"","default":"0","on":"1","off":"0"}"#
+        let extra = #"{"env":"DM_FUTURE","kind":"toggle","label":"New","note":"","default":"0"}"#
+        let (app, repo) = try app([opmode, refresh, extra].joined(separator: ","))
+        let rows = try XCTUnwrap(LaunchSetting.forMac(app: app, titleID: "01007EF00011E000", repo: repo, labels: { $0 }))
+        let matches = rows.filter { $0.env == "DM_SCREEN_MATCH" }
+        XCTAssertEqual(matches.count, 1)
+        let match = try XCTUnwrap(matches.first)
+        XCTAssertTrue(match.isBasic)
+        XCTAssertTrue(match.isDefault(match.offValue))
+        XCTAssertEqual(match.symbolName, "display")
+        XCTAssertEqual(rows.first { $0.env == "DM_FULLSCREEN" }?.symbolName, "macwindow")
+        XCTAssertEqual(rows.first { $0.env == "DM_FUTURE" }?.symbolName, "gearshape")
+        let console = try XCTUnwrap(rows.first { $0.env == "DM_OPMODE" })
+        XCTAssertNotNil(Symbols.drawn[console.symbolName])
+    }
+
     func testDisplayModeComesAfterTheRenderScaleAndWindowLeavesTheVariableUnset() throws {
         let (app, repo) = try app([scale, opmode].joined(separator: ","))
         let list = try XCTUnwrap(LaunchSetting.forMac(app: app, titleID: "01007EF00011E000", repo: repo, labels: { $0 }))

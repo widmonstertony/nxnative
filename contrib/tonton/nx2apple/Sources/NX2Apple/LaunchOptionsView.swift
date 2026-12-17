@@ -447,6 +447,11 @@ struct LaunchOptionsView: View {
         let isDocked = docked(game, all)
         let pixels = s.kind == "range" ? s.pixels(scale: Double(value) ?? 1, docked: isDocked) : nil
         HStack(alignment: .center, spacing: 16) {
+            RowSymbol(name: s.symbolName)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(LauncherPalette.secondaryText)
+                .frame(width: 22)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 ChangedLabel(text: label(s), changed: !s.isDefault(value), hint: loc.t("launch.changedDot"))
                 if let full = s.kind == "range" ? s.pixels(scale: 1, docked: isDocked) : nil {

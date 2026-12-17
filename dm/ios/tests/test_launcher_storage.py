@@ -18,10 +18,10 @@ import settings
 
 class SettingSymbolTests(unittest.TestCase):
     def test_every_setting_has_its_symbol(self):
-        """The shared Switch-style rows (Symbols.rows in dm/ios/Sources/LauncherRow.swift) draw a symbol before every setting:
+        """The shared Switch-style rows (Symbols.rows in dm/ios/Sources/LauncherSymbols.swift) draw a symbol before every setting:
         every row of settings.tsv (Mac and iOS) has one, and the table names no variable the list lacks."""
         import re
-        swift = (REPO / 'dm/ios/Sources/LauncherRow.swift').read_text()
+        swift = (REPO / 'dm/ios/Sources/LauncherSymbols.swift').read_text()
         table = swift[swift.index('enum Symbols {'):]
         symbols = dict(re.findall(r'"(DM_[A-Z0-9_]+)": "([a-z0-9.]+)"', table[:table.index('\n}\n')]))
         rows = [line.split('\t') for line in (REPO / 'dm/games/settings.tsv').read_text().splitlines() if line and not line.startswith('#')]

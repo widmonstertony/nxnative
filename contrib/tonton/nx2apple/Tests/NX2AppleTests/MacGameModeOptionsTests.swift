@@ -85,6 +85,7 @@ final class MacGameModeOptionsTests: IsolatedDefaultsTestCase {
             let list = try XCTUnwrap(LaunchSetting.forMac(app: app.path, titleID: titleID, repo: "", labels: { L10n.string($0, lang) }))
             let row = try XCTUnwrap(list.first { $0.env == MacGameMode.optionEnv }, "missing MAC_GAME_MODE in \(lang.code)")
             XCTAssertEqual(LaunchCategory.of(row), .game)
+            XCTAssertEqual(row.symbolName, "gamecontroller")
             XCTAssertTrue(row.isBasic)
             XCTAssertFalse(row.storeBacked)
             XCTAssertFalse(row.label.isEmpty)

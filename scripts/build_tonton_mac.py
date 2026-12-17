@@ -31,6 +31,8 @@ def main():
     desktop.mkdir(parents=True, exist_ok=True)
     for source in ['dm/mac/DesktopControls.swift', 'dm/mac/ControllerMap.swift', 'dm/ios/Sources/LauncherSettings.swift']:
         shutil.copyfile(REPO / source, desktop / Path(source).name)
+    # Share the SwiftUI icons with each game's standalone settings and the iOS launcher.
+    shutil.copyfile(REPO / 'dm/ios/Sources/LauncherSymbols.swift', generated / 'LauncherSymbols.swift')
     shutil.copyfile(FRONT / 'TonTonDesktopSettings.swift', desktop / 'TonTonDesktopSettings.swift')
     for name, source in [('Save', 'save_sync.c'), ('Cloud', 'save_cloudkit.m')]:
         folder = generated / name

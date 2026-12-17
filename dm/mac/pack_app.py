@@ -109,7 +109,7 @@ def launcher_sources():   # units the launcher compiles, and the headers those u
 
 def swift_sources():   # the settings window, with shared settings and services
     ios = HERE.parent / 'ios/Sources'
-    return [HERE / 'Launcher.swift', HERE / 'ControllerMap.swift', HERE / 'DesktopControls.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
+    return [HERE / 'Launcher.swift', HERE / 'ControllerMap.swift', HERE / 'DesktopControls.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherSymbols.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
 
 
 def launcher_localizations():
