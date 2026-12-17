@@ -623,7 +623,7 @@ def pack(a):
         if not codesign: raise SystemExit('codesign is not available')
         codesign = Path(codesign).resolve()
         minos = min_os(a.host)
-        sources = [Path(__file__).resolve(), *launcher_sources(), HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nso_syms.py'] + swift_sources() + launcher_localizations() + graphics_preset.sources()
+        build_sources = [Path(__file__).resolve(), *launcher_sources(), HERE.parent / 'tools/romfs.py', HERE.parent / 'tools/nso_syms.py'] + swift_sources() + launcher_localizations() + graphics_preset.sources()
         image_id_path = Path(f'{a.romfs}.id')
         if image_id_path.is_file(): files.append(image_id_path)
         if profile_path: files += [profile_path, Path(cloudkit_signing.__file__)]
@@ -634,7 +634,7 @@ def pack(a):
         romfs_rows = tree(a.romfs)
         commit = source_commit()   # The reuse key and Info.plist name the same checkout snapshot.
         # where the record is kept (--key) is not an input of the app
-        inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'host_revision': host_revision(), 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
+        inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'host_revision': host_revision(), 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + build_sources],
                   'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'runtime_python': inventory(runtime_python) if runtime_python else None,
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
@@ -773,6 +773,7 @@ def pack(a):
     if msl_name.startswith('b-'): info['DMChain'] = msl_name[2:]   # the library chain the app carries (a Vulkan or GL game's vk / gl has none)
     if cloudkit:
         info['DMCloudSaveContainer'] = cloudkit[0]['DMCloudSaveContainer']
+        assert profile_path is not None
         shutil.copyfile(profile_path, c / 'embedded.provisionprofile')
     (c / 'Info.plist').write_bytes(plistlib.dumps(info))
     (c / 'PkgInfo').write_text('APPL????')

@@ -4,7 +4,6 @@ code returned and SIGTERM forwarded to it, an alert when the game data is missin
 No game files, keys or Xcode needed: a stand-in host compiled here records what it was given (temporary files only in a temporary folder)."""
 import argparse
 import contextlib
-from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 import importlib.util
@@ -1037,7 +1036,7 @@ class App(unittest.TestCase):
     def test_fullscreen_refresh_matching_is_opt_in(self):
         for environment in ({}, {'DM_SCREEN_MATCH': '1'}, {'DM_FULLSCREEN': '1'},
                             {'DM_FULLSCREEN': '1', 'DM_SCREEN_MATCH': '1'}):
-            with self.launch(**environment) as process:
+            with self.launch(wait=False, **environment) as process:
                 process.communicate(timeout=15)
                 self.assertEqual(process.returncode, 7)
             actual = self.host_run()
@@ -1481,11 +1480,11 @@ class App(unittest.TestCase):
         self.assertIn('standin host output', (logs / f'{TID}.prev.log').read_text())
         self.assertEqual(self.host_run()['DM_LANG'], 'fr')   # Info.plist DMLanguage
 
-    def run_in_library(self, lib, home):   # the app in a game library folder (the .nx2apple-library marker beside it), as the Mac front end lays it out
+    def run_in_library(self, lib, home, **env):   # the app in a game library folder (the .nx2apple-library marker beside it), as the Mac front end lays it out
         app = lib / self.app.name
         if not app.exists(): subprocess.run(['ditto', self.app, app], check=True)
         (home / 'alert.txt').unlink(missing_ok=True)
-        p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin', DM_LAUNCHER='0'), capture_output=True, text=True, timeout=30)
+        p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin', DM_LAUNCHER='0', **env), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
         return self.host_run_in(home)
 
@@ -1495,10 +1494,16 @@ class App(unittest.TestCase):
     def test_library_folder_on_apfs(self):   # saves and log beside the app
         lib, home = self.tmp / 'library-apfs', self.tmp / 'home-library-apfs'
         lib.mkdir(); home.mkdir(); (lib / '.nx2apple-library').touch()
+        if not pack_app.can_clone(lib / '.nx2apple-library', lib): self.skipTest(f'no APFS clones in {lib}')
         r = self.run_in_library(lib, home)
-        if r['DM_SAVE'] != str(lib / 'save' / TID): self.skipTest(f'{self.tmp} is not on APFS')
+        self.assertEqual(r['DM_SAVE'], str(lib / 'save' / TID))
         self.assertIn('standin host output', (lib / f'log/{TID}.log').read_text())
         self.assertFalse((home / 'alert.txt').exists())
+
+        sup = home / 'Library/Application Support/nxnative' / TID
+        for value, expected in [('', lib / 'save' / TID), ('slot', sup / 'slot'), (str(home / 'custom'), home / 'custom')]:
+            with self.subTest(value=value):
+                self.assertEqual(self.run_in_library(lib, home, DM_SAVE=value)['DM_SAVE'], str(expected))
 
     @unittest.skipUnless(shutil.which('hdiutil'), 'needs hdiutil for an exFAT volume')
     def test_library_folder_not_on_apfs(self):   # exFAT cannot clone or swap folders, which a save transaction needs: the host mounted the save read-only and every save was lost
