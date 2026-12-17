@@ -296,6 +296,17 @@ def stage_phone_menu(source, build_dir):
         return dest
 
 
+def stage_phone_viewport(source, build_dir):
+    """Stage the iPhone layout in the per-title directory, leaving the engine unchanged."""
+    with tempfile.TemporaryDirectory(prefix='phone-view-', dir=build_dir.resolve()) as tmp:
+        stage = Path(tmp)
+        shutil.copyfile(source, stage / source.name)
+        apply_phone_patch(stage, 'metal4-phone-viewport.patch')
+        dest = build_dir / source.name
+        (stage / source.name).replace(dest)
+        return dest
+
+
 def stage_ocarina_phone(engine, stage):
     # Keep relative includes intact and never patch another queue worker's tree.
     shutil.copytree(engine / 'dm', stage / 'dm', symlinks=True,
@@ -503,6 +514,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     for p in sorted(srcdir.glob('*.m')):
         if p.name != 'main.m':
             source = stage_phone_menu(p, build_dir) if live and p.name == 'DmGamepad.m' else p
+            if live and p.name == 'front_ios.m':
+                source = stage_phone_viewport(p, build_dir)
             srcs.append((source, p.name))
     srcs.append((gen / 'main/main.c', 'dm_main.c'))
     # Objective-C class registration is process-global even with RTLD_LOCAL.

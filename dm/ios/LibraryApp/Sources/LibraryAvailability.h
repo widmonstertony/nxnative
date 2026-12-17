@@ -23,6 +23,8 @@ static BOOL TonTonDirectory(NSString *path) {
     BOOL directory = NO;
     return [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] && directory;
 }
+#import "TonTonSplitGraphics.h"
+
 static NSDictionary *TonTonGameReadiness(NSString *titleID, NSString *gamesRoot, NSString *bundledRoot) {
     NSString *title = titleID.lowercaseString;
 #ifdef DM_RA2_NATIVE
@@ -54,6 +56,10 @@ static NSDictionary *TonTonGameReadiness(NSString *titleID, NSString *gamesRoot,
         code = @"host_missing"; detail = @"这款游戏的运行程序还未编入当前版本。";
     } else {
         NSString *local = [[gamesRoot stringByAppendingPathComponent:title] stringByAppendingPathComponent:@"Resources"];
+        NSString *phone = [[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"PhoneGraphics"]
+                           stringByAppendingPathComponent:title];
+        NSDictionary *split = TonTonSplitReadiness(title, chain, local, phone);
+        if (split) return split;
         NSString *bundled = [bundledRoot stringByAppendingPathComponent:title];
         for (NSString *candidate in @[local, [bundled stringByAppendingPathComponent:@"Resources"], bundled]) {
             if (TonTonNonemptyFile([candidate stringByAppendingPathComponent:@"dm/shader_map.tsv"]) &&

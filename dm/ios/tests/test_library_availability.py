@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise first-launch cartridges and interrupted resource transfers."""
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -60,7 +61,31 @@ int main(int argc,char **argv) {@autoreleasepool{
     [NSFileManager.defaultManager removeItemAtPath:bundledSlot error:nil];
     assert([NSFileManager.defaultManager moveItemAtPath:[root stringByAppendingPathComponent:@"flat"] toPath:bundledSlot error:nil]);
     expect(root,bundle,@"ready");
-    puts("11 cartridge readiness checks passed");
+    NSString *phone=[root stringByAppendingPathComponent:@"PhoneGraphics"];
+    NSString *key=@"b-0123456789ab";
+    NSString *image=[res stringByAppendingPathComponent:@"msl/b-0123456789ab.img"];
+    NSString *split=[phone stringByAppendingPathComponent:@"split-msl.json"];
+    NSString *tid=@"0100000000000000";
+    assert(!TonTonSplitReadiness(tid,key,res,phone));
+    NSData *payload=[NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:@"image"]];
+    writeFile(split,[NSString stringWithFormat:@"{\"schema\":1,\"title_id\":\"0100000000000000\",\"chain\":\"b-0123456789ab\",\"bytes\":%lu}",(unsigned long)payload.length]);
+    writeFile([phone stringByAppendingPathComponent:@"dm/shader_map.tsv"],@"map");
+    writeFile([res stringByAppendingPathComponent:@"msl/b-0123456789ab/inputs.tsv"],@"game\t0100000000000000\n");
+    assert([TonTonSplitReadiness(tid,key,res,phone)[@"code"] isEqual:@"shader_resources_missing"]);
+    writeFile(image,@"partial");
+    assert([TonTonSplitReadiness(tid,key,res,phone)[@"code"] isEqual:@"shader_resources_missing"]);
+    assert([payload writeToFile:image atomically:YES]);
+    assert([TonTonSplitReadiness(tid,key,res,phone)[@"code"] isEqual:@"game_data_incomplete"]);
+    writeFile(romfs,@"data");
+    NSDictionary *status=TonTonSplitReadiness(tid,key,res,phone);
+    assert([status[@"ready"] boolValue] && [status[@"mslRoot"] isEqual:res] && [status[@"resources"] isEqual:phone]);
+    assert([TonTonSplitReadiness(tid,@"b-1123456789ab",res,phone)[@"code"] isEqual:@"shader_identity_mismatch"]);
+    NSMutableData *other=[payload mutableCopy];
+    ((char *)other.mutableBytes)[32+5]='9';
+    assert([other writeToFile:image atomically:YES]);
+    assert([TonTonSplitReadiness(tid,key,res,phone)[@"code"] isEqual:@"shader_identity_mismatch"]);
+    assert(![NSFileManager.defaultManager fileExistsAtPath:[slot stringByAppendingPathComponent:@"UserData"]]);
+    puts("Cartridge and split delivery checks passed");
 }}
 '''
         with tempfile.TemporaryDirectory() as d:
@@ -78,6 +103,11 @@ int main(int argc,char **argv) {@autoreleasepool{
                             str(p / 'test.m'), '-o', str(p / 'test')], check=True)
             fixture = p / 'fixture'
             (fixture / 'bundled').mkdir(parents=True)
+            data = b'game\t0100000000000000\n'
+            name = b'inputs.tsv'
+            index = (struct.pack('<QQIHBB', 1, 1, 0, 0, 0, 0)
+                     + struct.pack('<QQIHBB', 32, len(data), 0, len(name), 1, 0) + name)
+            (fixture / 'image').write_bytes(struct.pack('<8sQQQ', b'DMROMFS1', 32 + len(data), len(index), 2) + data + index)
             subprocess.run([str(p / 'test'), str(fixture)], check=True)
 
 

@@ -1,0 +1,39 @@
+diff --git a/front_ios.m b/front_ios.m
+--- a/front_ios.m
++++ b/front_ios.m
+@@ -290,4 +290,21 @@
+     front_ios_boot();
+ }
++#include "TonTonPhoneViewport.h"
++static NSString *tt_aspect_key(void) {
++    return [NSString stringWithFormat:@"tonton.game.%@.DM_PRESENT_ASPECT", (@DM_INDEPENDENT_GAME_TITLE).lowercaseString];
++}
++BOOL tt_phone_cover_enabled(void) {
++    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
++    NSString *mode = [prefs stringForKey:tt_aspect_key()];
++    if (!mode.length) mode = [prefs stringForKey:@"tonton.global.DM_PRESENT_ASPECT"];
++    return ![mode isEqualToString:@"fit"];
++}
++void tt_phone_set_cover(BOOL cover) {
++    [NSUserDefaults.standardUserDefaults setObject:cover ? @"fill" : @"fit" forKey:tt_aspect_key()];
++    g_root.customPicture = NO;
++    [g_root.view setNeedsLayout];
++    [g_root.view layoutIfNeeded];
++}
++
+ - (void)viewDidLayoutSubviews {
+     [super viewDidLayoutSubviews];
+@@ -311,4 +328,13 @@
+         layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
+     if (!onTV) {
++        if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone
++            && !layout.customPicture && !CGRectIsEmpty(layout.game) && tt_phone_cover_enabled()) {
++            // On a folded phone the lower half belongs to the gamepad.
++            CGRect slot = layout.separated ? layout.upper : b;
++            if (!CGRectIsEmpty(slot)) {
++                layout.game = tt_aspect_cover(layout.game, slot);
++                layout.gameClip = slot;
++            }
++        }
+         self.gameClip.frame = layout.gameClip;
+         self.game.frame = self.game.superview == self.gameClip ? CGRectOffset(layout.game, -layout.gameClip.origin.x, -layout.gameClip.origin.y) : layout.game;

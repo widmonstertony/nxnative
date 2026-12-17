@@ -343,6 +343,54 @@ owns input routing, graphics settings and return to the library.
 The builder also stages [the Ocarina renderer patch](metal4-ocarina.patch)
 in a separate source directory for [the matching phone build](../../../games/0400486024DEC000/README.md#tonton-on-iphone-duo-and-air-111-metal-4).
 Supply the live engine described above and the matching module tables.
-Do not apply these two patches to the shared engine before running the
+Do not apply these patches to the shared engine before running the
 builder. The classic renderer and the shader translation tools stay
 unchanged.
+
+### Phone picture and touch layout
+
+The framework builder also applies [the viewport patch](metal4-phone-viewport.patch)
+to the independent Metal 4 front end. On iPhone, the gear offers a choice
+between centred aspect fill (default, some edges cropped) and aspect fit
+(the complete picture). Touches use the same transformed rectangle. In
+tabletop mode only the upper pane is filled. The pad, custom picture, TV
+and iPad layouts keep their own bounds. Rebuild the phone modules to pick
+up these controls. No shader translation is required for this change.
+
+### Deliver a large shader image after installing the phone library
+
+[The split tool](../../../../scripts/tonton_phone_split.py) takes an existing
+generated full-screen phone project with a PhoneGraphics folder and its
+full signed release. Use Python 3.11+, an APFS staging directory on the same
+volume, and a unique bundle version. The example uses Pokopia. Its retail
+resources and the Resources/msl directory must already exist on the phone.
+
+```sh
+python3 scripts/tonton_phone_split.py prepare --host "$HOST" --full "$FULL_APP" \
+  --out "$NEW_HOST" --version "$NEW_VERSION" --title 0400A3A01EE4C000
+(cd "$NEW_HOST" && xcodegen generate --spec project-live.json)
+```
+
+Build the new NXGameLibrary Release project in a fresh build directory
+with the same signing identity and entitlements. Keep the original full
+app until delivery completes. Set SPLIT_APP to the new signed product.
+Use the CoreDevice UUID from `xcrun devicectl list devices`.
+
+```sh
+python3 scripts/tonton_phone_split.py install --full "$FULL_APP" --split "$SPLIT_APP" \
+  --device "$DEVICE_UUID" --previous "$OLD_VERSION" --title 0400A3A01EE4C000 --wait 86400
+```
+
+The installer checks the two signatures, entitlements, resource lists,
+engine identities and source image digest. It updates the existing library
+in place and checks the installed version before copying the image. A
+timeout triggers a fresh query. Rerunning the same command skips completed
+steps. An incomplete image is copied again from the start. The tool only
+writes the selected image under Resources/msl and never clears a container.
+
+The signed descriptor records the title, chain, size and source digest.
+Only the image lives outside the app. The map stays in PhoneGraphics.
+The installer verifies the byte count on the phone. The launcher checks
+the image index and embedded title stamp on selection, without hashing
+a multi-gigabyte file on the UI thread. Other titles remain available
+while the transfer is pending.

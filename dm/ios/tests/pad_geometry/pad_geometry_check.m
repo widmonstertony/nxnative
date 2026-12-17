@@ -2,6 +2,7 @@
 // Every line that starts with FAIL is a broken rule; the exit status is the number of them (capped).
 #import <UIKit/UIKit.h>
 #import "DmPadGeometry.h"
+#import "../../LibraryApp/Sources/TonTonPhoneViewport.h"
 #include <stdio.h>
 
 typedef struct { const char *name; CGRect bounds; UIEdgeInsets insets; BOOL partiallyOpen; CGRect division; } Screen;
@@ -258,7 +259,32 @@ static void check_duo_outer_custom_bounds(void) {
         FAIL("Duo outer: full bounds allowed a moved shoulder to overlap another");
 }
 
+static void check_phone_cover(void) {
+    // Wide phone, open folding screen, 16:9 and the offset upper pane of a split layout.
+    const CGRect slots[] = {{ {0,0},{956,440} }, { {0,0},{920,760} }, { {0,0},{800,450} }, { {12,39},{716,348} }};
+    const CGFloat shapes[] = {16.0/9, 4.0/3, 1920.0/1344};
+    for (size_t i=0; i<sizeof(slots)/sizeof(*slots); i++)
+        for (size_t j=0; j<sizeof(shapes)/sizeof(*shapes); j++) {
+            CGRect b=slots[i], fit=dm_aspect_fit(b, shapes[j]), g=tt_aspect_cover(fit,b);
+            if (!NEAR(g.size.width/g.size.height, shapes[j]) ||
+                (!NEAR(g.size.width,b.size.width) && !NEAR(g.size.height,b.size.height)) ||
+                !CGRectContainsRect(CGRectInset(g,-0.001,-0.001),b))
+                FAIL("phone cover size %zu shape %zu",i,j);
+            for (int k=1; k<=3; k++) {
+                CGFloat u=k*.25;
+                CGPoint p=CGPointMake(b.origin.x+b.size.width*u,b.origin.y+b.size.height*u);
+                CGPoint uv=dm_game_touch_point(g,p);
+                if (!NEAR(g.origin.x+uv.x*g.size.width,p.x) || !NEAR(g.origin.y+uv.y*g.size.height,p.y))
+                    FAIL("phone cover touch %zu shape %zu",i,j);
+                if (k==2 && (!NEAR(uv.x,.5) || !NEAR(uv.y,.5))) FAIL("phone cover center");
+            }
+            if (!CGRectEqualToRect(dm_aspect_fit(b,shapes[j]),fit)) FAIL("fit changed");
+        }
+    if (!CGRectIsEmpty(tt_aspect_cover(CGRectZero, slots[0]))) FAIL("empty viewport");
+}
+
 int main(void) {
+    check_phone_cover();
     const Screen screens[] = {
         // iPhone landscape (the phone's only orientation): the Dynamic Island or notch on one side, the home indicator at the bottom.
         {"iPhone SE landscape", {{0, 0}, {667, 375}}, {0, 0, 0, 0}, NO, CGRectNull},

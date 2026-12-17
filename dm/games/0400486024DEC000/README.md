@@ -153,8 +153,15 @@ thermal state and frame generation once a second in the foreground.
 The log rotates at 128 KiB in `Library/Caches/TonTon-OOT-performance.log`.
 A blocked UI thread may leave a gap in this log.
 
-**Open.** Duo stalled entering water. The module was built for both
-phones and installed on Duo. The cause of that stall, sustained frame
+When frame generation is enabled, the phone default for
+`DM_FRAMEGEN_SCALE` is 0.625. This reduces the snapshot and optical-flow
+work independently of game rendering. The renderer retires old scratch
+textures after GPU completion and reports interpolation dimensions and
+GPU duration alongside presentation intervals. Frame generation stays
+off by default. A user-specified scale takes precedence.
+
+**Open.** Duo stalled entering water. The updated module was installed on
+Duo and Air. The cause of that stall, sustained frame
 rate and in-game time under load still need on-device verification.
 
 ## Dynamic resolution

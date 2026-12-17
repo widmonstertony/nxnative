@@ -53,6 +53,11 @@ static UIMenu *tonton_touch_controls_menu(void) {
     return [UIMenu menuWithTitle:@"\u89E6\u5C4F\u63A7\u5236" image:[UIImage systemImageNamed:@"gamecontroller"] identifier:nil options:0 children:groups];
 }
 
+#ifdef DM_TONTON_LIVE_METAL4
+BOOL tt_phone_cover_enabled(void);
+void tt_phone_set_cover(BOOL cover);
+#endif
+
 static NSArray<UIMenuElement *> *tonton_game_menu_items(void) {
     NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
 
@@ -92,6 +97,22 @@ static NSArray<UIMenuElement *> *tonton_game_menu_items(void) {
 
     NSMutableArray<UIMenuElement *> *gfx = [NSMutableArray array];
 #ifdef DM_TONTON_LIVE_METAL4
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        BOOL cover = tt_phone_cover_enabled();
+        NSMutableArray *modes = [NSMutableArray array];
+        for (int i = 0; i < 2; ++i) {
+            BOOL fill = i == 0;
+            UIAction *mode = [UIAction actionWithTitle:fill ? @"\u7B49\u6BD4\u94FA\u6EE1" : @"\u5B8C\u6574\u753B\u9762"
+                image:nil identifier:nil handler:^(__kindof UIAction *action) {
+                    (void)action;
+                    tt_phone_set_cover(fill);
+                }];
+            mode.state = cover == fill ? UIMenuElementStateOn : UIMenuElementStateOff;
+            [modes addObject:mode];
+        }
+        [gfx addObject:[UIMenu menuWithTitle:@"\u753B\u9762\u9002\u914D" image:[UIImage systemImageNamed:@"aspectratio"]
+            identifier:nil options:UIMenuOptionsSingleSelection children:modes]];
+    }
     BOOL upOn = mtl_get_present_upscale() != 0;
     UIAction *upAct = [UIAction actionWithTitle:@"MetalFX \u8D85\u5206" image:[UIImage systemImageNamed:@"sparkles"] identifier:nil
                                         handler:^(__kindof UIAction *s) {
