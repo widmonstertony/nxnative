@@ -219,6 +219,99 @@ final class OlderToolsTests: IsolatedDefaultsTestCase {
         XCTAssertEqual(ToolsAge.differences([current, patched], repo: repo.path, engines: [titleID: patchedEngine]), [current.id])
     }
 
+    /// Small flat shader image with two files, using the same offsets as dm/tools/romfs.py.
+    private func shaderImage(_ id: String, inputs: String) -> Data {
+        let stamp = Data("game\t\(id)\ninputs\t\(inputs)\n".utf8)
+        let names = Data("first.metallibinputs.tsv".utf8)
+        var bytes = Data("DMROMFS1".utf8)
+        func put<T: FixedWidthInteger>(_ n: T) {
+            withUnsafeBytes(of: n.littleEndian) { bytes.append(contentsOf: $0) }
+        }
+        put(UInt64(36 + stamp.count)); put(UInt64(72 + names.count)); put(UInt64(3))
+        bytes.append(Data("MTLB".utf8)); bytes.append(stamp)
+        put(UInt64(1)); put(UInt64(2)); put(UInt64(0))
+        put(UInt64(32)); put(UInt64(4)); put(UInt32(0)); put(UInt16(14)); put(UInt16(1))
+        put(UInt64(36)); put(UInt64(stamp.count)); put(UInt32(14)); put(UInt16(10)); put(UInt16(1))
+        bytes.append(names)
+        return bytes
+    }
+
+    func testInstalledHostAndShadersAreIndependentOfNextBuild() throws {
+        let (repo, built) = try fixture()
+        let latest = try commit(["dm/host/hle_fs.c": "new", "dm/gfx/nvn/dmsh_chain.h": "#define DMSH_CHAIN \"\(currentChain)\"\n"], in: repo)
+        let engines = [titleID: LocalMacBuild.Engine(path: repo.path, commit: latest, hostRevision: "111111111111")]
+        let installed = try macGame("Packed", chain: previousChain, commit: built, hostRevision: "222222222222")
+        let root = URL(fileURLWithPath: installed.appPath).appendingPathComponent("Contents")
+        let host = root.appendingPathComponent("MacOS/dmhost")
+        try FileManager.default.removeItem(at: host) // remove fixture symlink before writing
+        try Data(previousChain.utf8).write(to: host)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: host.path)
+        let dm = root.appendingPathComponent("Resources/dm")
+        let msl = root.appendingPathComponent("PlugIns/ShaderLibraries.bundle/Contents/Resources/msl")
+        let pso = root.appendingPathComponent("PlugIns/PipelineArchive.bundle/Contents/Resources/pso")
+        for dir in [dm, msl, pso] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+        try Data("{}".utf8).write(to: dm.appendingPathComponent("launcher.json"))
+        let digest = "abcdef012345"
+        let header = Data("# chain b-\(previousChain) inputs \(digest)\n".utf8)
+        for file in ["c1_full.tsv", "cb_extent.tsv"] { try header.write(to: dm.appendingPathComponent(file)) }
+        func marked() -> Bool { ToolsAge.differences([installed], repo: repo.path, engines: engines).contains(installed.id) }
+        XCTAssertNotNil(installed.playableMacBundle)
+        let image = msl.appendingPathComponent("b-\(previousChain).img")
+        XCTAssertTrue(marked(), "missing embedded library")
+        try Data("DMROMFS1".utf8).write(to: image)
+        XCTAssertTrue(marked(), "truncated image")
+        try shaderImage("01007EF00011E000", inputs: digest).write(to: image)
+        XCTAssertTrue(marked(), "wrong title")
+        try shaderImage(titleID, inputs: "111222333444").write(to: image)
+        XCTAssertTrue(marked(), "tables describe different inputs")
+        try shaderImage(titleID, inputs: digest).write(to: image)
+        XCTAssertFalse(marked(), "self-contained runtime, optional pipeline archive absent")
+        let prebuilt = pso.appendingPathComponent("prebuilt.tsv")
+        try Data("chain\t\(currentChain)\n".utf8).write(to: prebuilt)
+        XCTAssertTrue(marked(), "pipeline version mismatch")
+        try Data("chain\t\(previousChain)\n".utf8).write(to: prebuilt)
+        XCTAssertFalse(marked())
+        try Data(currentChain.utf8).write(to: host)
+        XCTAssertTrue(marked(), "host was replaced independently")
+    }
+
+    func testInstalledPortableLibrariesNeedNoNVNChain() throws {
+        let (repo, built) = try fixture()
+        let latest = try commit(["dm/tools/pack.py": "next"], in: repo)
+        let engines = [titleID: LocalMacBuild.Engine(path: repo.path, commit: latest, hostRevision: "111111111111")]
+        for api in ["vk", "gl"] {
+            let installed = try macGame(api, chain: nil, commit: built, hostRevision: "222222222222")
+            let root = URL(fileURLWithPath: installed.appPath).appendingPathComponent("Contents")
+            let dm = root.appendingPathComponent("Resources/dm")
+            let lib = root.appendingPathComponent("PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/" + api)
+            for dir in [dm, lib] { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+            try Data("{}".utf8).write(to: dm.appendingPathComponent("launcher.json"))
+            try Data("table".utf8).write(to: lib.appendingPathComponent(api + "_shaders.tsv"))
+            let binary = lib.appendingPathComponent(api + "_shaders.metallib")
+            try Data("MTLB".utf8).write(to: binary)
+            XCTAssertTrue(ToolsAge.differences([installed], repo: repo.path, engines: engines).isEmpty)
+            try Data("bad".utf8).write(to: binary)
+            XCTAssertEqual(ToolsAge.differences([installed], repo: repo.path, engines: engines), [installed.id])
+        }
+    }
+
+    func testExternallyReferencedShadersStillUseTheCheckoutComparison() throws {
+        let (repo, built) = try fixture()
+        let latest = try commit(["dm/tools/pack.py": "new"], in: repo)
+        let engines = [titleID: LocalMacBuild.Engine(path: repo.path, commit: latest)]
+        let installed = try macGame("External", chain: previousChain, commit: built, hostRevision: "222222222222")
+        let root = URL(fileURLWithPath: installed.appPath).appendingPathComponent("Contents")
+        let dm = root.appendingPathComponent("Resources/dm")
+        try FileManager.default.createDirectory(at: dm, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: dm.appendingPathComponent("launcher.json"))
+        let file = root.appendingPathComponent("Info.plist")
+        var info = try XCTUnwrap(PropertyListSerialization.propertyList(from: Data(contentsOf: file), format: nil) as? [String: String])
+        info["DMExternalShaders"] = temporary.appendingPathComponent("external.img").path
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: file, options: .atomic)
+        XCTAssertNil(InstalledShaders.matches(try XCTUnwrap(installed.playableMacBundle), appPath: installed.appPath))
+        XCTAssertEqual(ToolsAge.differences([installed], repo: repo.path, engines: engines), [installed.id])
+    }
+
     func testWhatABuildReads() {
         for path in ["dm/host/hle_fs.c", "dm/gfx/nvn/dmsh_chain.h", "dm/tools/patch_nso.py", "dm/ios/tools/build_ipa.sh", "dm/mac/pack_app.py",
                      "scripts/build_ipa_from_nsp.py", "dm/games/game.py", "dm/games/settings.tsv", "dm/games/\(titleID)/shader_map.tsv"] {

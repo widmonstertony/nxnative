@@ -33,11 +33,18 @@ final class ToolsAge: ObservableObject {
     /// A Mac app carries its own build metadata, even if a bridge chose a different engine than the launcher recorded.
     nonisolated static func differences(_ games: [LibraryGame], repo: String, engines: [String: LocalMacBuild.Engine]) -> Set<UUID> {
         let pattern = #"\A[0-9a-f]{12}\z"#
-        let apps = games.map { game in (game: game, bundle: game.playableMacBundle) }
+        // A registered, self-contained app runs the host and shaders inside that app.
+        // Check them even if the checkout is unavailable or the pinned commit has moved.
+        var marked: Set<UUID> = []
+        let apps = games.map { game in (game: game, bundle: game.playableMacBundle) }.filter { item in
+            guard engines[item.game.titleID] != nil, let bundle = item.bundle,
+                  let compatible = InstalledShaders.matches(bundle, appPath: item.game.appPath) else { return true }
+            if !compatible { marked.insert(item.game.id) }
+            return false
+        }
         let groups = Dictionary(grouping: apps) { item in
             item.bundle == nil ? nil : engines[item.game.titleID]
         }
-        var marked: Set<UUID> = []
         for (engine, items) in groups {
             let checkout = engine?.path ?? repo
             let currentCommit = head(repo: checkout)
