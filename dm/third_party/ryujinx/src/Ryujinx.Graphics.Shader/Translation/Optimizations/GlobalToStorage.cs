@@ -835,7 +835,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 // A plain pointer in a game's uniform buffer has no size word by contract. Using the next
                 // word as its size can make this range claim an address from a different buffer.
-                if (!result.Handle && !IsAddressCb(result.SbCbSlot))
+                // Acceleration structure addresses in c[0][0x900..0x9ff] (DMSH_C0_AS) are also raw pool addresses, not storage buffer descriptors.
+                if ((!result.Handle && !IsAddressCb(result.SbCbSlot)) ||
+                    (result.SbCbSlot == DriverReservedCb && result.SbCbOffset >= (0x900 / 4)))
                 {
                     untraced = true;
                     return;
@@ -1101,9 +1103,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // slot, which no constant buffer of the game has (dmsh_build.py turns it into DMSH_KIND_GMEM_MAP). 1 << GmemMapLog2 entries of GmemMapEntryWords words each,
         // {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, span}, sorted by start; entry 0 is empty (start 0, end 0) and unused entries start at ~0
         public const int GmemMapCbSlot = 0xff;
-        private const int GmemMapLog2 = 13;
+        private const int GmemMapLog2 = 14;
         private const int GmemMapEntryWords = 8;
-        private const int GmemHintShift = 21;
+        private const int GmemHintShift = 22;
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
         // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
@@ -3468,8 +3470,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         }
 
         // c1 supplied by the shader package contains literals. Treating them as a binding can also give later reloads the wrong provenance when a local spill word is reused.
+        // c0[0x900..0x9ff] (DMSH_C0_AS) holds NVN2 acceleration structure guest addresses, not storage buffer descriptors: reads through them go through gmem_map.
         private static bool CanHoldBaseAddress(GtsContext gtsContext, Operand operand) => operand.Type == OperandType.ConstantBuffer &&
-            (operand.GetCbufSlot() != ShaderConstantsCb || !gtsContext.HasEmbeddedConstants);
+            (operand.GetCbufSlot() != ShaderConstantsCb || !gtsContext.HasEmbeddedConstants) &&
+            !(operand.GetCbufSlot() == DriverReservedCb && operand.GetCbufOffset() >= (0x900 / 4));
 
         private static SearchResult GetBaseAddressCbWithOffset(GtsContext gtsContext, Operand baseAddress, Operand offset, int constOffset, bool handle = false)
         {

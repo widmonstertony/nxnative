@@ -48,7 +48,9 @@ static uint64_t num(const char *v, uint64_t dflt) {
 #define DM_GAME_APP_POOL 0ull
 #define DM_GAME_MEM_USED 0x4000000ull
 #define DM_GAME_SYS_RESOURCE 0ull
-#define DM_GAME_MEM_MAP_LIMIT 0
+#endif
+#ifndef DM_GAME_MEM_MAP_LIMIT
+#define DM_GAME_MEM_MAP_LIMIT 1
 #endif
 #ifndef DM_GAME_DISPLAY_VERSIONS
 #define DM_GAME_DISPLAY_VERSIONS {0, 0}

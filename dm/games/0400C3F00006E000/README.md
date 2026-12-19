@@ -211,6 +211,7 @@ On the PQ layer (`DM_HDR_PRESENT_KIND=pq`, the default) the RGB10A2 picture is c
 
 ## Found on this game
 
+- [Removing a few pipelines recompiles most prewarm batches](../../../docs/reference/shaders.md#removing-a-few-pipelines-recompiles-most-prewarm-batches). On 1.9.0, updating nxnative to `4fc1a4fbd` retained 16,438 of 16,537 previous keys and added 886. Only three full batches survived. A Mac replay with partial batch reuse recovered 13 more batches and sent 1,417 of the 17,324 current pipelines to `metal-tt`, down from 14,324 (5m 22.68s to 38.37s on M5, [PR #4119](https://github.com/seedds/nxnative/pull/4119)).
 - [A10X guest instructions](../../../docs/reference/rewriter.md#newer-guest-instructions-fault-on-a10x).
 
 - [The application pool grown by DM_HEAP_EXTRA](../../../docs/reference/memory.md#the-application-pool-grown-by-dm_heap_extra): its heap is total − used − 1.46 GB (`main+0x84790`); not needed for its 4K overlay so far

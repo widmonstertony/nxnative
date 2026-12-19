@@ -157,6 +157,7 @@ HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE",
 #ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
 #endif
+__attribute__((weak)) int front_display_pixels_largest(int *w, int *h) { (void)w; (void)h; return 0; }
 static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
 static int display_res_override(void) {   // DM_DISPLAY_RES's tier in k_buf_max_res; -1 for auto, unset or an unknown value
     const char *e = getenv("DM_DISPLAY_RES");
@@ -170,10 +171,25 @@ static int display_res_override(void) {   // DM_DISPLAY_RES's tier in k_buf_max_
 static uint32_t buf_max_res(int *w, int *h, int *fixed) {
     *w = *h = 0;
     if (fixed) *fixed = 0;
-    if (dm_opmode() != 1) return 1;
+    // Existing TonTon builds may specify a buffer independently of the TV setting.
+    // An explicit upstream choice (including auto) always wins.
+    int largest = 0;
+    const char *legacy = getenv("DM_DISPLAY_BUFFER");
+    if (!getenv("DM_DISPLAY_RES") && legacy && *legacy) {
+        static const char *const names[] = {"720", "1080", "1440", "2160"};
+        for (uint32_t i = 0; i < 4; ++i) if (!strcmp(legacy, names[i])) {
+            if (fixed) *fixed = 1;
+            return i;
+        }
+        largest = !strcmp(legacy, "max") && front_display_pixels_largest(w, h);
+        static atomic_int warned;
+        if (strcmp(legacy, "max") && !atomic_exchange(&warned, 1))
+            LOG("[RED] DM_DISPLAY_BUFFER=%s: using display size", legacy);
+    }
+    if (!largest && dm_opmode() != 1) return 1;
     int ov = display_res_override();
     if (ov >= 0) { if (fixed) *fixed = 1; return (uint32_t)ov; }
-    if (!front_display_pixels(w, h)) return 1;
+    if (!largest && !front_display_pixels(w, h)) return 1;
     if (*w < *h) { int t = *w; *w = *h; *h = t; }
     uint32_t r = 0;
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
@@ -229,7 +245,7 @@ HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR
 #ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int nvn_vrr_available(void) { return 0; }   // hle_nvn.c; builds without NVN have no VRR
 __attribute__((weak)) void nvn_vrr_set(int fps) { (void)fps; }
-__attribute__((weak)) void nvn_ext_swap_itv_set(int itv) { (void)itv; }
+__attribute__((weak)) void nvn_ext_swap_ticks_set(unsigned ticks) { (void)ticks; }
 #endif
 HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: supported when DM_VRR is enabled on a >=120 Hz VRR Mac screen (or DM_VRR=force)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
     (void)disp;
@@ -249,7 +265,7 @@ HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolution
     (void)disp; int w, h, fixed = 0; uint32_t r = buf_max_res(&w, &h, &fixed);
     static atomic_int once;
     if (!atomic_exchange(&once, 1)) {
-        if (fixed) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (docked, DM_DISPLAY_RES)", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+        if (fixed) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (fixed buffer)", k_buf_max_res[r][0], k_buf_max_res[r][1]);
         else LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
     }
     if (out) *out = r; return RES_OK;
@@ -267,22 +283,22 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
 // Donkey Kong Bananza passes (1, fps) for 40..60 fps when VRR is enabled (main+0x2049a8, main+0x2038d0).
 // FINAL FANTASY VII REMAKE INTERGRADE passes (syncInterval, 120) — e.g. (4, 120) for 30 fps — alongside nvnWindowSetPresentInterval(4)
 // even when VRR and 120 Hz are off (main+0x64d4e0): without converting the 120 Hz base clock to 60 Hz vsyncs, NVN interval 4 paces at 15 fps.
-// When VRR is supported, the rate `b / a` paces presentation; when b > 60 (120 Hz base clock), the equivalent 60 Hz interval ceil(a * 60 / b)
-// also paces fixed-refresh presentation (kept across SetDisplayVrrCapability(false), cleared by ClearLayerExtendedSwapInterval or b <= 60).
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces VRR rate or converts >60 Hz base clock to 60 Hz vsyncs", Result, h_vi_ExtSwap,
+// When VRR is supported, the rate `b / a` paces presentation; for fixed refresh keep the interval in 120 Hz ticks so (1,120) and (2,120) stay distinct
+// until the screen rate is known (kept across SetDisplayVrrCapability(false), cleared by ClearLayerExtendedSwapInterval or b <= 60).
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces VRR or fixed refresh in 120 Hz ticks", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
     (void)layer;
     int avail = nvn_vrr_available();
     int vrr_fps = 0;
     if (avail && b > 0 && b <= 120 && (a == 1 || (b > 60 && a > 0 && b / a >= 1))) vrr_fps = b / a;
-    int ext_itv = (a > 0 && b > 60 && b <= 120) ? (a * 60 + b - 1) / b : 0;
+    unsigned ticks = (a > 0 && b > 60 && b <= 120) ? ((uint64_t)a * 120 + b - 1) / b : 0;
     static atomic_int once;
-    if (!vrr_fps && !ext_itv && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    if (!vrr_fps && !ticks && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
     nvn_vrr_set(vrr_fps);
-    nvn_ext_swap_itv_set(ext_itv);
+    nvn_ext_swap_ticks_set(ticks);
     return RES_OK; }
 HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
-    (void)layer; nvn_vrr_set(0); nvn_ext_swap_itv_set(0); return RES_OK; }
+    (void)layer; nvn_vrr_set(0); nvn_ext_swap_ticks_set(0); return RES_OK; }
 // With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
 // the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
 // Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are

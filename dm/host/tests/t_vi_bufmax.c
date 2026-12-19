@@ -23,6 +23,12 @@ static uint32_t ask(int opmode, int dw, int dh, int bw, int bh, const char *env)
 }
 
 int main(void) {
+    setenv("DM_DISPLAY_RES", "1440", 1);
+    assert(ask(1, 3840, 2160, 0, 0, "2160") == 2);
+    assert(ask(0, 3840, 2160, 0, 0, "2160") == 1);
+    setenv("DM_DISPLAY_RES", "auto", 1);
+    assert(ask(1, 1920, 1080, 0, 0, "2160") == 1);
+    unsetenv("DM_DISPLAY_RES");
     // Unset: as before
     assert(ask(1, 3456, 2234, 3840, 2160, NULL) == 2);   // docked on the MacBook's screen: 1440p (2234 rows hold no 2160)
     assert(ask(1, 3840, 2160, 3840, 2160, NULL) == 3);   // docked on the 4K TV: 4K

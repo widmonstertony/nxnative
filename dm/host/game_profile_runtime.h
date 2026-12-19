@@ -30,6 +30,36 @@ typedef struct {
     int ue_texture_pool, enc_thread, shader_key_skip_off, shader_key_skip_len;
     int shared_font_ttf; // -1: SDK/import default
     int nvn_api_major, nvn_api_minor; // -1: SDK default
+    uint64_t mem_alias_align;
+    uint64_t snowdrop_large;
+    uint64_t snowdrop_512k;
+    uint64_t snowdrop_64k;
+    int mem_39bit;
+    int fps_target_mac;
+    int family_compress;
+    int tex_bc_cpu;
+    int nvn_prefetch;
+    int invalidate_wait;
+    int tfx_depth_reversed;
+    int tfx_view_stage;
+    int tfx_view_slot;
+    int tfx_view_size;
+    int tfx_view_vp;
+    int tfx_view_rows;
+    int tfx_view_prev;
+    int tfx_cut_inv;
+    int tfx_glow;
+    int tfx_glow_stage;
+    int tfx_glow_slot;
+    int tfx_jitter;
+    int tfx_jit_p;
+    int tfx_jit_view;
+    int tfx_jit_view_len;
+    int tfx_jit_size;
+    const char *tfx_compose;
+    const char *present_upscale;
+    float tfx_cut_dist;
+    float tfx_cut_deg;
 } dm_game_profile;
 
 const dm_game_profile *dm_profile_list(size_t *count);

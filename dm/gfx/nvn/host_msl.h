@@ -9,5 +9,6 @@
 #import <Metal/Metal.h>
 
 id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id<MTL4Compiler> comp, const char *name, NSError **e);
+const void *host_msl_bytes(const char *name, size_t *len);
 
 #endif

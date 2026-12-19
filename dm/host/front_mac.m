@@ -17,6 +17,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <IOKit/graphics/IOGraphicsTypes.h>
 #import <GameController/GameController.h>
 #include "dm.h"
 #include "desktop_input.h"
@@ -24,6 +25,7 @@
 #include "front_mac_present.h"
 #include "front_mac_input.h"
 #import "front_hdr_apple.h"
+#import "front_mac_prefs.h"
 #include "dm_input.h"
 #include "stick_deadzone.h"
 #include "front.h"
@@ -75,6 +77,19 @@ int front_display_pixels(int *w, int *h) {
     if (a <= 0 || b <= 0) return 0;
     *w = a; *h = b; return 1;
 }
+int front_display_pixels_largest(int *w, int *h) {
+    CGDirectDisplayID screens[32]; uint32_t count = 0;
+    if (CGGetActiveDisplayList(32, screens, &count) != kCGErrorSuccess) return 0;
+    size_t best = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(screens[i]);
+        if (!mode) continue;
+        size_t a = CGDisplayModeGetPixelWidth(mode), b = CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        if (a * b > best) { best = a * b; *w = (int)a; *h = (int)b; }
+    }
+    return best != 0;
+}
 static _Atomic int g_screen_variable_refresh;
 int front_screen_variable_refresh(void) { return g_screen_variable_refresh; }
 static _Atomic int g_screen_builtin = 1;
@@ -83,6 +98,27 @@ static CGDirectDisplayID g_match_id; static CGDisplayModeRef g_match_orig; stati
 static int32_t g_match_pick; static int g_match_pick_vrr;   // main thread: the IO mode ID this host last switched to (valid while g_match_orig != NULL) and whether it is variable-refresh
 static void hdr_screen(NSScreen *screen);
 static void hdr_menu_screen(void); static void hdr_menu_log(const char *why);
+// The current mode's pixel size is the desktop backing store. On a 4K screen set to
+// "looks like 2560x1440" it is 5120x2880. Only a mode marked native identifies the panel.
+static CGSize screen_native_pixels(NSScreen *screen) {
+    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if (!display) return CGSizeZero;
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES});
+    if (!modes) return CGSizeZero;
+    CGSize size = CGSizeZero;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!(CGDisplayModeGetIOFlags(mode) & kDisplayModeNativeFlag)) continue;
+        CGSize px = CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+        if (px.width * px.height > size.width * size.height) size = px;
+    }
+    CFRelease(modes);
+    // Match the orientation AppKit uses for a rotated screen.
+    if ((screen.frame.size.width < screen.frame.size.height) != (size.width < size.height))
+        size = CGSizeMake(size.height, size.width);
+    return size;
+}
+
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
     g_screen_fps = (int)screen.maximumFramesPerSecond;
@@ -213,46 +249,32 @@ static int env_key_listed(const char *list, const char *k) {   // k in a space-s
     return 0;
 }
 static int hdr_listed(const char *list) { return env_key_listed(list, "DM_HDR"); }
-static int launcher_lists_env(const char *env) {
-    NSURL *url = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"dm/launcher.json"];
-    NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
-    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    NSArray *rows = [root isKindOfClass:NSDictionary.class] ? root[@"settings"] : nil;
-    if (![rows isKindOfClass:NSArray.class]) return 0;
-    NSString *want = @(env);
-    for (id row in rows) {
-        if ([row isKindOfClass:NSDictionary.class] && [row[@"env"] isKindOfClass:NSString.class] && [row[@"env"] isEqualToString:want]) return 1;
-    }
-    return 0;
+static NSURL *launcher_json_url(void) {
+    return [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"dm/launcher.json"];
 }
 // Persist the Window › Mute Sound toggle as launcher.DM_AUDIO_MUTE (docs/frontends.md, Saved choices; 0, the tested default, removes it).
 static void mute_save_choice(int muted) {
     const char *state = muted ? "muted" : "unmuted";
-    const char *ignore = getenv("DM_SAVED_CHOICES");
-    if (ignore && !strcmp(ignore, "0")) { LOG("front end: sound %s for this run (DM_SAVED_CHOICES=0)", state); return; }
     CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
-    if (!dom || !launcher_lists_env("DM_AUDIO_MUTE")) { LOG("front end: sound %s for this run (the app's settings do not list it to keep)", state); return; }
-    CFPreferencesSetAppValue(CFSTR("launcher.DM_AUDIO_MUTE"), muted ? CFSTR("1") : NULL, dom);
-    CFPreferencesAppSynchronize(dom);
+    front_mac_save_result r = front_mac_save_choice(launcher_json_url(), dom, "DM_AUDIO_MUTE", nil, muted ? @"1" : nil);
+    if (r == FRONT_MAC_SAVE_IGNORED) { LOG("front end: sound %s for this run (DM_SAVED_CHOICES=0)", state); return; }
+    if (r != FRONT_MAC_SAVE_PERSISTED) { LOG("front end: sound %s for this run (the app's settings do not list it to keep)", state); return; }
     if (env_key_listed(getenv("DM_ENV_FILE_KEYS"), "DM_AUDIO_MUTE") || env_key_listed(getenv("DM_ENV_LAUNCH_KEYS"), "DM_AUDIO_MUTE"))
         LOG("front end: sound %s kept as the saved choice; the next start still takes DM_AUDIO_MUTE from env.txt or its launch environment", state);
     else LOG("front end: sound %s kept as the saved choice for the next start", state);
 }
-// the launcher's saved choice (dm/mac/launcher.c saved_choices), when the app's settings (Info.plist DMSettings) list this value of DM_HDR: the launcher ignores any other
+// Persist the Window › HDR choice as launcher.DM_HDR (docs/frontends.md, Saved choices; Off removes it), when dm/launcher.json offers this value of DM_HDR.
 static void hdr_save_choice(int mode) {
-    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL; CFTypeRef values = NULL;
-    CFTypeRef rules = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMSettings")) : NULL;
-    for (CFIndex i = 0; rules && CFGetTypeID(rules) == CFArrayGetTypeID() && i < CFArrayGetCount(rules) && !values; i++) {
-        CFTypeRef r = CFArrayGetValueAtIndex(rules, i); CFTypeRef e = CFGetTypeID(r) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(r, CFSTR("env")) : NULL;
-        if (e && CFGetTypeID(e) == CFStringGetTypeID() && CFStringCompare(e, CFSTR("DM_HDR"), 0) == kCFCompareEqualTo) values = CFDictionaryGetValue(r, CFSTR("values"));
-    }
-    CFStringRef v = CFStringCreateWithFormat(NULL, NULL, CFSTR("%d"), mode);
-    int listed = values && CFGetTypeID(values) == CFArrayGetTypeID() && CFArrayContainsValue(values, CFRangeMake(0, CFArrayGetCount(values)), v);
-    if (!dom || !listed) { LOG("front end: HDR %s for this run (the app's settings do not list it to keep)", k_hdr_titles[mode].UTF8String); CFRelease(v); return; }
-    CFPreferencesSetAppValue(CFSTR("launcher.DM_HDR"), mode ? v : NULL, dom); CFPreferencesAppSynchronize(dom); CFRelease(v);
+    if (mode < 0 || mode > 2) return;
+    const char *title = k_hdr_titles[mode].UTF8String;
+    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
+    NSString *v = [NSString stringWithFormat:@"%d", mode];
+    front_mac_save_result r = front_mac_save_choice(launcher_json_url(), dom, "DM_HDR", v, mode ? v : nil);
+    if (r == FRONT_MAC_SAVE_IGNORED) { LOG("front end: HDR %s for this run (DM_SAVED_CHOICES=0)", title); return; }
+    if (r != FRONT_MAC_SAVE_PERSISTED) { LOG("front end: HDR %s for this run (the app's settings do not list it to keep)", title); return; }
     if (hdr_listed(getenv("DM_ENV_FILE_KEYS")) || hdr_listed(getenv("DM_ENV_LAUNCH_KEYS")))
-        LOG("front end: HDR %s kept as the saved choice; the next start still takes DM_HDR from env.txt or its launch environment", k_hdr_titles[mode].UTF8String);
-    else LOG("front end: HDR %s kept as the saved choice for the next start", k_hdr_titles[mode].UTF8String);
+        LOG("front end: HDR %s kept as the saved choice; the next start still takes DM_HDR from env.txt or its launch environment", title);
+    else LOG("front end: HDR %s kept as the saved choice for the next start", title);
 }
 static void hdr_menu_log(const char *why) {   // the menu's state, logged when it changes while an HDR mode is chosen (DM_HDR=0 logs nothing new)
     if (!mtl_hdr_requested()) return;
@@ -806,7 +828,7 @@ static void display_awake(int on) {
 // text box, minimized) would stay pressed in the game. The front end releases only what it pressed itself: scripted buttons and sticks have their own path, and the touch is also
 // DM_KEYS / DM_CTL's (hle_hid.c). With DM_PAD_BACKGROUND=1, keyboard and mouse still release on focus loss while controllers stay active and GameController delivers background
 // button-up events; minimizing or opening an in-app modal dialog still releases controllers immediately. When paused controllers resume, each is read as it is now.
-static int g_mouse_down;   // the mouse holds the touch (DmGameView)
+static int g_mouse_down;   // number of touches held by the mouse (DmGameView)
 static BOOL g_mouse_touch_settings;
 // Nothing the controllers pressed stays pressed (focus lost, minimized, modal dialog, or the Home quit prompt open)
 static void pads_release(void) {
@@ -1318,7 +1340,8 @@ static void pads_start(void) {
     if (!g_in.pad_on) { dm_motion_pro_active(0); dm_switch2_active(0); dm_jc1_active(0); }
 }
 
-// Mouse as a single-point touchscreen (front.h dm_touch_set): left button down / drag = finger 0, release = lifted. The content view takes the clicks,
+// Left drag is one finger. Right drag mirrors a second finger across the picture centre for pinches.
+// The first button down owns the touches until it lifts. The content view takes the clicks,
 // not a window-wide event monitor, so clicks on the title bar, the window buttons and the resize edges still reach AppKit.
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
@@ -1326,13 +1349,20 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 #include "front_mac_touchpad.h"
 @interface DmGameView : NSView
 @property(nonatomic) BOOL pauseOnFocusLoss;
+@property(nonatomic) BOOL keepOnTop;
 @property(nonatomic, copy) void (^syncWindowHold)(BOOL, BOOL, BOOL);
+@property(nonatomic, copy) void (^syncKeepOnTop)(BOOL);
 @end
 @implementation DmGameView
 - (void)togglePauseOnFocusLoss:(NSMenuItem *)sender {
     self.pauseOnFocusLoss = !self.pauseOnFocusLoss;
     sender.state = self.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
     if (self.syncWindowHold) self.syncWindowHold(self.pauseOnFocusLoss, self.window.isKeyWindow, self.window.miniaturized);
+}
+- (void)toggleKeepOnTop:(NSMenuItem *)sender {
+    self.keepOnTop = !self.keepOnTop;
+    sender.state = self.keepOnTop ? NSControlStateValueOn : NSControlStateValueOff;
+    if (self.syncKeepOnTop) self.syncKeepOnTop(self.keepOnTop);
 }
 - (void)toggleMuteSound:(NSMenuItem *)sender {
     int muted = !dm_audio_muted();
@@ -1350,6 +1380,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     pads_reassign();
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleKeepOnTop:)) item.state = self.keepOnTop ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleMuteSound:)) item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleStickMotion:)) item.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(reassignPlayers:)) return !g_merge;
@@ -1359,7 +1390,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 - (void)releaseMouseCapture:(id)sender { (void)sender; mouse_capture_end(); }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { (void)e; return mouse_camera_capture_enabled(); }
 - (void)mouseDown:(NSEvent *)e {
-    if (!touchpad_allowed()) return;
+    if (!touchpad_allowed() || g_mouse_down == 2) return;
     NSPoint point = [self convertPoint:e.locationInWindow fromView:nil];
     if (g_touchpad_view && ([g_touchpad_view hitControl:point] == TP_GEAR || g_touchpad_view.settingsOpen)) {
         g_mouse_touch_settings = YES;
@@ -1373,7 +1404,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     if (!desktop_mouse_button(DESKTOP_MOUSE_LEFT, 1)) [self mouseDragged:e];
 }
 - (void)mouseDragged:(NSEvent *)e {
-    if (!touchpad_allowed() || g_mouse_touch_settings || mouse_camera_capture_enabled()) return;
+    if (g_mouse_down == 2 || !touchpad_allowed() || g_mouse_touch_settings || mouse_camera_capture_enabled()) return;
     if (g_desktop.enabled && (!g_desktop.touch || desktop_mouse_bound(&g_desktop, DESKTOP_MOUSE_LEFT))) return;
     NSRect picture = game_picture_rect(self);
     if (NSIsEmptyRect(picture)) return;
@@ -1385,23 +1416,43 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     (void)e;
     desktop_mouse_button(DESKTOP_MOUSE_LEFT, 0);
     g_mouse_touch_settings = NO;
-    if (g_mouse_down) { g_mouse_down = 0; publish_guest_touch(); }
+    if (g_mouse_down == 1) { g_mouse_down = 0; publish_guest_touch(); }
 }
-- (void)rightMouseDown:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 1); }
-- (void)rightMouseUp:(NSEvent *)e { (void)e; desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 0); }
+- (void)rightMouseDown:(NSEvent *)e {
+    if (desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 1) || g_mouse_down || g_mouse_touch_settings ||
+        !touchpad_allowed() || mouse_camera_capture_enabled() || (g_desktop.enabled && !g_desktop.touch)) return;
+    g_mouse_down = 2;
+    [self rightMouseDragged:e];
+}
+- (void)rightMouseDragged:(NSEvent *)e {
+    if (g_mouse_down != 2 || !touchpad_allowed()) return;
+    NSRect picture = game_picture_rect(self);
+    if (NSIsEmptyRect(picture)) return;
+    g_mouse_touch = game_touch_point(0, picture, [self convertPoint:e.locationInWindow fromView:nil]);
+    publish_guest_touch();
+}
+- (void)rightMouseUp:(NSEvent *)e {
+    (void)e;
+    desktop_mouse_button(DESKTOP_MOUSE_RIGHT, 0);
+    if (g_mouse_down == 2) { g_mouse_down = 0; publish_guest_touch(); }
+}
 - (void)otherMouseDown:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_button(DESKTOP_MOUSE_MIDDLE, 1); }
 - (void)otherMouseUp:(NSEvent *)e { if (e.buttonNumber == 2) desktop_mouse_button(DESKTOP_MOUSE_MIDDLE, 0); }
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {
     CAMetalLayer *l = (CAMetalLayer *)self.layer; if (![l isKindOfClass:CAMetalLayer.class] || !self.window) return;
-    l.contentsScale = self.window.backingScaleFactor;
-    NSSize px = [self convertSizeToBacking:self.bounds.size];
-    if (px.width < 1 || px.height < 1) return;
+    CGFloat backing = self.window.backingScaleFactor;
+    l.contentsScale = backing;
+    NSSize px = [self convertSizeToBacking:self.bounds.size]; if (px.width < 1 || px.height < 1) return;
+    int full = win_fullscreen(self.window), hidpi = backing > 1.0;
+    CGSize native = full && hidpi ? screen_native_pixels(self.window.screen) : CGSizeZero;
+    double scale = front_mac_drawable_scale(full, hidpi, px.width, px.height, native.width, native.height);
+    if (scale < 1) px = CGSizeMake(fmax(1.0, round(px.width * scale)), fmax(1.0, round(px.height * scale)));
     if (g_metalfx_4k) {
         // Keep the drawable's aspect and make room for UHD when the physical window is smaller.
-        double scale = fmin(fmax(3840.0 / px.width, 2160.0 / px.height), 8192.0 / fmax(px.width, px.height));
-        px = NSMakeSize(round(px.width * scale), round(px.height * scale));
+        double targetScale = fmin(fmax(3840.0 / px.width, 2160.0 / px.height), 8192.0 / fmax(px.width, px.height));
+        px = NSMakeSize(round(px.width * targetScale), round(px.height * targetScale));
     }
     if (CGSizeEqualToSize(l.drawableSize, px)) return;
     l.drawableSize = px; dm_fstep_settle(); LOG("front end: drawable %.0fx%.0f", px.width, px.height);
@@ -1438,11 +1489,17 @@ static void quit_reply(void) {
     CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
     CFRunLoopWakeUp(rl);
 }
+// The final UnlockExit after message 4 ends the guest. Only AppKit's main thread can finish the pending quit.
+// Returning to the game here lets it start a second teardown while AppKit is still closing the window.
+static _Noreturn void quit_after_unlock(void) {
+    quit_reply();
+    for (;;) pause();   // the main thread owns termination, including when the timeout already queued the reply
+}
 @interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
 @implementation DmAppDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
     (void)a;
-    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_reply)) return NSTerminateNow;
+    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_after_unlock)) return NSTerminateNow;
     if (!atomic_exchange(&g_quit_waiting, 1)) {
         if (g_sync_hold) g_sync_hold();   // release focus-pause / minimize hold so the guest can handle message 4
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC),
@@ -1576,6 +1633,7 @@ static BOOL cheats_copy_build_id(void) {
 @interface DmCheatsPanel : NSObject <NSWindowDelegate, NSTextFieldDelegate, NSSearchFieldDelegate>
 - (void)show;      // create the panel if needed, order it front (not key) and refresh
 - (void)refresh;   // the one refresh for every trigger: shown, a click, Reload, a Cheats-menu toggle, the 1 s timer
+- (void)syncWindowLevel;   // keep the utility panel above the game window when Keep on Top / DM_WINDOW_TOP is active
 - (BOOL)importFiles:(NSArray<NSURL *> *)urls;   // copy dropped / found cheat files into the cheats folder, reload
 @end
 static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Window, kept for the process's lifetime
@@ -1890,6 +1948,7 @@ static NSTextField *panel_note(NSString *text) {
     _panel.title = @"Cheats";
     _panel.releasedWhenClosed = NO;         // the close button only hides (windowShouldClose)
     _panel.floatingPanel = YES;             // above the game window
+    [self syncWindowLevel];
     _panel.becomesKeyOnlyIfNeeded = YES;    // a checkbox click never takes the key window: the game keeps keyboard and controllers
     _panel.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary;   // shows over the fullscreen game too
     _panel.frameAutosaveName = @"DmCheatsPanel";   // place and size remembered (set after the frame is read back: makePanel's end)
@@ -2493,10 +2552,16 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
     dispatch_async(dispatch_get_main_queue(), ^{ if (_upOnDeactivate) [self startTimer]; });
 }
 
+- (void)syncWindowLevel {
+    if (!_panel) return;
+    _panel.level = g_win && g_win.level >= NSFloatingWindowLevel ? g_win.level + 1 : NSFloatingWindowLevel;
+}
+
 // Shown: order the panel front (created first if needed) — orderFront, not makeKeyAndOrderFront, so the game window stays
 // key. While the panel is on screen a ~1 s timer refreshes it
 - (void)show {
     if (!_panel) [self makePanel];
+    [self syncWindowLevel];
     [_panel orderFront:self];
     [self refresh];
     [self startTimer];
@@ -2560,22 +2625,24 @@ void front_run(void (*guest)(void)) {
         static DmWinDelegate *wd; wd = [DmWinDelegate new]; win.delegate = wd;   // windowShouldClose: routes the close button through terminate:; fullscreen failures report here too
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
         win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)
-        // DM_WINDOW_TOP=1 (scripts/regress.py): a host another process starts is not activated (its focus state stays 2), so its window opened behind other apps' windows where
-        // macOS throttles the display link (Breath of the Wild stepped up to 3 vsyncs at boot and stayed at 20 fps). A floating window still pinned to one Space is throttled
-        // the same way when the user switches Spaces; joining every Space needs FullScreenAuxiliary instead of FullScreenPrimary (AppKit forbids combining CanJoinAllSpaces and
-        // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP is set.
+        // DM_WINDOW_TOP=1: floats the window above other apps' windows on its own Space while keeping FullScreenPrimary, so startup DM_FULLSCREEN,
+        // the green button, and ⌃⌘F still work (toggled live via Window › Keep on Top). DM_WINDOW_TOP=spaces (scripts/regress.py): a host another process
+        // starts is not activated (its focus state stays 2), so its window opened behind other apps' windows where macOS throttles the display link (Breath
+        // of the Wild stepped up to 3 vsyncs at boot and stayed at 20 fps), and a floating window pinned to one Space is throttled the same way when the user
+        // switches Spaces; joining every Space needs FullScreenAuxiliary instead of FullScreenPrimary (AppKit forbids combining CanJoinAllSpaces and
+        // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP=spaces is set.
         int want_top = front_mac_window_top(getenv("DM_WINDOW_TOP"));
         const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
         int asked_fs = front_mac_want_fullscreen(fs, 0);
         int want_fs = front_mac_want_fullscreen(fs, want_top);
-        if (want_top) {
+        if (want_top == FRONT_MAC_TOP_SPACES) {
             win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-            win.level = NSFloatingWindowLevel;
         } else {
             // Fullscreen: without FullScreenPrimary the green button only zooms the window. The present path already scales
             // the game picture to fit the drawable with black bars around it, so fullscreen keeps the game's aspect ratio.
             win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         }
+        if (want_top) win.level = NSFloatingWindowLevel;
         // Scripted controller input and DM_PAD_BACKGROUND=1 reach the game independently of the Mac key window. Keep the guest in focus by default so a desktop
         // focus change cannot pause or freeze its world while a script or background controller plays it. DM_FOCUS_KEEP=0 opts back into desktop focus changes.
         g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"),
@@ -2584,6 +2651,12 @@ void front_run(void (*guest)(void)) {
         DmGameView *v = [[DmGameView alloc] initWithFrame:r];
         win.contentView = v;
         v.pauseOnFocusLoss = front_mac_pause_on_focus_loss(getenv("DM_PAUSE_ON_FOCUS_LOSS"), g_focus_keep) != 0;
+        v.keepOnTop = want_top != FRONT_MAC_TOP_OFF;
+        v.syncKeepOnTop = ^(BOOL on) {
+            win.level = on ? NSFloatingWindowLevel : NSNormalWindowLevel;
+            if (g_cheats_panel) [g_cheats_panel syncWindowLevel];
+            LOG("front end: keep window on top: %s", on ? "on" : "off");
+        };
         __block int hold = FRONT_MAC_WINDOW_RUNNING;
         void (^sync_hold)(BOOL, BOOL, BOOL) = ^(BOOL pause_on_focus_loss, BOOL key, BOOL minimized) {
             int next = front_mac_window_hold(pause_on_focus_loss, key, minimized, g_text_box, atomic_load(&g_quit_waiting));
@@ -2669,11 +2742,15 @@ void front_run(void (*guest)(void)) {
         desktop_configure();
         win.acceptsMouseMovedEvents = YES;
         [NSApp activateIgnoringOtherApps:YES];
-        // DM_WINDOW_TOP=1 orders the floating window in front without activation; the log still records every visibility change either way
+        // DM_WINDOW_TOP orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
             [win orderFrontRegardless];
-            LOG("front end: window kept in front, on every Space (DM_WINDOW_TOP)");
-            if (asked_fs) LOG("front end: ignoring DM_FULLSCREEN while DM_WINDOW_TOP is set");
+            if (want_top == FRONT_MAC_TOP_SPACES) {
+                LOG("front end: window kept in front, on every Space (DM_WINDOW_TOP=spaces)");
+                if (asked_fs) LOG("front end: ignoring DM_FULLSCREEN while DM_WINDOW_TOP=spaces");
+            } else {
+                LOG("front end: window kept in front, fullscreen still allowed (DM_WINDOW_TOP=1)");
+            }
         }
         // Covered, the display link would pace the game at that rate (Star Fox: 333 ms frames while the player typed in another app), so the present thread paces presents by the
         // host's clock until the window is visible again (nvn_mtl.m link_sync). The state is read once more a second after opening: a window that opens behind another and stays
@@ -2709,6 +2786,10 @@ void front_run(void (*guest)(void)) {
             dispatch_async(dispatch_get_main_queue(), ^{ [g_cheats_menu showPanel:nil]; });
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
         [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        NSMenuItem *top_item = [wm addItemWithTitle:@"Keep on Top"
+                                             action:want_top == FRONT_MAC_TOP_SPACES ? nil : @selector(toggleKeepOnTop:) keyEquivalent:@""];
+        top_item.target = v;
+        top_item.state = v.keepOnTop ? NSControlStateValueOn : NSControlStateValueOff;
         NSMenuItem *pause_item = [wm addItemWithTitle:@"Pause When Unfocused"
                                                action:g_focus_keep ? nil : @selector(togglePauseOnFocusLoss:) keyEquivalent:@""];
         pause_item.target = v;
@@ -2796,14 +2877,13 @@ void front_run(void (*guest)(void)) {
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; kbd_release(); }];
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged handler:^NSEvent *(NSEvent *e) { mouse_capture_motion(e); return e; }];
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
-        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
-        // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
-        // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) [v fitDrawable]; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
+        // Refit even if AppKit kept the view size and backing scale across a fullscreen or screen change.
         [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); [v fitDrawable]; layer_opaque_sync(win.screen, 0); screen_match_apply(); win.level = v.keepOnTop ? NSFloatingWindowLevel : NSNormalWindowLevel; if (g_cheats_panel) [g_cheats_panel syncWindowLevel]; dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
@@ -2962,7 +3042,13 @@ void front_gpu_lost(void) {
             [a addButtonWithTitle:@"Quit"];
             // An app opened in the background would leave the alert behind other apps' windows, and DM_WINDOW_TOP's floating game window would cover it
             [NSApp activateIgnoringOtherApps:YES];
-            [a layout]; NSWindow *game = g_win; if (game && a.window.level <= game.level) a.window.level = game.level + 1;
+            [a layout];
+            NSWindow *game = g_win;
+            if (game) {
+                NSWindowLevel need = game.level + 1;
+                if (need < NSModalPanelWindowLevel) need = NSModalPanelWindowLevel;
+                if (a.window.level < need) a.window.level = need;
+            }
             [a runModal];
             exit(70);
         };

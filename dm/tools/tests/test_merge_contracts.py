@@ -143,9 +143,11 @@ class ObservationABI(unittest.TestCase):
         header = (REPO / 'dm/host/dm.h').read_text()
         ids = dict((k, int(v)) for k, v in re.findall(r'\b(OBS_[A-Z_]+)\s*=\s*(\d+)', header))
         self.assertEqual(len(ids.values()), len(set(ids.values())))
-        self.assertEqual(ids['OBS_ZA_CLOCK_DELTA'], 26)
-        self.assertEqual(ids['OBS_ARCEUS_TASK_TRACE'], 36)
-        self.assertEqual(ids['OBS_UE_REGION'], 37)
+        self.assertEqual(ids['OBS_ZA_CLOCK_DELTA'], 30)
+        self.assertEqual(ids['OBS_ARCEUS_TASK_TRACE'], 40)
+        self.assertEqual(ids['OBS_UE_REGION'], 26)
+        self.assertEqual(ids['OBS_RE_ENGINE_REGION'], 41)
+        self.assertEqual(ids['OBS_MAX'], 42)
         tree = ast.parse((REPO / 'dm/tools/patch_nso.py').read_text())
         emitted = {}
         for node in tree.body:

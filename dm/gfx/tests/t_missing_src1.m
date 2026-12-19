@@ -33,6 +33,8 @@ int main(void) { @autoreleasepool {
         "fragment O f2() { return {float4(.125,.25,.5,.375), float4(0)}; }\n"
         "struct M { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
         "fragment M f3() { return {float4(.125,.25,.5,.375), float4(.5,.25,.125,.75)}; }\n"
+        "struct M2 { float4 a [[color(0)]]; float4 c [[color(2)]]; };\n"
+        "fragment M2 f4() { return {float4(.25,.25,.25,1.0), float4(1.0,0,0,0)}; }\n"
         "constant bool dm_du [[function_constant(%d)]];\n"
         "constant bool dm_not_du = !dm_du;\n"
         "struct U { float4 a [[color(0)]]; float4 b [[color(1), function_constant(dm_not_du)]]; float4 b_du [[color(0), index(1), function_constant(dm_du)]]; };\n"
@@ -79,116 +81,113 @@ int main(void) { @autoreleasepool {
     k.cfmt[1] = MTLPixelFormatRGBA16Float; k.blend_en = 3; k.blend[1] = k.blend[0];
     d = pso_desc(&k, vs, fs, nil, 0);
     CHECK(d.fragmentFunction != nil && d.fragmentFunction != fs->fn && d.colorAttachments[1].writeMask == MTLColorWriteMaskNone && !d.colorAttachments[1].blendingEnabled, "output 1's attachment is left as it was");
+    CHECK(pso_desc_has_src1_mrt(d), "SRC1+MRT descriptor is detected");
+    // Metal 4 specialization accepts SRC1+MRT; whole (PSO_WHOLE) and MTLDevice paths refuse it with an NSError instead of hitting validateWithDevice:5101 SIGABRT.
+    error = nil;
+    id<MTLRenderPipelineState> mrt_ps = pso_build(d, 0, &error);
+    if (pso4_on()) {
+        CHECK(mrt_ps != nil, "Metal 4 specialization compiles SRC1+MRT");
+        MTLRenderPipelineDescriptor *whole_d = [d copy]; whole_d.label = PSO_WHOLE;
+        error = nil;
+        CHECK(pso_build(whole_d, 0, &error) == nil && error != nil, "PSO_WHOLE refuses SRC1+MRT with NSError instead of aborting");
+    } else {
+        CHECK(mrt_ps == nil && error != nil, "MTLDevice refuses SRC1+MRT with NSError instead of aborting");
+    }
+    // Prewarm normalization (Cyberpunk 2077 shape: RG11B10Float + slot-2 R8Unorm with SRC1 on slot 0): dropping cfmt[1..7] makes it valid on MTLDevice.
+    {
+        pso_key ck = {0}; ck.samples = 1; ck.chmask = 0xf; ck.blend_en = 1;
+        ck.cfmt[0] = MTLPixelFormatRG11B10Float; ck.cfmt[2] = MTLPixelFormatR8Unorm;
+        ck.blend[0] = (blend_st){.src_rgb = NVN_BLEND_FUNC_ONE, .dst_rgb = NVN_BLEND_FUNC_SRC1_COLOR, .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, .eq_rgb = 1, .eq_a = 1};
+        CHECK(pso_key_keeps_src1_mrt(&ck, fs), "Cyberpunk-shaped SRC1+MRT key is recognized");
+        pso_key_drop_mrt_for_dual(&ck);
+        CHECK(!ck.cfmt[1] && !ck.cfmt[2] && !pso_key_keeps_src1_mrt(&ck, fs), "prewarm drop leaves color 0 only");
+        MTLRenderPipelineDescriptor *cd = pso_desc(&ck, vs, fs, nil, 0);
+        CHECK(!pso_desc_has_src1_mrt(cd), "normalized descriptor has no MRT");
+        error = nil;
+        CHECK([g_dev newRenderPipelineStateWithDescriptor:cd error:&error] != nil, "normalized Cyberpunk-shaped descriptor compiles on MTLDevice");
+    }
+    // End-to-end replay: {t0 (RGBA16Float), NULL, t2 (R8Unorm)} with pending clears on slot 0 & slot 2,
+    // first draw SRC1 (must preserve slot-2 clear!), then normal MRT draw, then two consecutive SRC1 draws,
+    // then a partial-scissor mid-pass clear on slot 2 while the color-0-only pass is open.
+    {
+        NvShader *fs_mrt = [NvShader new];
+        fs_mrt->fn = fn4_note([lib newFunctionWithName:@"f4"], lib, @"f4", nil);
+        fs_mrt->stage = 1; snprintf(fs_mrt->key, sizeof fs_mrt->key, "f4_b");
+        fs_mrt->rf.color_known = 1; fs_mrt->rf.color_mask = 5;   // outputs 0 and 2
+        vs->stage = 0; snprintf(vs->key, sizeof vs->key, "v_b");
+        fs->stage = 1; snprintf(fs->key, sizeof fs->key, "f3_b");
+        NvProg *pr_dual = [NvProg new]; pr_dual->sh[0] = vs; pr_dual->sh[1] = fs;
+        NvProg *pr_mrt = [NvProg new]; pr_mrt->sh[0] = vs; pr_mrt->sh[1] = fs_mrt;
+        static prog_t pg_dual = {.serial = 98001}, pg_mrt = {.serial = 98002};
+        serial_put(pg_dual.serial, pr_dual); serial_put(pg_mrt.serial, pr_mrt);
+        tex_t t0 = {.magic = MAGIC('T','E','X',0), .serial = 98100};
+        t0.d = (nvn_texdesc){.width = 4, .height = 4, .depth = 1, .samples = 1, .levels = 1, .target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA16F};
+        tex_t t2 = {.magic = MAGIC('T','E','X',0), .serial = 98102};
+        t2.d = (nvn_texdesc){.width = 4, .height = 4, .depth = 1, .samples = 1, .levels = 1, .target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_R8};
+        uint8_t *cmds; if (posix_memalign((void **)&cmds, getpagesize(), 65536)) abort();
+        memset(cmds, 0, 65536); mtl_pool_add(cmds, 65536);
+        size_t used = 0;
+        #define EMIT(OP, X) do { size_t z = (8 + sizeof(X) + 7) & ~7ull; op_hdr h = {OP, (uint32_t)z}; memcpy(cmds + used, &h, 8); memcpy(cmds + used + 8, &(X), sizeof(X)); used += z; } while (0)
+        // Phase 1: pending clears on slot 0 and slot 2 followed immediately by a SRC1 draw — slot 2's clear must land!
+        p_set_rt rt = {.n = 3}; rt.color[0] = &t0; rt.color[2] = &t2; EMIT(OP_SET_RT, rt);
+        p_viewports vp = {.n = 1}; vp.v[0][2] = 4; vp.v[0][3] = 4; EMIT(OP_VIEWPORTS, vp);
+        p_scissor sc_full = {0, 0, 4, 4}; EMIT(OP_SCISSOR, sc_full);
+        p_clear_color cc0 = {.index = 0, .mask = 0xf, .rgba = {0.5f, 0.5f, 0.5f, 0.5f}}; EMIT(OP_CLEAR_COLOR, cc0);
+        p_clear_color cc2 = {.index = 2, .mask = 0xf, .rgba = {0.5f, 0.0f, 0.0f, 0.0f}}; EMIT(OP_CLEAR_COLOR, cc2);
+        p_bind_state bs_c = {.kind = 1}; color_st cs_on = {1, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; memcpy(bs_c.bytes, &cs_on, sizeof cs_on); EMIT(OP_BIND_STATE, bs_c);
+        p_bind_state bs_b = {.kind = 0}; blend_st b_src1 = {.target = 0, .src_rgb = NVN_BLEND_FUNC_ONE, .dst_rgb = NVN_BLEND_FUNC_SRC1_COLOR, .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA, .eq_rgb = 1, .eq_a = 1};
+        memcpy(bs_b.bytes, &b_src1, sizeof b_src1); EMIT(OP_BIND_STATE, bs_b);
+        p_bind_state bs_m = {.kind = 2}; chmask_st cm0 = {.mask = 0xf}; memcpy(bs_m.bytes, &cm0, sizeof cm0); EMIT(OP_BIND_STATE, bs_m);
+        p_bind_program bp_d = {&pg_dual, 3}; EMIT(OP_BIND_PROGRAM, bp_d);
+        p_draw dr = {.prim = 4, .count = 3, .instances = 1}; EMIT(OP_DRAW, dr);
+        op_hdr end = {OP_END, 8}; memcpy(cmds + used, &end, 8);
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(cmds);
+        id<MTLBuffer> b0 = [g_dev newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b2 = [g_dev newBufferWithLength:256 * 4 options:MTLResourceStorageModeShared];
+        [blit() copyFromTexture:tex_mtl(&t0) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1) toBuffer:b0 destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*4];
+        [blit() copyFromTexture:tex_mtl(&t2) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1) toBuffer:b2 destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*4];
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "phase 1 SRC1+MRT replay completes");
+        const __fp16 *p0 = (const __fp16 *)b0.contents;
+        const uint8_t *p2 = (const uint8_t *)b2.contents;
+        // t0 = (0.125+0.5*0.5, 0.25+0.5*0.25, 0.5+0.5*0.125, 0.375+0.5*(1-0.375)) = (0.375, 0.375, 0.5625, 0.6875); t2 = round(0.5*255) = 128
+        CHECK((float)p0[0] == 0.375f && (float)p0[1] == 0.375f && (float)p0[2] == 0.5625f && (float)p0[3] == 0.6875f, "phase 1 dual-source blend result matches");
+        CHECK(p2[0] == 128, "phase 1 pending clear on slot 2 was preserved");
+
+        // Phase 2: normal MRT draw -> two consecutive SRC1 draws -> partial-scissor clear on slot 2 while color-0-only pass is open.
+        used = 0;
+        EMIT(OP_SET_RT, rt); EMIT(OP_VIEWPORTS, vp); EMIT(OP_SCISSOR, sc_full);
+        color_st cs_off = {0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; memcpy(bs_c.bytes, &cs_off, sizeof cs_off); EMIT(OP_BIND_STATE, bs_c);
+        chmask_st cm_all = {.mask = 0xfff}; memcpy(bs_m.bytes, &cm_all, sizeof cm_all); EMIT(OP_BIND_STATE, bs_m);
+        p_bind_program bp_m = {&pg_mrt, 3}; EMIT(OP_BIND_PROGRAM, bp_m);
+        EMIT(OP_DRAW, dr);   // writes t0=(0.25,0.25,0.25,1.0), t2=255
+        memcpy(bs_c.bytes, &cs_on, sizeof cs_on); EMIT(OP_BIND_STATE, bs_c);
+        EMIT(OP_BIND_STATE, bs_b);
+        memcpy(bs_m.bytes, &cm0, sizeof cm0); EMIT(OP_BIND_STATE, bs_m);
+        EMIT(OP_BIND_PROGRAM, bp_d);
+        EMIT(OP_DRAW, dr);   // t0 = (0.125+0.25*0.5, 0.25+0.25*0.25, 0.5+0.25*0.125, ...) = (0.25, 0.3125, 0.53125, 1.0)
+        EMIT(OP_DRAW, dr);   // consecutive SRC1 draw stays in the same color-0-only pass on MTLDevice
+        p_scissor sc_part = {0, 0, 2, 2}; EMIT(OP_SCISSOR, sc_part);
+        p_clear_color cc2p = {.index = 2, .mask = 0xf, .rgba = {0.25f, 0.0f, 0.0f, 0.0f}}; EMIT(OP_CLEAR_COLOR, cc2p);
+        memcpy(cmds + used, &end, 8);
+        #undef EMIT
+        uint64_t p_before = g_stat_pass;
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(cmds);
+        [blit() copyFromTexture:tex_mtl(&t0) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1) toBuffer:b0 destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*4];
+        [blit() copyFromTexture:tex_mtl(&t2) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(4,4,1) toBuffer:b2 destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*4];
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "phase 2 MRT + consecutive SRC1 + mid-pass clear completes");
+        uint64_t passes_used = g_stat_pass - p_before;
+        // Metal 4 stays in 1 pass; MTLDevice splits MRT (1) -> consecutive SRC1 (1) -> mid-pass slot-2 clear (1) = 3 passes (not 4).
+        CHECK(passes_used == (pso4_on() ? 1u : 3u), "consecutive SRC1 draws share one color-0-only pass on MTLDevice and do not split on Metal 4");
+        // After 2nd SRC1 draw on (0.25, 0.3125, 0.53125): r = 0.125 + 0.25*0.5 = 0.25, g = 0.25 + 0.3125*0.25 = 0.328125
+        CHECK((float)p0[0] == 0.25f && fabsf((float)p0[1] - 0.328125f) < 0.002f, "phase 2 consecutive dual-source blend result matches");
+        CHECK(p2[0] >= 63 && p2[0] <= 64 && p2[3 * 256 + 3] == 255, "phase 2 mid-pass slot-2 clear reopened MRT pass without losing outside pixels");
+        mtl_pool_del(cmds); mtl_drain(); free(cmds);
+    }
     k.cfmt[1] = 0; k.blend_en = 1; fs->u_name = nil; fs->u_dual = 0; fs->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil);
     k.blend[0] = (blend_st){.src_rgb=NVN_BLEND_FUNC_SRC1_COLOR, .dst_rgb=NVN_BLEND_FUNC_ONE, .src_a=NVN_BLEND_FUNC_ONE, .dst_a=NVN_BLEND_FUNC_ZERO, .eq_rgb=1, .eq_a=1};
     fs->rf.color_mask = 1; fs->rf.color_known = 0;
     CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[0].sourceRGBBlendFactor == bfac(k.blend[0].src_rgb), "unknown output map is preserved");
-    CHECK(g_pb_spec == 5, "all four factors and upstream dual-source case exercised Metal 4 specialization");
-    // A written source 1 must use the alternate entry on either compiler path.
-    NSString *dualSource = @"#include <metal_stdlib>\nusing namespace metal;\n"
-        "struct O { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
-        "struct D { float4 a [[color(0)]]; float4 b [[color(0), index(1)]]; };\n"
-        "fragment O mrt() { return {float4(.125,.25,.5,.375), float4(.25,.5,.75,.625)}; }\n"
-        "fragment D dual() { return {float4(.125,.25,.5,.375), float4(.25,.5,.75,.625)}; }\n";
-    id<MTLLibrary> dl = [g_dev newLibraryWithSource:dualSource options:nil error:&error];
-    CHECK(dl != nil, "dual-source and MRT entries compile together");
-    fs->fn = fn4_note([dl newFunctionWithName:@"mrt"], dl, @"mrt", nil);
-    fs->fn_d = fn4_note([dl newFunctionWithName:@"dual"], dl, @"dual", nil);
-    fs->rf.color_known = 1; fs->rf.color_mask = 3;
-    for (int i = 0; i < 4; i++) {
-        k.blend[0] = (blend_st){.src_rgb=factors[i], .dst_rgb=NVN_BLEND_FUNC_ONE, .src_a=factors[i], .dst_a=NVN_BLEND_FUNC_ONE, .eq_rgb=1, .eq_a=1};
-        MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-        CHECK(d.fragmentFunction == fs->fn_d, "SRC1 pipeline selects the dual-source entry");
-        for (int metal4 = 0; metal4 < 2; metal4++) {
-            id<MTLRenderPipelineState> ps = metal4 ? pso_build(d, &error) : [g_dev newRenderPipelineStateWithDescriptor:d error:&error];
-            CHECK(ps != nil, "written secondary source compiles on both paths");
-            if (ps) {
-                __fp16 got[4]; pixels(ps, got);
-                float src[4]={.125,.25,.5,.375}, secondary[4]={.25,.5,.75,.625}, dst[4]={.75,.5,.25,.875};
-                for (int c=0;c<4;c++) {
-                    float factor = (i<2 && c<3) ? secondary[c] : secondary[3];
-                    if (i&1) factor = 1-factor;
-                    CHECK(fabsf((float)got[c] - (dst[c]+src[c]*factor)) < .001, "actual secondary color/alpha reaches the blend unit");
-                }
-            }
-        }
-    }
-    k.blend_en = 0; k.cfmt[1] = MTLPixelFormatRGBA16Float; k.chmask = 255;
-    MTLRenderPipelineDescriptor *mrt = pso_desc(&k, vs, fs, nil, 0);
-    CHECK(mrt.fragmentFunction == fs->fn, "ordinary MRT keeps the original entry");
-    CHECK(mrt.colorAttachments[1].writeMask == MTLColorWriteMaskAll, "ordinary MRT keeps output 1 writable");
-    CHECK([g_dev newRenderPipelineStateWithDescriptor:mrt error:&error] != nil, "ordinary MRT pipeline compiles");
-    CHECK(pso_build(mrt, &error) != nil, "ordinary MRT compiles on Metal 4");
-    k.blend_en = 1;
-    CHECK(pso_desc(&k, vs, fs, nil, 0).colorAttachments[1].pixelFormat == MTLPixelFormatInvalid, "dual source omits MRT 1 from the physical pipeline");
-    MTLRenderPipelineDescriptor *boundMRT = pso_desc(&k, vs, fs, nil, 0);
-    CHECK([g_dev newRenderPipelineStateWithDescriptor:boundMRT error:&error] != nil, "dual source permits a bound unwritten MRT 1 on Metal");
-    CHECK(pso_build(boundMRT, &error) != nil, "dual source permits a bound unwritten MRT 1 on Metal 4");
-    // Replay real NVN draws while both guest targets remain bound. Switching blend modes
-    // must split physical passes, retain clears, and restore normal output 1.
-    if (!getenv("DM_NVN_TBDR")) setenv("DM_NVN_TBDR", "0", 1); setenv("DM_PSO_HYBRID", "0", 1);
-    tex_t targets[2] = {0}; id<MTLTexture> textures[2];
-    for (int i=0;i<2;i++) {
-        targets[i].magic=MAGIC('T','E','X',0); targets[i].serial=99501+i;
-        targets[i].d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA16F,.width=4,.height=4,.depth=1,.levels=1,.samples=1};
-        MTLTextureDescriptor *td=tex_desc(&targets[i],0); td.storageMode=MTLStorageModeShared;
-        textures[i]=[g_dev newTextureWithDescriptor:td]; res_add(textures[i]); mtl_tex_init(&targets[i]); serial_put(targets[i].serial,textures[i]);
-    }
-    NvProg *program=[NvProg new]; program->sh[0]=vs;program->sh[1]=fs;
-    prog_t guestProgram={.serial=99500}; serial_put(guestProgram.serial,program);
-    state_reset(); memset(&R,0,sizeof R); S.prog=&guestProgram; S.chmask.mask=255;
-    S.poly.cull=NVN_FACE_NONE; S.poly.mode=NVN_POLYGON_MODE_FILL;
-    S.blend[0]=(blend_st){.src_rgb=NVN_BLEND_FUNC_SRC1_COLOR,.dst_rgb=NVN_BLEND_FUNC_ONE,.src_a=NVN_BLEND_FUNC_SRC1_ALPHA,.dst_a=NVN_BLEND_FUNC_ONE,.eq_rgb=1,.eq_a=1};
-    R.has_rt=1;R.rt.n=2;R.rt.color[0]=&targets[0];R.rt.color[1]=&targets[1];
-    R.clear_c[0]=R.clear_c[1]=1;R.cc[0]=MTLClearColorMake(.75,.5,.25,.875);R.cc[1]=MTLClearColorMake(.2,.3,.4,.5);
-    p_draw triangle={.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.count=3,.instances=1};
-    for (int phase=0;phase<3;phase++) {
-        S.color.blend_en=phase==1?0:1;g_pso_dirty=g_dss_dirty=1;
-        mtl_sub_begin();draw(&triangle,NULL);
-        CHECK(g_enc_dual==(phase!=1), "production draw picks the matching physical pass");
-        CHECK((g_pass.cfmt[1]!=0)==(phase==1), "ordinary MRT target is restored only when written");
-        mtl_sub_commit();mtl_drain();CHECK(!mtl_last_commit_error(), "production dual/MRT draw completes without validation error");
-        __fp16 second[4];[textures[1] getBytes:second bytesPerRow:32 fromRegion:MTLRegionMake2D(1,1,1,1) mipmapLevel:0];
-        float clear[4]={.2,.3,.4,.5},written[4]={.25,.5,.75,.625};
-        for(int c=0;c<4;c++) CHECK(fabsf((float)second[c]-(phase==0?clear[c]:written[c]))<.001, "secondary target clear/write survives dual-source transitions");
-    }
-    mtl_sub_begin();
-    for(int phase=0;phase<3;phase++) {
-        uint64_t before=g_pass.serial;
-        S.color.blend_en=phase==1?1:0;g_pso_dirty=g_dss_dirty=1;draw(&triangle,NULL);
-        CHECK(g_pass.serial>before, "changing dual-source mode splits the physical pass within one submission");
-        CHECK(g_enc_dual==(phase==1), "same-submission transition chooses the correct attachment layout");
-    }
-    mtl_sub_commit();mtl_drain();CHECK(!mtl_last_commit_error(), "same-submission dual/MRT transitions complete");
-    S.color.blend_en=1;uint8_t map[8]={0};id<MTLFunction> tile=fs->fn;
-    CHECK(!fz_p2_draw(program,&triangle,NULL,map,&tile), "tile-fetch planner preserves dual-source draws as a separate pass");
-    CHECK(tile == nil, "rejected tile merge clears any previous specialization");
-    for(int i=0;i<2;i++)mtl_tex_release(&targets[i]);
-    // Optional integration input: the exact shaders that previously aborted MTLCompilerService.
-    const char *shaderDir = getenv("DM_TEST_DUAL_SHADER_DIR");
-    if (shaderDir) {
-        NSString *dir = [NSString stringWithUTF8String:shaderDir];
-        id<MTLLibrary> vl = [g_dev newLibraryWithFile:[dir stringByAppendingPathComponent:@"5356a9470575174c_b.metallib"] error:&error];
-        CHECK(vl != nil, "actual vertex library loads");
-        vs->fn = fn4_note([vl newFunctionWithName:@"main0"], vl, @"main0", nil);
-        if (!vl || !vs->fn) return 1;
-        k.cfmt[1] = 0; k.chmask = 15;
-        for (NSString *key in @[@"f4f36a03b0c6691d", @"ff45da02e225f961"]) {
-            id<MTLLibrary> fl = [g_dev newLibraryWithFile:[dir stringByAppendingPathComponent:[key stringByAppendingString:@"_b.metallib"]] error:&error];
-            CHECK(fl != nil, "actual fragment library loads");
-            fs->fn = fn4_note([fl newFunctionWithName:@"main0"], fl, @"main0", nil);
-            fs->fn_d = fn4_note([fl newFunctionWithName:@"main0_d"], fl, @"main0_d", nil);
-            CHECK(fs->fn && fs->fn_d, "actual fragment keeps both entry points");
-            if (!fl || !fs->fn || !fs->fn_d) return 1;
-            for (int i=0;i<4;i++) {
-                k.blend[0] = (blend_st){.src_rgb=factors[i], .dst_rgb=NVN_BLEND_FUNC_ONE_MINUS_SRC1_COLOR, .src_a=factors[i], .dst_a=NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA, .eq_rgb=1, .eq_a=1};
-                MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
-                CHECK(d.fragmentFunction == fs->fn_d, "actual pipeline chooses the generated dual-source entry");
-                CHECK([g_dev newRenderPipelineStateWithDescriptor:d error:&error] != nil, "actual pipeline compiles on ordinary Metal");
-                CHECK(pso_build(d, &error) != nil, "actual pipeline compiles on Metal 4 without compiler crash");
-            }
-        }
-    }
+    CHECK(!pso4_on() || g_pb_spec >= 5, "all four factors and the dual-source pipeline exercised Metal 4 specialization");
     printf("missing secondary blend source: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

@@ -659,6 +659,33 @@ void main() {
         self.assertIn('float dm_bias_1(float x)', fixed)
         self.assertIn('dm_bias_1(dm_bias)', fixed)
 
+    def test_es100_matrix_and_selection_helpers(self):
+        src = b"""#version 100
+attribute vec2 pos;
+uniform mat4 m;
+highp mat4 transpose(highp mat4 x) { return x * 2.0; }
+vec2 select(vec2 a, vec2 b, bvec2 mask) { return mask.x ? a : b; }
+void main() { gl_Position = transpose(m) * vec4(select(pos, -pos, lessThan(pos, vec2(0.0))), 0.0, 1.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'vert', '0237' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_transpose', msl)
+            self.assertIn('dm_select', msl)
+
+    def test_es100_extension_lod(self):
+        src = b"""#version 100
+#extension GL_EXT_shader_texture_lod : enable
+precision highp float;
+uniform sampler2D tex;
+uniform samplerCube sky;
+void main() { gl_FragColor = texture2DLodEXT(tex, vec2(0.5), 1.0) + textureCubeLodEXT(sky, vec3(1.0), 2.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0238' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)
@@ -839,6 +866,36 @@ class JobScheduling(unittest.TestCase):
             self.assertEqual(overlap, [])
             self.assertEqual(len(calls), len(set(calls)))
             self.assertEqual(recorded, {f'{key}_vert': 'ok'})
+
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        import io
+        frag = (b'#version 320 es\nprecision highp float;\nin vec3 v;\nout vec4 c;\n'
+                b'void main() { c = vec4(normalize(v), max(0.0, v.x)); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 's'; src.mkdir()
+            (src / 'n.frag').write_bytes(frag)
+            res = gl_shaders.translate(frag, 'frag', '0000000000000001', str(root))
+            self.assertIsInstance(res, tuple, res)
+            msl = Path(res[0]).read_text()
+            self.assertIn('precise::normalize(', msl)
+            self.assertNotIn('fast::normalize(', msl)
+            self.assertIn('precise::max(', msl)
+            seen = []
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                seen.append((sdk, list(extra)))
+                lib = Path(out_dir) / 'gl_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['gl_shaders.py', str(src), str(out)]), \
+                 mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+                 mock.patch.object(sys, 'stdout', io.StringIO()):
+                gl_shaders.main()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], 'macosx')
+            self.assertIn('-fmetal-math-mode=relaxed', seen[0][1])
 
 
 def gpu_fixture(out):

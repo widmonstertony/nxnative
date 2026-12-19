@@ -191,6 +191,9 @@ static int g_guest_count;
 static void publish_guest_touch(void) {
     dm_touch points[16]; int count = 0;
     if (g_mouse_down) points[count++] = g_mouse_touch;
+    // Real contacts have IDs 1..15. Mirror a right-click only when a slot is free.
+    if (g_mouse_down == 2 && g_guest_count < 15)
+        points[count++] = (dm_touch){16, fminf(1 - g_mouse_touch.x, 0.999f), fminf(1 - g_mouse_touch.y, 0.999f)};
     memcpy(points + count, g_guest_contacts, g_guest_count * sizeof *points);
     dm_touch_set(points, count + g_guest_count);
 }
