@@ -36,6 +36,35 @@ displaced save is kept in the local save backups. The automatic settings
 row does not yet offer a conflict picker. If iCloud is unavailable the
 game can continue with its local save.
 
+## Independent phone builds
+
+For an Air or Duo build, use the same signed app identifier, Development
+environment and private container as the existing library. Build the embedded
+engines with `scripts/build_tonton_compatible_framework.py`. Older Metal 4
+engines need the CloudKit transport inside each framework. The session
+adapter drains the sender and releases the store on return to the shelf.
+The first launch after this upgrade uses a fresh local comparison baseline
+while keeping the same remote record. If both sides already have different
+progress, play continues locally and neither side is replaced.
+
+Run `python3 scripts/tonton_phone_cloud.py <staging-directory>/project.json`
+on a **copy** of the generated paid phone project before XcodeGen. It checks
+the entitlements and patches the generated scene, native adapters and link
+settings. For Air split builds, `tonton_phone_split.py` performs this step
+on the staged `project-live.json` when a cloud container is configured.
+Re-running the step is safe. These tools do not sign or install the app.
+
+The two Red Alert engines sync regular `.sav` slots and GTA V syncs
+`SGTA5` slots with four digits and their optional `.bak` files. Each uses
+a separate record. They compare before launch and try to upload on
+backgrounding or exit. Settings and retail files stay local. A restore
+keeps a snapshot of previously synchronized slots. Conflicts, missing
+slots in a proposed replacement and unavailable accounts defer the transfer.
+
+Run `python3 -m unittest dm.ios.tests.test_phone_cloud` on macOS for the
+staging and offline two-device tests. They use synthetic saves and a fake
+transport, with no access to the player's library or CloudKit database.
+
 ## Signing the same container across devices
 
 The existing paid-team Air and M2 artifacts use

@@ -31,6 +31,7 @@ class EntitlementsTests(unittest.TestCase):
             for folder in (caller, ios / 'tools', ios / 'Sources', project / 'Gen', app, package):
                 folder.mkdir(parents=True)
             (ios / 'project.yml').touch()
+            shutil.copyfile(REPO / 'dm/ios/tools/build_lock.py', ios / 'tools/build_lock.py')
             custom = caller / "custom $ ' `memory`.plist"
             custom.write_bytes(plistlib.dumps(CUSTOM))
             # A same-named file in the script's directory must not replace the caller's choice.

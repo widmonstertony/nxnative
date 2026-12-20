@@ -1,3 +1,6 @@
+#if DM_TONTON_PHONE_CLOUD
+#import "TonTonNativeCloud.h"
+#endif
 #import "TonTonRedAlert.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -206,6 +209,11 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
             int ready=prepare(retail.fileSystemRepresentation,user.fileSystemRepresentation,
                               editionForTitle(self.titleID).UTF8String,revision.UTF8String,error,sizeof error);
             NSString *failure=ready?nil:[NSString stringWithUTF8String:error];
+#if DM_TONTON_PHONE_CLOUD
+            NSString *branch=[@"ra2-native-" stringByAppendingString:editionForTitle(self.titleID)];
+            if (ready && !strcmp(error,"side-by-side")) branch=[branch stringByAppendingFormat:@"-%@",revision];
+            NSString *files=[[user stringByAppendingPathComponent:branch] stringByAppendingPathComponent:@"EngineFiles"];
+#endif
             dispatch_async(dispatch_get_main_queue(),^{
                 if(self.cancelled)return;
                 if(!ready){[self fail:failure];return;}
@@ -214,21 +222,35 @@ NSDictionary *TonTonRedAlertReadiness(NSString *title, NSString *frameworksRoot)
                 void (*bindHost)(void *)=dlsym(engineHandle,"TTBindHostWindow");
                 UIWindow *parent=self.view.window;
                 if(!parent.windowScene){[self fail:@"未能连接游戏匣当前窗口"];return;}
-                if(bindHost)bindHost((__bridge void *)parent);
-                [self.spinner stopAnimating];
-                self.status.text=@"资源校验通过，正在打开游戏画面…";
-                self.back.enabled=NO;nativeActive=YES;
-                setenv("SDL_RENDER_DRIVER","metal",1);
-                setenv("SDL_TOUCH_MOUSE_EVENTS","1",1);
-                pump(1);
-                char *argv[]={"TonTonRedAlert","--run","--fullscreen",NULL};
-                NSLog(@"Native Red Alert entering %@ from verified private workspace",self.titleID);
-                int result=entry(3,argv);
-                pump(0);
-                if(bindHost)bindHost(NULL);
-                nativeActive=NO;
-                [self fail:[NSString stringWithFormat:@"Native engine returned %d",result]];
-                [self.view.window makeKeyAndVisible];
+                dispatch_block_t launch=^{
+                    if(bindHost)bindHost((__bridge void *)parent);
+                    [self.spinner stopAnimating];
+                    self.status.text=@"资源校验通过，正在打开游戏画面…";
+                    self.back.enabled=NO;nativeActive=YES;
+                    setenv("SDL_RENDER_DRIVER","metal",1);
+                    setenv("SDL_TOUCH_MOUSE_EVENTS","1",1);
+                    pump(1);
+                    char *argv[]={"TonTonRedAlert","--run","--fullscreen",NULL};
+                    NSLog(@"Native Red Alert entering %@ from verified private workspace",self.titleID);
+                    int result=entry(3,argv);
+                    pump(0);
+                    if(bindHost)bindHost(NULL);
+                    nativeActive=NO;
+#if DM_TONTON_PHONE_CLOUD
+                    TTNativeCloudEnd();
+#endif
+                    [self fail:[NSString stringWithFormat:@"Native engine returned %d",result]];
+                    [self.view.window makeKeyAndVisible];
+                };
+#if DM_TONTON_PHONE_CLOUD
+                self.status.text=@"正在核对 iCloud 存档…";
+                TTNativeCloudBegin(self.titleID,files,^{
+                    if(self.cancelled || !self.view.window) { TTNativeCloudEnd(); return; }
+                    launch();
+                });
+#else
+                launch();
+#endif
             });
         }
     });

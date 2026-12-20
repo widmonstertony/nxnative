@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 
+import tonton_phone_cloud
+
 SOURCES = Path(__file__).resolve().parents[1] / 'dm/ios/LibraryApp/Sources'
 BUNDLE = 'com.tonytan.nxgamelibrary.paid'
 SPEC = 'split-msl.json'
@@ -106,6 +108,8 @@ def prepare(host, full, title, out, version):
     adapt_host(out)
     path = out / 'Gamebox/Info.plist'
     pl = plistlib.loads(path.read_bytes())
+    if pl.get('DMCloudSaveContainer'):
+        tonton_phone_cloud.prepare(out / 'project-live.json')
     pl['CFBundleVersion'] = version
     path.write_bytes(plistlib.dumps(pl))
     print('Staged', out, 'separate image bytes', spec['bytes'])

@@ -606,7 +606,13 @@ static int backup_cloud_restore(const char *save, const char *bundle, ss_meta *o
 static int is_ck(const char *cloud) { return !strncmp(cloud, CK_PATH, sizeof CK_PATH - 1); }
 static void save_scope(const char *cloud, char *out) {
     *out = 0;
+#ifdef DM_TONTON_SESSION
+    // Re-enrolling a phone build that lacked the transport must not trust a
+    // stale baseline from an earlier install. Keep the same remote record.
+    if (is_ck(cloud)) snprintf(out, 44, ".mobile-v1-%.32s", cloud + sizeof CK_PATH - 1);
+#else
     if (is_ck(cloud)) snprintf(out, 44, ".cloudkit-%.32s", cloud + sizeof CK_PATH - 1);
+#endif
 }
 __attribute__((weak)) int front_cloudkit_configured(void) { return 0; }
 __attribute__((weak)) int front_cloudkit_account(char scope[33]) { (void)scope; return 0; }

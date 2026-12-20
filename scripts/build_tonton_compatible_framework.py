@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 from build_tonton_ios import REPO, binary_minima, version
+from tonton_phone_cloud import framework_inputs
 
 MARKER = 'dm_game_image_marker'
 EXPORTS = (MARKER, *('dm_glue_' + s for s in (
@@ -517,6 +518,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
 
     srcdir = ios / 'Sources'
     srcs = [(p.resolve(), p.name) for p in sorted((gen / 'src').iterdir())]
+    if live:
+        srcs = framework_inputs(srcs, host)
     for p in sorted(srcdir.glob('*.m')):
         if p.name != 'main.m':
             source = stage_phone_menu(p, build_dir, title) if live and p.name == 'DmGamepad.m' else p
@@ -630,6 +633,7 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
                  '-Wl,-dead_strip', f'-Wl,-install_name,@rpath/{framework}/DmGame',
                  *(f'-Wl,-exported_symbol,_{s}' for s in exports),
                  *linkflags, *flags('DM_FRAMEWORKS'),
+                 *(['-framework', 'CloudKit'] if live and 'CloudKit' not in flags('DM_FRAMEWORKS') else []),
                  *[arg for f in ('UIKit', 'Foundation', 'AVFoundation', 'CoreMotion', 'CoreGraphics', 'CoreText',
                                  'QuartzCore', 'GameController', 'AudioToolbox', 'VideoToolbox', 'CoreMedia',
                                  'CoreVideo', 'Metal', 'MetalKit', 'MetalFX',
