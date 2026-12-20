@@ -61,7 +61,8 @@ int main(void) {
         began = source[source.index("- (void)touchesBegan:"):source.index("- (void)touchesMoved:")]
         self.assertLess(began.index("kind = C_DPAD"), began.index("if (self.usesSwipe"))
         self.assertIn("CGRectContainsPoint(_layout.game, p)", began)
-        self.assertIn("pad_map_apply(&_touchFaceMap, face) | dpad | btn", source)
+        self.assertIn(": pad_map_apply(&_touchFaceMap, face);", source)
+        self.assertIn("g_touch_btn = actions | dpad | btn", source)
         self.assertIn("!self.dpadOn", source)
         self.assertIn("self.defaultMenuCenter", source)
         self.assertNotIn("inSwap:", source)

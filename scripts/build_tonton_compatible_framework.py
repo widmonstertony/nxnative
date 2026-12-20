@@ -283,12 +283,15 @@ def apply_phone_patch(stage, name):
     subprocess.run(cmd, cwd=stage, env=git_env, check=True)
 
 
-def stage_phone_menu(source, build_dir):
+def stage_phone_menu(source, build_dir, title=None):
     """Use the engine's existing button, menu actions and touch hit testing."""
     with tempfile.TemporaryDirectory(prefix='phone-pad-', dir=build_dir.resolve()) as tmp:
         stage = Path(tmp)
         shutil.copyfile(source, stage / source.name)
         apply_phone_patch(stage, 'metal4-phone-menu.patch')
+        if title in ('0100F43008C44000', '0400F43008C44001'):
+            apply_phone_patch(stage, 'metal4-za-touch.patch')
+            shutil.copyfile(REPO / 'dm/ios/Sources/DmFaceLayout.h', build_dir / 'DmFaceLayout.h')
         dest = build_dir / source.name
         if 'TonTon.GameMenu' not in (stage / source.name).read_text():
             raise ValueError('TonTon phone menu patch was not applied')
@@ -516,7 +519,7 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
     srcs = [(p.resolve(), p.name) for p in sorted((gen / 'src').iterdir())]
     for p in sorted(srcdir.glob('*.m')):
         if p.name != 'main.m':
-            source = stage_phone_menu(p, build_dir) if live and p.name == 'DmGamepad.m' else p
+            source = stage_phone_menu(p, build_dir, title) if live and p.name == 'DmGamepad.m' else p
             if live and p.name == 'front_ios.m':
                 source = stage_phone_viewport(p, build_dir)
             srcs.append((source, p.name))

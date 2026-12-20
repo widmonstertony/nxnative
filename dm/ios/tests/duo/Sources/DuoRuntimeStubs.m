@@ -95,7 +95,6 @@ void dm_motion_clear(int player) {
 }
 
 uint32_t dm_player_npad(int player) { return player == 0 ? 0x20 : (uint32_t)player; }
-int dm_players_reported(void) { return __builtin_popcount(duo_harness_state().connected_players); }
 
 static int g_opmode;   // handheld, until a test or the in-game menu docks it
 int dm_opmode(void) { return g_opmode; }
@@ -154,5 +153,4 @@ void dm_lan_discovery_start(void) {}
 void dm_lan_discovery_stop(void) {}
 int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
 void dm_host_shutdown(const char *why) { (void)why; }
-int front_web_touch(void) { return 0; }
 void dm_session_events_end_boot_failed(void) {}

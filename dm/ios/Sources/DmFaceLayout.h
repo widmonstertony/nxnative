@@ -1,5 +1,21 @@
-// Display and hit-test geometry only. Native face-button bits never change.
+// Shared layout transition policy for the classic and modern touch pads.
 #pragma once
+#include <stdlib.h>
+#include <strings.h>
+
+// The independent library may host several titles in the same process.
+static inline int dm_za_touch_enabled(void) {
+    const char *title = getenv("DM_LIBRARY_GAME_ID");
+#ifdef DM_INDEPENDENT_GAME_TITLE
+    title = DM_INDEPENDENT_GAME_TITLE;
+#elif defined(DM_GAME_ID)
+    if (!title) title = DM_GAME_ID;
+#endif
+    const char *option = getenv("DM_ZA_SKILL_LAYOUT");
+    return title && (!strcasecmp(title, "0100F43008C44000") || !strcasecmp(title, "0400F43008C44001")) &&
+           (!option || atoi(option));
+}
+
 typedef struct { int skill; } dm_face_layout;
 typedef struct { int x, y; } dm_face_offset;
 

@@ -40,6 +40,7 @@
 #import "DmLayout.h"
 #import "DmPadGeometry.h"
 #import "DmGameMenu.h"
+#include "DmFaceLayout.h"
 
 void front_ios_quit_poll(void);
 int front_ios_quit_blocks_input(void);
@@ -273,6 +274,8 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     NSUInteger _swipeSequence;
     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
     uint64_t _faceBits, _dpadBits, _btnBits;
+    dm_face_layout _moveLayout;
+    BOOL _zaMoves, _hadFaceOwner;
     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
     CAShapeLayer *_ring, *_knob;                   // the left stick (the right one is not drawn)
@@ -337,6 +340,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
+        _zaMoves = dm_za_touch_enabled();
         _layout = dm_layout(self.bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);   // until the front end arranges it
         if (@available(iOS 17.0, *)) {
             [self registerForTraitChanges:@[UITraitDisplayScale.class] withHandler:^(id<UITraitEnvironment> environment, UITraitCollection *previous) {
@@ -823,9 +827,22 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
         [_touchFeedback impactOccurredWithIntensity:0.6]; [_touchFeedback prepare];
     }
     _hapticSticks = gripping;
+    // Use the entire batch: the face touch can arrive before ZL in the set.
+    // Keep hit targets and highlights in layout coordinates. Only the letters
+    // and reported actions switch, together, once no earlier touch owns them.
+    if (_zaMoves) {
+        BOOL ownsFace = _faceOf.count != 0;
+        if (dm_face_layout_update(&_moveLayout, btn & DM_BTN_ZL, _hadFaceOwner && ownsFace)) {
+            static NSString *const letters[] = {@"A", @"B", @"X", @"Y"};
+            for (int b = B_A; b <= B_Y; b++)
+                _label[b].string = letters[_moveLayout.skill ? (b ^ _swapFace) : _touchFaceMap.to[b]];
+        }
+        _hadFaceOwner = ownsFace;
+    }
     _faceBits = face; _dpadBits = dpad; _btnBits = btn;
     pthread_mutex_lock(&g_mu);
-    g_touch_btn = pad_map_apply(&_touchFaceMap, face) | dpad | btn; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
+    uint64_t actions = _moveLayout.skill ? (_swapFace ? dm_face_by_letter(face) : face) : pad_map_apply(&_touchFaceMap, face);
+    g_touch_btn = actions | dpad | btn; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
     pthread_mutex_unlock(&g_mu);
     publish();
     BOOL stick = _stick[0] != nil;   // only the left stick is drawn: the right one needs no refresh

@@ -2489,6 +2489,46 @@ static BOOL gDuoHarnessReduceMotionEnabled;
     XCTAssertEqual(duo_harness_input().buttons, 0u, @"Detached pad releases and blocks keyboard input");
 }
 
+- (void)testZATouchMovesKeepDirection {
+    const char *title = getenv("DM_LIBRARY_GAME_ID");
+    NSString *previous = title ? @(title) : nil;
+    setenv("DM_LIBRARY_GAME_ID", "0100f43008c44000", 1);
+    @try {
+        CGRect bounds = CGRectMake(0, 0, 844, 390);
+        DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+        UIView *pad = [self padForLayout:layout bounds:bounds];
+        NSArray *letters = @[@"A", @"B", @"X", @"Y"];
+        CGPoint positions[4];
+        for (int b = 0; b < 4; ++b) positions[b] = [self controlCenterNamed:letters[b] inPad:pad];
+        CGPoint focus = [self controlCenterNamed:@"ZL" inPad:pad];
+        for (int swap = 0; swap < 2; ++swap) {
+            dm_pad_swap_face_set(swap);
+            [pad layoutIfNeeded];
+            for (int b = 0; b < 4; ++b) {
+                DuoFakeTouch *zl = [self touchAt:focus time:1];
+                DuoFakeTouch *move = [self touchAt:positions[b] time:1];
+                if (b & 1) {
+                    [self beginTouches:@[zl] onPad:pad];
+                    [self beginTouches:@[move] onPad:pad];
+                } else [self beginTouches:@[move, zl] onPad:pad];
+                XCTAssertEqual(duo_harness_input().buttons, DM_BTN_ZL | (1ull << b));
+                XCTAssertTrue(CGPointEqualToPoint([self controlCenterNamed:letters[b] inPad:pad], positions[b]));
+                [self endTouches:@[zl] onPad:pad cancelled:NO];
+                XCTAssertEqual(duo_harness_input().buttons, 1ull << b);
+                [self endTouches:@[move] onPad:pad cancelled:YES];
+                XCTAssertEqual(duo_harness_input().buttons, 0u);
+                DuoFakeTouch *menu = [self touchAt:positions[b] time:2];
+                [self beginTouches:@[menu] onPad:pad];
+                XCTAssertEqual(duo_harness_input().buttons, 1ull << (b ^ swap));
+                [self endTouches:@[menu] onPad:pad cancelled:NO];
+            }
+        }
+    } @finally {
+        if (previous) setenv("DM_LIBRARY_GAME_ID", previous.UTF8String, 1);
+        else unsetenv("DM_LIBRARY_GAME_ID");
+    }
+}
+
 - (void)testSwapFaceButtonsSwapsPositionsHitsAndPersists {
     CGRect bounds = CGRectMake(0, 0, 844, 390);
     DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);

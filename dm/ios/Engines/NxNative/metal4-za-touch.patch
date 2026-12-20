@@ -1,0 +1,43 @@
+--- a/DmGamepad.m
++++ b/DmGamepad.m
+@@ -42,4 +42,5 @@
+ #import "DmPadGeometry.h"
+ #import "DmGameMenu.h"
++#include "DmFaceLayout.h"
+
+ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN, B_N };
+@@ -325,4 +326,6 @@
+     CGPoint _rCentre;                              // the right stick's centre: where its touch landed, dragged along past K_RSTICK_R
+     uint64_t _faceBits, _dpadBits, _btnBits;
++    dm_face_layout _moveLayout;
++    BOOL _zaMoves, _hadFaceOwner;
+     NSMapTable<UITouch *, NSNumber *> *_faceOf;    // which keys each touch on the diamond currently holds
+     CAShapeLayer *_key[B_N]; CATextLayer *_label[B_N];   // one layer per key
+@@ -394,4 +397,5 @@
+ - (instancetype)initWithFrame:(CGRect)f {
+     if ((self = [super initWithFrame:f])) {
++        _zaMoves = dm_za_touch_enabled();
+         _layout = dm_layout(self.bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);   // until the front end arranges it
+         const char *size = getenv("DM_TOUCH_SIZE");
+@@ -973,7 +977,20 @@
+     }
+     _hapticSticks = gripping;
++    // Use the entire batch: the face touch can arrive before ZL in the set.
++    // Keep hit targets and highlights in layout coordinates. Only the letters
++    // and reported actions switch, together, once no earlier touch owns them.
++    if (_zaMoves) {
++        BOOL ownsFace = _faceOf.count != 0;
++        if (dm_face_layout_update(&_moveLayout, btn & DM_BTN_ZL, _hadFaceOwner && ownsFace)) {
++            static NSString *const letters[] = {@"A", @"B", @"X", @"Y"};
++            for (int b = B_A; b <= B_Y; b++)
++                _label[b].string = letters[_moveLayout.skill ? (b ^ _swapFace) : b];
++        }
++        _hadFaceOwner = ownsFace;
++    }
+     _faceBits = face; _dpadBits = dpad; _btnBits = btn;
+     pthread_mutex_lock(&g_mu);
+-    g_touch_btn = face | dpad | btn; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
++    uint64_t actions = _moveLayout.skill ? (_swapFace ? dm_face_by_letter(face) : face) : face;
++    g_touch_btn = actions | dpad | btn; g_touch_lx = ax[0]; g_touch_ly = ax[1]; g_touch_rx = ax[2]; g_touch_ry = ax[3];
+     pthread_mutex_unlock(&g_mu);
+     publish();
