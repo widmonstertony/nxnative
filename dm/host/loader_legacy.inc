@@ -216,6 +216,16 @@ static void *force_lookup(const char *name) {
     }
     return NULL;
 }
+// nn::ro::LookupSymbol must give guest callers the same replacement as a named relocation.
+// Require a loaded definition first: games probe for optional SDK exports. Host code uses
+// guest_sym to call the original. force_lookup updates hit counts and can resolve a guest alias.
+void *guest_lookup_symbol(const char *name) {
+    pthread_rwlock_wrlock(&g_modules_mu);
+    void *p = loaded_sym(name);
+    void *forced = p ? force_lookup(name) : NULL;
+    pthread_rwlock_unlock(&g_modules_mu);
+    return forced ? forced : p;
+}
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {
     unsigned unused = 0; int strict = getenv("DM_FORCE_STRICT") != NULL;
@@ -323,7 +333,33 @@ static void register_gates(module_t *m, const char *dir) {
     if (f) {
         unsigned long ret, orig; char kind[16]; int arg;
         while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) { gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++; }
+            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) {
+#if defined(DM_VIOLET_RETAINED_400)
+                if (!strcmp(m->name, "main") && !strcmp(kind, "obs")) {
+                    switch (arg) {
+                        case 26: arg = OBS_ZA_CLOCK_DELTA; break;
+                        case 27: arg = OBS_ZA_INTERVAL; break;
+                        case 33: arg = OBS_VIOLET_CAMERA; break;
+                        case 34: arg = OBS_VIOLET_HUD; break;
+                        default: die("unexpected Violet observer %d", arg);
+                    }
+                }
+#elif defined(DM_CRISIS_RETAINED_104)
+                if (!strcmp(m->name, "main") && !strcmp(kind, "obs") && arg == 293)
+                    arg = (arg & ~255) | OBS_UE_REGION;
+#elif defined(DM_ZA_RETAINED_202_INPUTS)
+                // Only the verified 2.0.2 main table predates the allocator observers.
+                // The SDK's register-encoded observation arguments are already current.
+                if (!strcmp(m->name, "main") && !strcmp(kind, "obs")) {
+                    static const int za_ids[] = {OBS_ZA_CLOCK_DELTA, OBS_ZA_INTERVAL,
+                        OBS_ZA_SKILL_VISIBILITY, OBS_ZA_SKILL_DESTROY, OBS_ZA_HUD_RECT};
+                    if (arg < 26 || arg > 30) die("unexpected Z-A 2.0.2 observer %d", arg);
+                    arg = za_ids[arg - 26];
+                }
+#endif
+                gate_register((uint64_t)m->base + ret, kind, arg, orig);
+                ng++;
+            }
         fclose(f);
     }
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, g_key18, g_keytls, g_keytlr, g_keygate);

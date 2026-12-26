@@ -22,7 +22,15 @@ A NUP with native Switch 2 program `0400F43008C44001` uses the [NVN2 profile](..
 
 The 2.0.2 Switch 2 Edition NUP uses the same program `0100F43008C44000` and the existing profile. Its `main`, `rtld`, `sdk` and all 22 RomFS files match the Switch 1 base plus update byte for byte. The NPDM differs only in the ACID signature and public modulus. The NUP also carries the upgrade add-on `0100F43008C45001`, whose RomFS contains an empty `dummy` file. The packer writes `aoc/1.img` and the Mac host reports index 1 through the add-on content service at boot. The game's startup mount loop skips that index (`main+0x743fdc`). The shared executable uses the profile's [60 fps mode](#frame-rate). [ZA Recomp's upgrade add-on notes](https://github.com/Hexveil404/PokeZ-ARecomp/blob/pokemon-za/README.md#nintendo-switch-2-edition-and-nup)
 
-The Mac development build on 2026-12-07 compiled all 28,603 shaders and reached player control at Lumiose Station from a fresh save. A short walk verified movement. On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), the game averaged 60.0 fps on screen over 20 seconds standing on the platform. The game output was 1920×1080 in a 2560×1440 drawable, with a 16.67 ms median and p95 on-screen frame interval. The two zero-copy buffer allocations that required a retry succeeded on their first retry. Switch 2 console graphics parity and iOS remain unverified.
+The Mac development build on 2026-12-07 compiled all 28,603 shaders and reached player control at Lumiose Station from a fresh save. A short walk verified movement. On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), the game averaged 60.0 fps on screen over 20 seconds standing on the platform. The game output was 1920×1080 in a 2560×1440 drawable, with a 16.67 ms median and p95 on-screen frame interval. The two zero-copy buffer allocations that required a retry succeeded on their first retry. Switch 2 console graphics parity remains unverified.
+
+On an iPhone Air running iOS 27.3, the installed TonTon build `20261219.62` (chain `3001f6435277`) reported add-on index 1 from the game's `Resources/aoc` directory with the 2.0.2 NUP upgrade image. This confirms discovery only. The program remained `0100F43008C44000`. The run did not establish an upgrade-specific change in rendering or exercise story DLC.
+
+In Lumiose City the live MetalFX control toggled off and back on. The renderer reported 1280×720 input and 2240×1260 output. After enabling frame generation, the renderer counted 1,800 generated frames with zero history resets at that checkpoint. A short forward and return walk responded to touch. Six one-second samples after the walk showed 29–30 game frames and 60 displayed frames per second. The display rate includes interpolation. During startup the first detailed Metal 4 error at fence 133 was an `InnocentVictim` discard. The log contains four submission error callbacks. The first 300-frame display report counted one discarded frame. Gameplay continued.
+
+Two iOS GPU reports within the same launch window recorded `DSF Pause Timeout` (reason 12, signature 704). Both had an unknown process and command buffer trace ID −1. Neither identifies the originating submission. The first detailed discard followed a display pacing change at frame 32 in the log, but that ordering does not establish the cause.
+
+To measure the upgrade alone, cold-launch the same build with `DM_AOC_OWNED=0` for the control and with that variable absent for the normal run. Verify the logged lists are `{}` and `{1}`, respectively. Keep handheld mode, MetalFX, frame generation, viewport and camera fixed. Compare the scaler inputs and matching still frames before any manual settings change. Do not remove add-on files or treat the drawable dimensions as internal rendering resolution.
 
 ## Frame rate
 
@@ -81,6 +89,23 @@ Each item was found from a red line or a pass dump on the way through the langua
 
 ### iPadOS 16.1 M2 compatibility build
 
+The 60.597 classic frame generation path uses the retained 2.0.2
+framework. The gear action requires the validated live clock and
+the original game presentation interval. It prepares the Metal 3
+pipelines asynchronously, requests game timing, then interpolates 30 Hz
+crops before spatial upscaling. Switching off restores the prior clock.
+The FPS overlay counts game submissions and confirmed drawable presentations
+separately. The 60.596 build predates this feature.
+
+The offscreen M4 Pro test used a 1280 × 720 crop in a 1920 × 1080 image.
+Six successive 16-pixel translations yielded the expected 8-pixel
+midpoints and unchanged stationary marker centroids. This validates the
+compute path only. On the M2, a short run at the Wild Zone 1 gate with
+the existing save recorded two batches of 300 generated frames. Median GPU
+times were 5.10 and 4.57 ms and p95 times were 5.66 and 5.69 ms. The first
+600 game frames took 20.62 s. This sample does not establish sustained
+frame rate, input latency or thermal performance.
+
 On 60.580, with the existing city save, `DM_ZA_FPS_MODE=dynamic60`,
 60 Hz presentation and frame generation disabled, five consecutive
 300-frame windows after loading averaged 60.0 fps. Movement changed the
@@ -99,6 +124,24 @@ Cloud sync brought in a newer save on the second launch. The two
 samples cover the same district with different positions and parties.
 Keep the handheld setting for frame rate. Sustained 60 fps remains
 open under thermal load.
+
+The 60.596 compatibility build uses the retained 2.0.2 main table. Only
+that table maps observer IDs 26–30 to the current Z-A clock, interval,
+skill visibility, skill destruction and HUD callbacks. The SDK table
+already encodes its own observer arguments. Verify both tables when
+changing the host enum. The classic renderer keeps the pipeline list
+on iPadOS 16.1 and skips Metal binary archive persistence.
+
+On an M2 with add-on index 2, a handheld 60.594 trace had five frames
+over one second. Pipeline and library creation took 3,254 ms on the
+3,273 ms frame. The first 60.596 city launch prepared the same 371
+entries with two failures. The longest frame through frame 6,900 took
+477 ms during loading. The gear menu switched spatial MetalFX off and
+back on (1280 × 720 to 2732 × 1536). This path uses dynamic60 without
+frame generation. In a later run, frames 601–1,200 after resuming had
+16.65–16.66 ms median frame times in two 300-frame windows. Exclude
+background intervals from gameplay comparisons. These short samples
+do not establish sustained performance or cover all locations.
 
 The iOS legacy runtime lowers the transparent-material pass's unsigned
 fragment atomic max on an R32Uint 2D array (shader `2bd5037003980716`) to

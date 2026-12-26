@@ -168,7 +168,11 @@ void nvn_cap_submit(int n, const uint64_t *handles) { (void)n; (void)handles; le
 void nvn_cap_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; legacy_capture_check(); }
 
 void *mtl_device_classic(void) { return mtl_device(); }
+#ifdef DM_CLASSIC_FRAMEGEN
+int mtl_framegen_supported(void) { return classic_fg_ready() && !atomic_load(&g_classic_fg_failed); }
+#else
 int mtl_framegen_supported(void) { return 1; }
+#endif
 void mtl_framegen_counts(uint64_t *engine, uint64_t *shown, uint64_t *real) {
     pthread_mutex_lock(&g_pq_mu);
     *engine = g_pq_in;

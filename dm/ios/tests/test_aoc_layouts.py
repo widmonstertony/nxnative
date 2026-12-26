@@ -89,4 +89,42 @@ class AocLayouts(unittest.TestCase):
                 self.assertEqual(self.choose(doc, app, romfs, {'DM_AOC_DIR': '/elsewhere'}), '/elsewhere')
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'Foundation required')
+class IndependentGameAddOns(unittest.TestCase):
+    def test_game_scoped_directory(self):
+        src = REPO / 'dm/ios/LibraryApp/Sources'
+        for glue in ('IndependentGameGlue.m', 'IndependentGameShellGlue.m'):
+            start = (src / glue).read_text().split('const char *dm_glue_start_game(', 1)[1]
+            self.assertLess(start.index('TonTonLocateGameAddOns();'), start.index('dm_host_preload_start('))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            probe = root / 'test'
+            source = root / 'test.m'
+            source.write_text('''#import "IndependentGameHost.h"
+int main(void) { @autoreleasepool {
+    TonTonLocateGameAddOns();
+    puts(getenv("DM_AOC_DIR") ?: "(none)");
+    return 0;
+}}
+''')
+            subprocess.run(['clang', '-fobjc-arc', '-I', str(src), str(source), '-framework', 'Foundation',
+                            '-o', str(probe)], check=True)
+            resources = root / 'Games/0100f43008c44000/Resources'
+            resources.mkdir(parents=True)
+            image = resources / 'romfs.img'
+            image.touch()
+            aoc = resources / 'aoc'
+            env = dict(os.environ, DM_LIBRARY_GAME_ID='0100F43008C44000', DM_ROMFS=str(image))
+            env.pop('DM_AOC_DIR', None)
+
+            def locate(**overrides):
+                return subprocess.check_output([probe], text=True, env={**env, **overrides}).strip()
+
+            self.assertEqual(locate(), '(none)')
+            aoc.mkdir()
+            self.assertEqual(locate(), str(aoc))
+            self.assertEqual(locate(DM_LIBRARY_GAME_ID='01001F5010DFA000'), '(none)')
+            self.assertEqual(locate(DM_AOC_DIR='/explicit'), '/explicit')
+
+
 if __name__ == '__main__': unittest.main()

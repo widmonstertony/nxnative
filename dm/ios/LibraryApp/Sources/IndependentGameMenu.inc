@@ -152,14 +152,29 @@ static NSArray<UIMenuElement *> *tonton_game_menu_items(void) {
     [gfx addObject:upAct];
 
     BOOL fgOn = mtl_get_framegen() != 0;
+#ifdef DM_CLASSIC_FRAMEGEN
+    UIAction *fgAct = [UIAction actionWithTitle:@"帧生成" image:[UIImage systemImageNamed:@"bolt.fill"] identifier:nil
+#else
     UIAction *fgAct = [UIAction actionWithTitle:@"\u5E27\u751F\u6210 (30\u219260 fps)" image:[UIImage systemImageNamed:@"bolt.fill"] identifier:nil
+#endif
                                         handler:^(__kindof UIAction *s) {
         (void)s;
         const char *nv = fgOn ? "0" : "1";
+#if !defined(DM_ZA_RETAINED_202_INPUTS) && !defined(DM_CLASSIC_FRAMEGEN)
         setenv("DM_FRAMEGEN", nv, 1);
+#endif
         dm_setting_live("DM_FRAMEGEN", nv);
     }];
     fgAct.state = fgOn ? UIMenuElementStateOn : UIMenuElementStateOff;
+    if (!dm_setting_live("DM_FRAMEGEN", NULL)) {
+        fgAct.attributes = UIMenuElementAttributesDisabled;
+        fgAct.subtitle = @"当前渲染器不支持插帧";
+    }
+#if defined(DM_CLASSIC_FRAMEGEN)
+    else fgAct.subtitle = @"随游戏和屏幕刷新率自动调整";
+#elif defined(DM_ZA_RETAINED_202_INPUTS)
+    else fgAct.subtitle = fgOn ? @"关闭后恢复原游戏帧率" : @"游戏 30 帧，显示 60 帧";
+#endif
     [gfx addObject:fgAct];
 
 #endif

@@ -1,6 +1,8 @@
 """Keep the iOS 16.1 game data and the linked host independently verifiable."""
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,50 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
 import build_tonton_compatible_framework as builder
 sys.path.pop(0)
+
+
+class RetainedZA(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('cc'), 'requires a C compiler')
+    def test_legacy_observer_dispatch(self):
+        host = Path(__file__).resolve().parents[2] / 'host'
+        source = (host / 'loader_legacy.inc').read_text()
+        start = source.index('static void register_gates(')
+        register = source[start:source.index('\n}', start) + 2]
+        header = (host / 'dm.h').read_text()
+        start = header.index('enum { OBS_')
+        observers = header[start:header.index('};', start) + 2]
+        harness = """
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define LOG(...) ((void)0)
+#define die(...) exit(2)
+typedef struct { char *name; uint64_t base; } module_t;
+static void gate_register(uint64_t pc, char *kind, int arg, unsigned long orig) {
+    printf("%d ", arg);
+}
+""" + observers + '\n' + register + """
+int main(void) {
+    module_t main_module = {"main", 0}, sdk = {"sdk", 0};
+    register_gates(&main_module, ".");
+    register_gates(&sdk, ".");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            main = work / 'main.gates.tsv'
+            main.write_text(''.join(f'{n} obs {n} 0\n' for n in range(26, 31)) + '50 svc 26 0\n')
+            (work / 'sdk.gates.tsv').write_text('10 obs 26 0\n20 obs 65558 0\n')
+            for flags, expected in [([], [26, 27, 28, 29, 30]),
+                                    (['-DDM_ZA_RETAINED_202_INPUTS=1'], [30, 31, 32, 33, 34])]:
+                subprocess.run(['cc', *flags, '-x', 'c', '-', '-o', 'dispatch'],
+                               cwd=work, input=harness, text=True, check=True)
+                args = subprocess.check_output(['./dispatch'], cwd=work, text=True)
+                self.assertEqual(list(map(int, args.split())), expected + [26, 26, 65558])
+            main.write_text('10 obs 31 0\n')
+            self.assertEqual(subprocess.run(['./dispatch'], cwd=work).returncode, 2)
 
 
 class RetainedArceus(unittest.TestCase):
@@ -99,18 +145,35 @@ class RetainedProfiles(unittest.TestCase):
                 (base / title).mkdir()
                 profile = base / title / 'game.tsv'
                 link = title == builder.LINK_TITLE
+                za = title == builder.ZA_TITLE
+                independent = title in builder.INDEPENDENT_INPUTS
+                display = '2.0.2' if za else '1'
                 ids = (dict(main='c8b28801a4f97a6bc1cf169c759a144b', sdk='0bce43d102a52d02033ca5e145d4be53')
                        if link else dict(main='a' * 32))
+                if title in (builder.VIOLET_TITLE, builder.CRISIS_TITLE):
+                    violet = title == builder.VIOLET_TITLE
+                    ids = dict(main='709bfd66115298640155fcc4979dba15' if violet else '4710b51eb3a3c05cbba60fe43d921d2f')
+                    (src / 'dm/main.gates.tsv').write_text(
+                        '1 obs 26 0x2b7a784\n2 obs 27 0x2b7a868\n3 obs 33 0xcf11ec\n4 obs 34 0x192bd30\n'
+                        if violet else '1 obs 21 0xdb6680\n2 obs 293 0xdb6038\n')
+                if za:
+                    ids = dict(main='b1f12fd919eae86ab8a978317677e64b', sdk='df7a3960c74c3a4803f826c587153252')
+                    gates = src / 'dm/main.gates.tsv'
+                    gates.write_text('0x628ed70\tobs\t26\t0x1b292dc\n'
+                                     '0x628ed9c\tobs\t27\t0x1b296f0\n'
+                                     '0x628edc8\tobs\t28\t0x425c70\n'
+                                     '0x628edf4\tobs\t29\t0x2b7bfbc\n'
+                                     '0x628ee20\tobs\t30\t0x1802f50\n')
                 builds = '\t'.join(f'{key}={value}' for key, value in ids.items())
                 profile.write_text(f'title_id\t{title}\nprogram_id\t{title}\nmodules\t{" ".join(ids)}\n'
-                                   f'package\t{package}\nbuild\t{package}\t1\t{builds}\n')
+                                   f'package\t{package}\nbuild\t{package}\t{display}\t{builds}\n')
                 expected = {module: f'# BUILD_ID\t{value}\n' for module, value in ids.items()}
                 for module, data in expected.items():
                     (src / 'dm' / (module + '.fixups.tsv')).write_text(data)
                 fixups = src / 'dm/main.fixups.tsv'
-                row = dict(loader='FH' if link else 'FR', chain=old, package_version=version, min_os='16.1',
+                row = dict(loader='FH' if independent else 'FR', display_version=display, chain=old, package_version=version, min_os='16.1',
                            graphics_api='gl' if stamp is None else 'nvn',
-                           tonton_host_abi=builder.ABI if link else 'tonton-signed-text-v1',
+                           tonton_host_abi=builder.ABI if independent else 'tonton-signed-text-v1',
                            framework=src.name, image_marker=builder.MARKER)
 
                 def validate(title=title, src=src, row=row, ids=ids, package=package, **changes):
@@ -118,14 +181,35 @@ class RetainedProfiles(unittest.TestCase):
                                                            package, '16.1', {'DM_GAMES_DIR': temp})
 
                 self.assertEqual(validate(), (target, expected))
-                if link:
+                self.assertEqual(validate(loader='FH', tonton_host_abi=builder.ABI,
+                                          chain=target, package_version=package), (target, expected))
+                with self.assertRaises(ValueError):
+                    validate(loader='FH', tonton_host_abi=builder.ABI, chain=target, package_version='v999999')
+                if za:
+                    with self.assertRaisesRegex(ValueError, 'Unsupported Z-A'):
+                        validate(display_version='2.0.1')
+                    original_gates = gates.read_text()
+                    gates.write_text(original_gates.replace('\t27\t', '\t31\t'))
+                    with self.assertRaisesRegex(ValueError, 'observation gates'):
+                        validate()
+                    gates.write_text(original_gates)
+                if independent:
                     with self.assertRaisesRegex(ValueError, 'Incompatible'):
                         validate(loader='FR', tonton_host_abi='tonton-signed-text-v1')
                     original = profile.read_text()
                     profile.write_text(original.replace(ids['main'], '0' * 32))
-                    with self.assertRaisesRegex(ValueError, 'Unsupported EXTELLA LINK'):
+                    reason = {builder.ZA_TITLE: 'Unsupported Z-A', builder.LINK_TITLE: 'Unsupported EXTELLA LINK',
+                              builder.CRISIS_TITLE: 'Unexpected retained observation gates'}
+                    with self.assertRaisesRegex(ValueError, reason.get(title, 'module build mismatch')):
                         validate()
                     profile.write_text(original)
+                if title in (builder.VIOLET_TITLE, builder.CRISIS_TITLE):
+                    gates = src / 'dm/main.gates.tsv'
+                    original = gates.read_text()
+                    gates.write_text(original + '5 obs 0 0x100\n')
+                    with self.assertRaisesRegex(ValueError, 'observation gates'):
+                        validate()
+                    gates.write_text(original)
                 if stamp is None:
                     with self.assertRaisesRegex(ValueError, 'GL'):
                         validate(graphics_api='nvn')

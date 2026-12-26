@@ -196,7 +196,11 @@ int mtl_classic_gpu_stop(uint64_t timeout_ns) {
     for (unsigned i = 0; i < 8; ++i) g_ms_att[i] = g_ts_att[i] = nil;
     for (unsigned i = 0; i < PG_RING; ++i) g_pg_prior[i] = nil;
     g_pg_segment_buffer = nil;
+#ifdef DM_CLASSIC_FRAMEGEN
+    oot_fg_release();
+#else
     for (int i = 0; i < OOT_FG_RING; i++) g_oot_fg_ring[i] = (oot_fg_slot){0};
+#endif
     for (int i = 0; i < OOT_FG_LEVELS; i++) g_oot_fgw_mv[i] = nil;
     for (int i = 0; i < 8; i++) g_oot_fgw_ps[i] = nil;
     g_oot_fgw_mvt = g_oot_fgw_mvf = g_oot_fgw_conf = g_oot_fgw_mvp = g_oot_fgw_msel = nil;

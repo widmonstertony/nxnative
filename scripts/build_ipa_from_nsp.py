@@ -2463,20 +2463,26 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None, source=None):
     return rfs.Path(dst)
 
 
-def stage_external_dlc(work, source):
-    """Pack only the selected directory's current images, in a separate tree from the NSP, dump and NUP extraction cache."""
+def stage_external_dlc(work, source, embedded=None):
+    """Combine current external and embedded images without modifying either source or replacing an index."""
     dst = work / 'external-dlc'
     tmp = dst.with_suffix('.partial')
     out = dst / 'aoc'
     if any(source.is_relative_to(p.resolve()) for p in (dst, tmp, dst.with_suffix('.old.partial'))):
         raise BuildError(f'--aoc-dir must be outside the DLC staging area: {source}')
 
+    def selected():
+        extra = files_with_suffix(source, '.img')
+        if files_with_suffix(source, '.nsp'):
+            raise BuildError(f'--aoc-dir needs extracted DLC images, not NSP packages: {source}')
+        return (files_with_suffix(embedded, '.img') if embedded else []) + extra
+
     def snapshot(paths):
         return [(p.name, romfs_image.file_identity(p)) for p in paths]
 
     PROG.stage('stage external DLC', step='checking inputs')
     try:
-        images = files_with_suffix(source, '.img')
+        images = selected()
         inputs = snapshot(images)
         if out.is_dir() and reused(dst / 'inputs.key', fingerprint(source, inputs, snapshot(sorted(out.iterdir())))) is not None:
             PROG.end(f'{len(images)} DLC, reused (inputs unchanged)')
@@ -2496,7 +2502,7 @@ def stage_external_dlc(work, source):
                 shutil.copyfile(image, target)
                 try: rfs.Image(target)
                 except ValueError as e: raise BuildError(f'invalid RomFS image (--aoc-dir): {image}') from e
-            if inputs != snapshot(files_with_suffix(source, '.img')):
+            if inputs != snapshot(selected()):
                 raise BuildError(f'DLC images changed while copying; rebuild when --aoc-dir is stable: {source}')
             (tmp / 'inputs.key').write_text(fingerprint(source, inputs, snapshot(sorted(staged.iterdir()))) + '\n')
             swap_in(tmp, dst)
@@ -4852,7 +4858,7 @@ def parse_args(argv):
         epilog='example: python3 scripts/build_ipa_from_nsp.py ~/nsp/"Super Mario Bros Wonder" -k ~/keys/prod.keys')
     ap.add_argument('nsp_dir', nargs='?', help='folder holding one game\'s NSPs, its files as a dump (scripts/pack_dump.py lists the layout), an existing build folder with extract/v*/, or one NUP container (a .nup file; the file itself may be given) (default: the NSP_DIR setting, else asked)')
     ap.add_argument('-k', '--keys', help='path of prod.keys, not needed for a dump folder, NUP or existing build folder (default: the PROD_KEYS setting, else asked)')
-    ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP or dump folder without embedded DLC')
+    ap.add_argument('--aoc-dir', metavar='DIR', help='directory of DLC RomFS images named <index>.img (1 to 2000), for a NUP (additional indices only) or a dump folder without embedded DLC')
     ap.add_argument('--title-id', help='the game to pack when the folder holds several (a cartridge dump with two games): its title ID, 16 hex digits (default: the TITLE_ID setting)')
     ap.add_argument('--expect-title-id', help='require the resolved program title ID to equal this 16-hex-digit ID before building (used by in-place app rebuilds)')
     ap.add_argument('-p', '--package', help='version packed into the IPA, e.g. v327680 / v0 (default: the newest in the folder)')
@@ -5160,7 +5166,7 @@ def _main(args, cleanup):
         if not aoc_dir.is_dir(): raise BuildError(f'no such DLC image directory (--aoc-dir): {aoc_dir}')
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
-    if aoc_dir is not None and not dump: raise BuildError('--aoc-dir requires a NUP without embedded DLC, or a dump folder without DLC of its own')
+    if aoc_dir is not None and not dump: raise BuildError('--aoc-dir requires a NUP or a dump folder without DLC of its own')
     existing = False if dump else existing_build_folder(nsp_dir)
     explicit_work = work_dir(args)
     if existing:
@@ -5216,9 +5222,6 @@ def _main(args, cleanup):
         if expect_tid is not None and app != expect_tid:
             fam['nup'].close()
             raise BuildError(f'selected program title ID {app:016X} does not match expected {expect_tid:016X} (--expect-title-id)')
-        if aoc_dir is not None and fam['dlc']:
-            fam['nup'].close()
-            raise BuildError(f'--aoc-dir requires a NUP without embedded DLC: {nup.name} lists {len(fam["dlc"])} DLC')
         say(f'a NUP: {nup.name}, {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
         if fam['nup'].siblings:
             if getattr(fam['nup'], 'multi_program', False):
@@ -5303,6 +5306,9 @@ def _main(args, cleanup):
     versions = [pkg_ver] if (derived or not has_committed_map) else need + ([pkg_ver] if pkg_ver not in need else [])
     work = build_folder(args, nsp_dir, g.id); BUILD_FOLDERS.add(work)
     if nsz is not None and parent_nsz is None: nsz.set_work(work)
+    # Extraction replaces the aoc cache before the external images are staged.
+    if aoc_dir is not None and fam['dlc'] and aoc_dir.is_relative_to((work / 'aoc').resolve()):
+        raise BuildError(f'--aoc-dir must be outside the embedded DLC cache: {aoc_dir}')
     out_home = out_dir or work.parent   # by default next to the build folder (the NSP folder, beside the NSPs and <id>_build/, unless --work-dir or --build-root moved it)
     out_ipa = out_file or out_home / g.get('ipa')
     if shadowed and not out_file: out_ipa = out_ipa.with_name(out_ipa.stem + '-provisional.ipa')   # never over the IPA of the game's real profile
@@ -5349,7 +5355,7 @@ def _main(args, cleanup):
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
     if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
     heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
-    PROG.plan((0 if existing else len(versions)) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
+    PROG.plan((0 if existing else len(versions)) + bool(fam['dlc']) + bool(aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
     nx = None if (dump or existing) else find_nx_extract(repo, env)
     dirs = {}
     dump_extra = {**({'external_romfs': True} if args.mac_external_romfs else {}), **({'under': dump_under} if dump_under is not None else {}), **({'siblings': dump_sibs} if dump_sibs else {})}
@@ -5405,7 +5411,11 @@ def _main(args, cleanup):
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
     PROG.add(glslc + vkcap + glcap + uedec + (gfx == 'nvn') + 2 * nvn_gl)
-    aoc = stage_external_dlc(work, aoc_dir) if aoc_dir is not None else extract_aoc(nx, keys, repo, work, app, fam, logs, **({'nsz': nsz} if nsz is not None else {}))
+    aoc = None
+    if aoc_dir is None or fam['dlc']:
+        aoc = extract_aoc(nx, keys, repo, work, app, fam, logs, **({'nsz': nsz} if nsz is not None else {}))
+    if aoc_dir is not None:
+        aoc = stage_external_dlc(work, aoc_dir, aoc)
     def finish_nsz():
         if nsz is not None and parent_nsz is None:
             nsz.close()

@@ -1585,10 +1585,31 @@ class ExternalDlc(Base):
             nsp.stage_external_dlc(self.work, self.source)
         self.assertTrue(img.is_file())
 
-    def test_option_requires_a_nup_without_embedded_dlc(self):
-        for target in (self.source, self.path):
-            with self.subTest(target=target), self.assertRaisesRegex(nsp.BuildError, 'requires a NUP without embedded DLC'):
-                nsp.main(nsp.parse_args([str(target), '--aoc-dir', str(self.source)]))
+    def test_external_folder_requires_images(self):
+        with self.assertRaisesRegex(nsp.BuildError, 'requires a NUP'):
+            nsp.main(nsp.parse_args([str(self.source), '--aoc-dir', str(self.source)]))
+        (self.source / 'extra.nsp').touch()
+        with self.assertRaisesRegex(nsp.BuildError, 'extracted DLC images'):
+            nsp.stage_external_dlc(self.work, self.source)
+
+    def test_additional_indices_preserve_embedded_and_previous_stage(self):
+        n = self.open()
+        app, _, _, dlc = pack_nup.scan(n)
+        embedded = self.work / 'aoc'
+        pack_nup.pack_dlc(n, app, dlc, embedded, say=lambda _: None)
+        two = self.image('2.img', b'extra')
+        staged = nsp.stage_external_dlc(self.work, self.source, embedded)
+        self.assertEqual(nsp.rfs.Path(staged / '1.img/dlcfile').read_bytes(), b'dlc')
+        self.assertEqual(nsp.rfs.Path(staged / '2.img/marker').read_bytes(), b'extra')
+        conflict = self.image('1.IMG', b'cannot replace')
+        with self.assertRaisesRegex(nsp.BuildError, 'more than one image for DLC index 1'):
+            nsp.stage_external_dlc(self.work, self.source, embedded)
+        self.assertEqual(nsp.rfs.Path(staged / '1.img/dlcfile').read_bytes(), b'dlc')
+        self.assertEqual(list(embedded.glob('*.img')), [embedded / '1.img'])
+        conflict.unlink()
+        two.unlink()
+        self.assertEqual(nsp.stage_external_dlc(self.work, self.source, embedded), staged)
+        self.assertEqual(list(staged.iterdir()), [staged / '1.img'])
 
 
 class Main(Base):
@@ -1613,6 +1634,16 @@ class Main(Base):
                     nsp.main(nsp.parse_args([str(self.path)] + extra))
                 self.assertEqual(len(shaders.call_args.args[2]), 2)
                 self.assertEqual(shaders.call_args.kwargs['dlc_roms'], expected)
+
+            write_nup(self.path, [(0, TID, 0, version(), META), (1, TID, VER, version(), b''),
+                                  (2, TID + 0x1002, 0, {'romfs': {'ent': b'embedded'}}, b'')])
+            with self.assertRaises(Stop):
+                nsp.main(nsp.parse_args([str(self.path), '--aoc-dir', str(source)]))
+            combined = shaders.call_args.kwargs['dlc_roms']
+            self.assertEqual([p.name for p in combined], ['1.img', '2.img'])
+            self.assertEqual(nsp.rfs.Path(combined[1] / 'ent').read_bytes(), b'embedded')
+            with self.assertRaisesRegex(nsp.BuildError, 'outside the embedded DLC cache'):
+                nsp.main(nsp.parse_args([str(self.path), '--aoc-dir', str(work / 'aoc')]))
 
     def test_app_version_from_a_nup_when_only_the_update_is_extracted(self):
         tid, ver = 0x0400486024DEC000, 131072

@@ -45,6 +45,7 @@ const char *dm_glue_start_game(const char *const *argv, int argc, const void *ga
     free(g_argv);
     g_argc = argc; g_argv = calloc((size_t)argc + 1, sizeof(char *));
     for (int i = 0; i < argc; i++) g_argv[i] = strdup(argv[i]);
+    TonTonLocateGameAddOns();
     dm_host_preload_start(g_argc, g_argv);   // module tables, relocation and take-over in the background while the game view comes up
     g_boot_ok = 1;
     return NULL;

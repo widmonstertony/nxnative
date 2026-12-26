@@ -5,7 +5,7 @@
 // transfer) on classic MTLComputeCommandEncoder, then presents the halfway frame and the real
 // frame back-to-back with presentAfterMinimumDuration (~16 ms each) for smooth 60 fps pacing.
 //
-// Included by oot16/nvn_mtl_legacy.inc right before present_now().
+// Shared by the oot16 and retained Z-A presenters immediately before present_now().
 
 #define OOT_FG_RING 3
 #define OOT_FG_LEVELS 5
@@ -13,7 +13,25 @@
 typedef struct { int32_t R, coarse, patch, sub; float lambda, zbias; int32_t gx, gy; } oot_fgw_params;
 enum { OOT_FGW_LUMA0, OOT_FGW_DOWN2, OOT_FGW_SEARCH, OOT_FGW_MEDIAN, OOT_FGW_CONF, OOT_FGW_PIN, OOT_FGW_PICK, OOT_FGW_INTERP };
 
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+#if defined(DM_ZA_RETAINED_202_INPUTS)
+int dm_za_framegen_ready(void);
+int dm_za_framegen_timing(int enable);
+static int classic_fg_ready(void) { return dm_za_framegen_ready(); }
+static int classic_fg_timing(int enable) { return dm_za_framegen_timing(enable); }
+#else
+int front_screen_max_fps(void);
+static int classic_fg_ready(void) { return front_screen_max_fps() >= 60; }
+// Other titles own their simulation clocks. Never force the Z-A interval
+// or halve their game speed to produce a higher displayed count.
+static int classic_fg_timing(int enable) { return !enable || classic_fg_ready(); }
+#endif
+// Z-A starts at dynamic60. Only the validated live control can change
+// the clock. Keep pipeline creation and all history mutation off UIKit.
+static _Atomic int g_oot_fg_mode, g_classic_fg_request, g_classic_fg_failed;
+#else
 static _Atomic int g_oot_fg_mode = -1;
+#endif
 static _Atomic int g_oot_fg_reset_req = 0;
 
 static int oot_fg_on(void) {
@@ -26,13 +44,21 @@ static int oot_fg_on(void) {
     return v;
 }
 
-void mtl_set_framegen(int on) {
+static void oot_fg_apply(int on) {
     int v = on ? 1 : 0;
     int prev = atomic_exchange_explicit(&g_oot_fg_mode, v, memory_order_relaxed);
     if (prev != v) {
         atomic_store_explicit(&g_oot_fg_reset_req, 1, memory_order_relaxed);
         MLOG("frame generation (classic Metal 3): %s (live toggle)", v ? "on" : "off");
     }
+}
+
+void mtl_set_framegen(int on) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+    atomic_store(&g_classic_fg_request, on && classic_fg_ready() && !atomic_load(&g_classic_fg_failed));
+#else
+    oot_fg_apply(on);
+#endif
 }
 
 int mtl_get_framegen(void) {
@@ -170,11 +196,92 @@ static void oot_fgw_disp(id<MTLComputeCommandEncoder> ce, int ps,
     [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
 }
 
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+static void classic_fg_disable(int failed) {
+    if (failed) {
+        atomic_store(&g_classic_fg_failed, 1);
+        atomic_store(&g_classic_fg_request, 0);
+    }
+    oot_fg_apply(0);
+    if (!classic_fg_timing(0)) MLOG("[RED] frame generation: could not restore previous timing");
+}
+
+// Called after draining the classic command queue and drawable callbacks.
+static void oot_fg_release(void) {
+    for (int i = 0; i < OOT_FG_RING; i++) {
+        oot_fg_slot *s = &g_oot_fg_ring[i];
+        s->tex = s->gen = nil; s->params = nil; s->seq = 0;
+        for (int j = 0; j < OOT_FG_LEVELS; j++) s->pyr[j] = nil;
+    }
+    for (int j = 0; j < OOT_FG_LEVELS; j++) g_oot_fgw_mv[j] = nil;
+    for (int j = 0; j < 8; j++) g_oot_fgw_ps[j] = nil;
+    g_oot_fgw_mvt = g_oot_fgw_mvf = g_oot_fgw_conf = g_oot_fgw_mvp = g_oot_fgw_msel = nil;
+}
+#endif
+
 // Synthesize and present the halfway frame (N-0.5) before the real frame (N).
 // Returns 1 if a halfway frame was scheduled on the layer (caller should present real frame with half_period),
 // or 0 if no halfway frame was presented (warmup, pause/stall, or disabled).
 static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const int crop[4], double period, double *out_half_period) {
-    if (!oot_fg_on() || !layer || !src || period <= 0.025) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+    static int waiting, without_display;
+    static uint64_t last_displayed;
+    if (atomic_load(&g_classic_fg_failed) || !atomic_load(&g_classic_fg_request)) {
+        if (oot_fg_on()) classic_fg_disable(0);
+        return 0;
+    }
+    if (!oot_fg_on()) {
+        // The retained iOS package can have source-only host shaders. Keep
+        // presenting at the old rate while the 8 pipelines compile. The
+        // normal classic shutdown fence waits for this worker as well.
+        static _Atomic int preparation;
+        int status = atomic_load(&preparation);
+        if (status == 0) {
+            atomic_store(&preparation, 1);
+            if (!classic_compile_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool { atomic_store(&preparation, oot_fgw_init() ? 2 : -1); }
+            })) atomic_store(&preparation, -1);
+            return 0;
+        }
+        if (status == 1) return 0;
+        if (status < 0 || !classic_fg_timing(1)) { classic_fg_disable(1); return 0; }
+        oot_fg_apply(1);
+        waiting = 0;
+        without_display = 0;
+        last_displayed = atomic_load(&g_oot_fg_displayed);
+    }
+    int eligible = period >= 0.031 && period <= 0.035;
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    // Use the panel's actual limit. The game keeps its requested cadence.
+    if (period >= 0.0155 && period <= 0.0175 && front_screen_max_fps() >= 120)
+        eligible = 1;
+#endif
+    if (!eligible) {
+        atomic_store(&g_oot_fg_reset_req, 1);
+        if (++waiting >= 30) {
+            MLOG("frame generation: unsupported source/display cadence, restoring original timing");
+            atomic_store(&g_classic_fg_request, 0);
+            classic_fg_disable(0);
+        }
+        return 0;
+    }
+    waiting = 0;
+    // Count delivered midpoints, not just successful encodes. Revert when
+    // the device cannot sustain any additional presentation at all.
+    uint64_t displayed = atomic_load(&g_oot_fg_displayed);
+    if (displayed != last_displayed || atomic_load(&g_oot_fg_reset_req)) without_display = 0;
+    last_displayed = displayed;
+    if (++without_display > 30) {
+        MLOG("frame generation: no midpoint displayed, restoring original clock");
+        classic_fg_disable(1);
+        return 0;
+    }
+#endif
+    if (!oot_fg_on() || !layer || !src
+#ifndef DM_CLASSIC_FRAMEGEN
+        || period <= 0.025
+#endif
+        ) {
         if (atomic_exchange_explicit(&g_oot_fg_reset_req, 0, memory_order_relaxed)) {
             g_oot_fg_last_ts = 0;
         }
@@ -191,7 +298,12 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         cx = (NSUInteger)crop[0]; cy = (NSUInteger)crop[1]; cw = (NSUInteger)crop[2]; ch = (NSUInteger)crop[3];
     }
     id<MTLTexture> raw = present_raw_src(src);
-    if (!raw || !oot_fgw_prepare(raw.pixelFormat, cw, ch)) return 0;
+    if (!raw || !oot_fgw_prepare(raw.pixelFormat, cw, ch)) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+        classic_fg_disable(1);
+#endif
+        return 0;
+    }
 
     uint64_t seq = ++g_oot_fg_seq;
     int k = (int)(seq % OOT_FG_RING);
@@ -202,10 +314,16 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
     if (g_oot_fg_slot_submitted[k]) {
         uint64_t want = g_oot_fg_slot_submitted[k];
         if (atomic_load_explicit(&g_oot_fg_slot_done[k], memory_order_acquire) < want) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+            // An optional midpoint must never hold up a real picture.
+            atomic_store(&g_oot_fg_reset_req, 1);
+            return 0;
+#else
             pthread_mutex_lock(&g_oot_fg_mu);
             while (atomic_load_explicit(&g_oot_fg_slot_done[k], memory_order_acquire) < want)
                 pthread_cond_wait(&g_oot_fg_cv, &g_oot_fg_mu);
             pthread_mutex_unlock(&g_oot_fg_mu);
+#endif
         }
     }
 
@@ -284,6 +402,9 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
 
     int presented = 0;
     double half_p = fmax(period * 0.5 - 0.001, 0.0150);
+#ifdef DM_CLASSIC_FRAMEGEN
+    if (period < 0.025) half_p = period * 0.5 - 0.0004;
+#endif
     if (did_gen) {
         dr_gen = [layer nextDrawable];
         if (dr_gen && present_encode_m4(fcb, cur->gen, dr_gen.texture, NULL, 3 + k)) {
@@ -309,6 +430,12 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
     NSUInteger log_w = cw, log_h = ch;
     int log_gen = presented;
     [fcb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+        if (c.error) {
+            MLOG("[RED] frame generation failed: %s", c.error.localizedDescription.UTF8String);
+            atomic_store(&g_classic_fg_failed, 1);
+        }
+#endif
         if (log_gen && c.GPUEndTime > c.GPUStartTime) oot_fg_gpu_note(c.GPUEndTime - c.GPUStartTime, log_w, log_h);
         pthread_mutex_lock(&g_oot_fg_mu);
         atomic_store_explicit(&g_oot_fg_slot_done[slot_idx], done_seq, memory_order_release);

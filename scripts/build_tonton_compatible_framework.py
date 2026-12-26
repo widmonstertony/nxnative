@@ -48,10 +48,27 @@ ARCEUS_MODULES = {
     'sdk': 'b39add63421be525d352e576dab438d3',
 }
 LINK_TITLE = '010051400B17A000'
+ZA_TITLE = '0100F43008C44000'
+VIOLET_TITLE = '01008F6008C5E000'
+CRISIS_TITLE = '0100D09016C6A000'
+INDEPENDENT_INPUTS = frozenset((ZA_TITLE, LINK_TITLE, CRISIS_TITLE, '010053E002EA2000',
+                                '010029B0118E8000', '0100E67012924000', '0400A3A01EE4C000'))
 # Original program metadata, then the independently verified 16.1 input set.
 # A GL-only title has no NVN input stamp. Keep the checkout's native chain.
 RETAINED_PROFILES = {
+    ZA_TITLE: ('b-38be749279d0', '393216', 'v393216', 'b-38be749279d0', 'bbc470421a6e'),
     LINK_TITLE: ('b-a3a5cfdab59c', 'v131072', 'v131072', 'b-a3a5cfdab59c', '00d2f1dbe3c7'),
+    '010053E002EA2000': ('b-38be749279d0', 'v0', 'v0', 'b-38be749279d0', 'cdbefaeb4021'),
+    '010029B0118E8000': ('b-a3a5cfdab59c', '', 'v196608', 'b-a3a5cfdab59c', '792e6d71b578'),
+    '0100E67012924000': ('b-a3a5cfdab59c', '', 'v262144', 'b-a3a5cfdab59c', 'eddb645ae72c'),
+    '0100F2C0115B6000': ('b-a3a5cfdab59c', '', 'v720896', 'b-a3a5cfdab59c', 'ed3afea18bbf'),
+    '0100B8E016F76000': ('b-a3a5cfdab59c', 'v131072', 'v131072', 'b-a3a5cfdab59c', 'a6da443cc3aa'),
+    '0100B3F000BE2000': ('b-a3a5cfdab59c', '', 'v458752', 'b-a3a5cfdab59c', '630f2eae8c73'),
+    '01006F8002326000': ('b-a3a5cfdab59c', '', 'v2228224', 'b-a3a5cfdab59c', '6aba4fa56189'),
+    '01008F6008C5E000': ('b-a3a5cfdab59c', '', 'v1', 'b-a3a5cfdab59c', '8f96464ead24'),
+    '0100B0701AA78000': ('b-a3a5cfdab59c', '', 'v851968', 'b-a3a5cfdab59c', '27b06696f9dc'),
+    '0100D09016C6A000': ('b-a3a5cfdab59c', 'v1', 'v1', 'b-a3a5cfdab59c', '258a7e38fc37'),
+    '0400A3A01EE4C000': ('b-a432daafc3d0', 'v327680', 'v327680', 'b-a432daafc3d0', '91a561148e19'),
     '01005E6010114000': ('b-11f9fb19e60d', 'v262144', 'v262144', ARCEUS_CHAIN, '3383c2a0ed7c'),
     '010020100CF62000': ('b-a3a5cfdab59c', '', 'v1', 'b-a3a5cfdab59c', '0a9000489410'),
     '010070E022546000': ('b-a3a5cfdab59c', '', 'v262144', 'b-c6c6ac82aed1', None),
@@ -169,12 +186,17 @@ def retained_profile_inputs(title, source, manifest, modules, version, minimum, 
     old_chain, old_version, package, chain, stamp = RETAINED_PROFILES[title]
     if stamp is None and manifest.get('graphics_api') != 'gl':
         raise ValueError('Missing retained GL resource identity')
-    # LINK was previously shipped with independent modules and a legacy host.
-    loader, abi = ('FH', ABI) if title == LINK_TITLE else ('FR', 'tonton-signed-text-v1')
-    if (minimum != '16.1' or version != package or manifest.get('package_version') != old_version
-            or manifest.get('min_os') != minimum or manifest.get('chain') != old_chain
-            or manifest.get('unbound_resource_tables') or manifest.get('loader') != loader
-            or manifest.get('tonton_host_abi') != abi
+    # LINK and Z-A shipped with independent modules and a legacy host.
+    loader, abi = ('FH', ABI) if title in INDEPENDENT_INPUTS else ('FR', 'tonton-signed-text-v1')
+    # Our previous independent update normalizes the package prefix and
+    # records the selected runtime chain. Accept that exact tuple on repeat
+    # updates, with the same build and gate checks as the original input.
+    refreshed = (manifest.get('loader') == 'FH' and manifest.get('tonton_host_abi') == ABI
+                 and manifest.get('package_version') == package and manifest.get('chain') == chain)
+    original = (manifest.get('loader') == loader and manifest.get('tonton_host_abi') == abi
+                and manifest.get('package_version') == old_version and manifest.get('chain') == old_chain)
+    if (minimum != '16.1' or version != package or not (original or refreshed)
+            or manifest.get('min_os') != minimum or manifest.get('unbound_resource_tables')
             or manifest.get('image_marker') != MARKER or manifest.get('framework') != source.name):
         raise ValueError('Incompatible retained program or resource metadata')
     profiles = (env or os.environ).get('DM_GAMES_DIR', '').split(os.pathsep)
@@ -187,9 +209,34 @@ def retained_profile_inputs(title, source, manifest, modules, version, minimum, 
             or ['modules', ' '.join(modules)] not in rows or ['package', package] not in rows):
         raise ValueError('Retained title profile mismatch')
     ids = dict(item.split('=', 1) for item in builds[0][3:])
+    if title == ZA_TITLE and (list(modules) != ['main', 'sdk'] or ids != {
+            'main': 'b1f12fd919eae86ab8a978317677e64b', 'sdk': 'df7a3960c74c3a4803f826c587153252'}
+            or manifest.get('display_version') != '2.0.2' or builds[0][2] != '2.0.2'):
+        raise ValueError('Unsupported Z-A build')
     if title == LINK_TITLE and (list(modules) != ['main', 'sdk'] or ids != {
             'main': 'c8b28801a4f97a6bc1cf169c759a144b', 'sdk': '0bce43d102a52d02033ca5e145d4be53'}):
         raise ValueError('Unsupported EXTELLA LINK build')
+    if title == ZA_TITLE:
+        # These legacy IDs overlap unrelated allocation observers in today's host.
+        rows = (source / 'dm/main.gates.tsv').read_text().splitlines()
+        observed = [line.split() for line in rows if line.split()[1:2] == ['obs']]
+        if observed != [
+                ['0x628ed70', 'obs', '26', '0x1b292dc'],
+                ['0x628ed9c', 'obs', '27', '0x1b296f0'],
+                ['0x628edc8', 'obs', '28', '0x425c70'],
+                ['0x628edf4', 'obs', '29', '0x2b7bfbc'],
+                ['0x628ee20', 'obs', '30', '0x1802f50']]:
+            raise ValueError('Unexpected Z-A 2.0.2 observation gates')
+    if title in (VIOLET_TITLE, CRISIS_TITLE):
+        expected_id, expected = {
+            VIOLET_TITLE: ('709bfd66115298640155fcc4979dba15', [(26, 0x2b7a784), (27, 0x2b7a868),
+                                                               (33, 0xcf11ec), (34, 0x192bd30)]),
+            CRISIS_TITLE: ('4710b51eb3a3c05cbba60fe43d921d2f', [(21, 0xdb6680), (293, 0xdb6038)]),
+        }[title]
+        gates = (source / 'dm/main.gates.tsv').read_text().splitlines()
+        observed = [(int(row[2]), int(row[3], 0)) for row in map(str.split, gates) if row[1:2] == ['obs']]
+        if ids.get('main') != expected_id or observed != expected:
+            raise ValueError('Unexpected retained observation gates')
     fixups = {m: (source / 'dm' / (m + '.fixups.tsv')).read_text() for m in modules}
     for m, data in fixups.items():
         if not re.fullmatch('[a-f0-9]{32}', ids.get(m, '')) or '# BUILD_ID\t' + ids[m] not in data.splitlines():
@@ -237,13 +284,30 @@ def retained_front_assembly(engine, tables, reference, assembly, modules, fixups
                           if row.startswith('# ') and '\t' in row)
             text_end = int(fields['TEXT_END'], 0)
             split = int(fields['PATCH_OFF'], 0) < 0
-            text = sections['__TEXT', '__dm' + module + ('x0' if split else 'img')]
+            far = sections.get(('__TEXT', '__dm' + module + 'far')) if split else None
+            if far:
+                # A previously rebuilt signed-front cartridge combines the
+                # two read-only pieces. Validate its layout before splitting.
+                front = -int(fields['PATCH_OFF'], 0)
+                plen = sections.get(('__DATA_CONST', '__dm' + module + 'plen'))
+                if not plen or plen[1] != 8 or far[1] != front + int(fields['IMAGE_SIZE'], 0):
+                    raise ValueError('Inconsistent signed-front sections')
+                src.seek(plen[0])
+                size, = struct.unpack('<Q', src.read(8))
+                if not 0 < size <= front or size % 16384 or front % 16384:
+                    raise ValueError('Invalid signed-front length')
+                text = (far[0] + front, (text_end + 16383) & ~16383)
+                patch_section = (far[0], size)
+            else:
+                text = sections['__TEXT', '__dm' + module + ('x0' if split else 'img')]
+                if split:
+                    patch_section = sections['__TEXT', '__dm' + module + 'x1']
             data = sections['__DM' + module + 'W', '__img']
             verify_reference_mod0(reference, module, text, data, text_end, split)
             if split:
                 if int(fields.get('BACK_LEN', '0'), 0) or text[1] + data[1] != int(fields['FILE_IMAGE_LEN'], 0):
                     raise ValueError('Unsupported retained front layout')
-                parts = [text, data, sections['__TEXT', '__dm' + module + 'x1']]
+                parts = [text, data, patch_section]
             else:
                 boundary = (text_end + 16383) & ~16383
                 patch = int(fields['PATCH_OFF'], 0)
@@ -362,7 +426,13 @@ def build_framework(engine, patched, work, title, modules, minimum, name, displa
                                           jobs, env, package_version, manifest)
         kart = title == KART_TITLE
         expected_chain = KART_CHAIN if kart else OOT_CHAIN
-        if kart:
+        if kart and manifest.get('loader') == 'FH':
+            # A second update starts from the independent host. Its fixed
+            # chain and module IDs must still match the v0 game exactly.
+            required.update(framework=framework, min_os='16.1', image_marker=MARKER)
+            if 'shader_contract_sha256' in manifest:
+                required['shader_contract_sha256'] = KART_CONTRACT
+        elif kart:
             required.update(loader='FR', tonton_host_abi='tonton-signed-text-v1', min_os='16.1',
                             shader_contract_sha256=KART_CONTRACT, framework=framework)
         if (patched is not None or any(manifest.get(k) != v for k, v in required.items())
@@ -570,10 +640,19 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
         stamp = 'e654725b39b5' if retained_arceus else RETAINED_PROFILES[title][4]
         if stamp:
             common.append(f'-DDM_RETAINED_INPUT_STAMP="{stamp}"')
+    if retained_profile and title == ZA_TITLE:
+        common.append('-DDM_ZA_RETAINED_202_INPUTS=1')
+    elif retained_arceus or (retained_profile and RETAINED_PROFILES[title][4] is not None):
+        common.append('-DDM_CLASSIC_FRAMEGEN=1')
+        if title == VIOLET_TITLE:
+            common.append('-DDM_VIOLET_RETAINED_400=1')
+        elif title == CRISIS_TITLE:
+            common.append('-DDM_CRISIS_RETAINED_104=1')
     if retained_arceus:
         common.append('-DDM_ARCEUS_V262144_INPUTS=1')
     if retained_kart:
-        common += ['-DDM_RETAINED_CURRENT_HOST=1', '-DDM_RETAINED_INPUT_STAMP="acf8841f2327"']
+        common += ['-DDM_RETAINED_CURRENT_HOST=1', '-DDM_RETAINED_INPUT_STAMP="acf8841f2327"',
+                   '-DDM_CLASSIC_FRAMEGEN=1']
     if chain == OOT_CHAIN or retained_kart:
         common += ['-DDM_OOT_LEGACY_RENDERER=1', f'-DDM_OOT_DYNAMIC_RAW_CHAIN="{chain[2:]}"']
         if elapsed_ocarina:

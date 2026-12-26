@@ -1,0 +1,156 @@
+--- a/app/Source/NativeGraphics.h
++++ b/app/Source/NativeGraphics.h
+@@ -20,6 +20,8 @@
+ void PGNoteTextureRatio(int64_t gpuBytes, int64_t gameBytes);
+ // Settings › Sharper upscaling: MetalFX scales the picture to the screen's resolution (changes live).
+ void PGSetSharperUpscaling(int on);
++void TTGSetFrameGeneration(int enabled, int hz);
++int TTGFrameAvailable(void);
+ // Frame rate 40 (ProMotion screens): each picture stays up at least this long; 0 for the other frame rates.
+ void PGSetPresentInterval(double seconds);
+ // Pictures that reached the screen since the last call (GTA-200): per second, the fastest 5% and the median gap between
+--- a/app/App/GraphicsOptions.swift
++++ b/app/App/GraphicsOptions.swift
+@@ -282,6 +282,8 @@
+         }
+         PGSetMemoryCap(Int32(settings.memoryCapMB))
+         PGSetSharperUpscaling(settings.sharperUpscaling ? 1 : 0)
++        let hz = GameSettings.supports40 ? 120 : 60
++        TTGSetFrameGeneration(settings.frameRateCap == 30 && settings.generateFrames ? 1 : 0, Int32(hz))
+         PGSetPresentInterval(GameSettings.presentInterval(settings.frameRateCap))
+         var pointers = options.map { strdup($0) }
+         defer { pointers.forEach { free($0) } }
+--- a/app/App/GameSettings.swift
++++ b/app/App/GameSettings.swift
+@@ -231,6 +231,13 @@
+     var steadyWhenHot: Bool {
+         get { defaults.bool(forKey: "steadyWhenHot") }
+         set { defaults.set(newValue, forKey: "steadyWhenHot") }
++    }
++    var generateFrames: Bool {
++        get { defaults.bool(forKey: "ttGTAFrameGeneration") }
++        set {
++            defaults.set(newValue, forKey: "ttGTAFrameGeneration")
++            TTGSetFrameGeneration(newValue && frameRateCap == 30 ? 1 : 0, Self.supports40 ? 120 : 60)
++        }
+     }
+     /// Graphics › Sharper upscaling (MetalFX), off by default: it costs some GPU time.
+     var sharperUpscaling: Bool {
+--- a/app/App/SettingsViewController.swift
++++ b/app/App/SettingsViewController.swift
+@@ -160,7 +160,7 @@
+         switch sectionKind(section) {
+         // While the game runs, settings that only take effect at the next start are hidden.
+         case .mode: return engineRunning ? 0 : importSaveRow + 1
+-        case .graphics: return engineRunning ? Self.liveGraphicsRows.count : settings.tier.allowed.count + 7 + GraphicsDetail.all.count
++        case .graphics: return engineRunning ? Self.liveGraphicsRows.count : settings.tier.allowed.count + 8 + GraphicsDetail.all.count
+         case .controls: return controlsRows.count
+         case .cheats: return engineRunning ? StoryCheats.all.count + storyCheatStart : 0
+         case .gyro: return (settings.gyroAim == .off ? 1 : 3) + (settings.tiltSteer == .off ? 1 : 2)
+@@ -185,7 +185,7 @@
+ 
+     /// Graphics rows that act during play: resolution, fill the screen, FPS counter, steady when hot,
+     /// sharper upscaling (row numbers after the presets). Presets and the frame rate apply at the next start.
+-    private static let liveGraphicsRows = [0, 1, 3, 4, 6]
++    private static let liveGraphicsRows = [0, 1, 3, 4, 6, 7]
+ 
+     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+         if engineRunning, [.mode, .files].contains(sectionKind(section)) { return nil }
+@@ -293,9 +293,27 @@
+                     cell.accessoryView = toggle(settings.matchScreenShape, label: AppLanguage.choose("Fill the screen")) { [weak self] in
+                         self?.settings.matchScreenShape = $0; self?.resolutionChanged?(); self?.tableView.reloadData()
+                     }
+-                } else if row >= 7, row - 7 < GraphicsDetail.all.count {
++                } else if row == 7 {
++                    let zh = AppLanguage.current.rawValue.hasPrefix("zh")
++                    let traditional = AppLanguage.current.rawValue == "zh-TW"
++                    let label = zh ? (traditional ? "影格生成" : "帧生成") : "Frame generation"
++                    let ready = settings.frameRateCap == 30 && TTGFrameAvailable() != 0
++                    content.text = label
++                    if TTGFrameAvailable() == 0 {
++                        content.secondaryText = zh ? (traditional ? "目前畫面不支援" : "当前画面不支持") : "Unavailable for this picture"
++                    } else if !ready {
++                        content.secondaryText = zh ? (traditional ? "請先選擇 30 FPS 再啟動遊戲" : "请先选择 30 FPS 再启动游戏") : "Select 30 FPS before starting the game"
++                    } else {
++                        content.secondaryText = zh ? (traditional ? "遊戲 30 FPS · 顯示 60 FPS" : "游戏 30 FPS · 显示 60 FPS") : "Game 30 FPS · Display 60 FPS"
++                    }
++                    let control = toggle(ready && settings.generateFrames, label: label) { [weak self] in
++                        self?.settings.generateFrames = $0
++                    }
++                    control.isEnabled = ready
++                    cell.accessoryView = control
++                } else if row >= 8, row - 8 < GraphicsDetail.all.count {
+                     // The player's own details over the preset (GTA-84): kept when the preset changes.
+-                    let detail = GraphicsDetail.all[row - 7]
++                    let detail = GraphicsDetail.all[row - 8]
+                     let presetValue = detail.presetValue(settings.graphicsPreset)
+                     let own = settings.graphicsOverrides[detail.option]
+                     content.text = detail.title
+--- a/app/Source/MetalRenderer/MRRenderer.mm
++++ b/app/Source/MetalRenderer/MRRenderer.mm
+@@ -1,4 +1,8 @@
+ #import "TTGTAEmbeddedContext.h"
++#import <Metal/Metal.h>
++#import <QuartzCore/CAMetalLayer.h>
++extern "C" int TTGWantsFrame(void);
++extern "C" double TTGMidpoint(id<MTLCommandQueue>, id<MTLRenderPipelineState>, CAMetalLayer *, id<MTLTexture>);
+ // Native Metal renderer: executes the game's D3D11 command ring directly on Metal.
+ //
+ // One renderer thread consumes the ring (wgpu_backend.h protocol of the web build; its JavaScript renderer wgpu_worker.js is the reference
+@@ -396,6 +400,7 @@
+ 	if (gShownLast > 0 && at > gShownLast && gShownGaps.size() < 8192) gShownGaps.push_back(float((at - gShownLast) * 1000));
+ 	gShownLast = at; gShown++;
+ }
++extern "C" void TTGNoteShown(double at) { noteShown(at); }
+ extern "C" void PGMetalRendererShownStats(double *perSecond, double *fastGapMs, double *medianGapMs, uint32_t *notShown) {
+ 	std::vector<float> gaps;
+ 	double since, last; uint32_t shown, dropped;
+@@ -413,7 +418,7 @@
+ 	}
+ 	*notShown = dropped;
+ }
+-static void commit(CommitReason reason, id<CAMetalDrawable> drawable = nil) {
++static void commit(CommitReason reason, id<CAMetalDrawable> drawable = nil, double generatedInterval = 0) {
+ 	endEncoders();
+ 	if (!R->pendingQueries.empty()) {
+ 		std::vector<PendingQuery> list;
+@@ -440,7 +445,7 @@
+ 	id<MTLCommandBuffer> cb = commandBuffer();
+ 	// 40 FPS (Settings › Graphics › Frame rate): each picture stays up 1/40 s, every third refresh of a 120 Hz screen.
+ 	if (drawable) {
+-		double interval = gPresentInterval.load();
++		double interval = generatedInterval > 0 ? generatedInterval : gPresentInterval.load();
+ #if !TARGET_OS_SIMULATOR		// the simulator's Metal has no on-glass times
+ 		[drawable addPresentedHandler:^(id<MTLDrawable> shown) { noteShown(shown.presentedTime); }];
+ #endif
+@@ -2919,6 +2924,7 @@
+ 	stripEvict();
+ 	Texture *t = texture(texId);
+ 	id<CAMetalDrawable> drawable = nil;
++	double generatedInterval = 0;
+ 	const std::string shot = testShotAtPresent();
+ 	if (t && t->tex && !shot.empty()) capture(t, shot);
+ 	if (t && t->tex && R->layer) {
+@@ -2933,6 +2939,13 @@
+ 		id<MTLTexture> picture = upscaled(t) ?: t->tex;
+ 		CGSize size = CGSizeMake(picture.width, picture.height);
+ 		if (!CGSizeEqualToSize(R->layer.drawableSize, size)) { R->layer.drawableSize = size; gDrawablePixels = (uint64_t)picture.width * picture.height; }
++		if (TTGWantsFrame()) {
++			// Submit the producer first. All three command buffers share
++			// the renderer queue, so the GPU sees producer, midpoint, real.
++			t->lastUse = R->serial;
++			commit(CFence);
++			generatedInterval = TTGMidpoint(R->queue, R->blitPipe, R->layer, t->tex);
++		}
+ 		drawable = [R->layer nextDrawable];
+ 		if (drawable) {
+ 			MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+@@ -2964,7 +2977,7 @@
+ 	}
+ #endif
+ 	FrameRing &f = R->frames[R->frame % FRAME_SLOTS];
+-	commit(CPresent, drawable);
++	commit(CPresent, drawable, generatedInterval);
+ 	f.lastSerial = R->serial - 1;
+ 	R->presents++;
+ 	presentedFrames.fetch_add(1, std::memory_order_relaxed);

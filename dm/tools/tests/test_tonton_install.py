@@ -87,6 +87,34 @@ class ExtellaPrewarm(unittest.TestCase):
         self.assertIn('/app/dm/pso_manifest.tsv', command)
         self.assertNotIn('pso_user', command)
 
+    def test_retained_za_requires_correct_tables_and_shader_image(self):
+        from tonton_compatible_install import verify_za_resources, ZA_TABLES
+        manifest = dict(title_id='0100F43008C44000', min_os='16.1', package_version='v393216',
+                        display_version='2.0.2', modules=['main', 'sdk'], chain='b-38be749279d0',
+                        framework='DmGame0100F43008C44000.framework')
+        stamp = 'game\t0100F43008C44000\ninputs\tbbc470421a6e'
+        bridge = Mock()
+        table = hashlib.sha256(b'table').hexdigest()
+        with TemporaryDirectory() as directory, patch('tonton_compatible_install.link_file_digest') as read:
+            fw = Path(directory)
+            (fw / 'dm').mkdir()
+            for module in manifest['modules']:
+                for name in ('fixups', 'gates', 'obs', 'cuts'):
+                    (fw / 'dm' / f'{module}.{name}.tsv').write_bytes(b'table')
+            bridge.run.side_effect = [stamp, '2226846259'] * 2 + [stamp, '99', 'unmatched']
+            read.side_effect = lambda b, path: ZA_TABLES.get(Path(path).name, table)
+            verify_za_resources(bridge, '/app', manifest, fw)
+            self.assertEqual(read.call_count, 11)
+            (fw / 'dm/main.gates.tsv').write_bytes(b'different')
+            with self.assertRaisesRegex(ValueError, 'main.gates.tsv'):
+                verify_za_resources(bridge, '/app', manifest, fw)
+            with self.assertRaisesRegex(ValueError, 'image mismatch'):
+                verify_za_resources(bridge, '/app', manifest, fw)
+            with self.assertRaisesRegex(ValueError, 'input mismatch'):
+                verify_za_resources(bridge, '/app', manifest, fw)
+            with self.assertRaisesRegex(ValueError, 'Unexpected Z-A build'):
+                verify_za_resources(bridge, '/app', dict(manifest, chain='b-other'), fw)
+
     def test_retained_link_checks_each_resource_against_the_device(self):
         manifest = dict(title_id='010051400B17A000', min_os='16.1', package_version='v131072',
                         chain='b-a3a5cfdab59c', framework='DmGame010051400B17A000.framework',

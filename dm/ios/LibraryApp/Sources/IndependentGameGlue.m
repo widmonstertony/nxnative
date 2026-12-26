@@ -44,7 +44,11 @@ UIViewController *TonTonInGameCatalogController(dispatch_block_t returned) {
 #include "hle.h"
 
 __attribute__((weak)) int mtl_get_present_upscale(void) { return 0; }
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+int mtl_get_framegen(void);
+#else
 __attribute__((weak)) int mtl_get_framegen(void) { return 0; }
+#endif
 
 void dm_prewarm_upload_schedule(void) {}
 bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
@@ -89,6 +93,7 @@ DM_EXPORT const char *dm_glue_start_game(const char *const *argv, int argc, cons
     void dm_host_classic_set_shelf_owner(void);
     dm_host_classic_set_shelf_owner();
 #endif
+    TonTonLocateGameAddOns();
     dm_host_preload_start(2, game_argv);
     prepared = YES;
     return NULL;

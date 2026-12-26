@@ -95,11 +95,22 @@ void nvn_cap_submit(int n, const uint64_t *handles) { (void)n; (void)handles; le
 void nvn_cap_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; legacy_capture_check(); }
 
 void *mtl_device_classic(void) { return mtl_device(); }
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+int mtl_framegen_supported(void) { return classic_fg_ready() && !atomic_load(&g_classic_fg_failed); }
+void mtl_framegen_counts(uint64_t *engine, uint64_t *shown, uint64_t *real) {
+    pthread_mutex_lock(&g_pq_mu);
+    *engine = g_pq_in;
+    pthread_mutex_unlock(&g_pq_mu);
+    *real = mtl_present_count();
+    *shown = *real + atomic_load(&g_oot_fg_displayed);
+}
+#else
 int mtl_framegen_supported(void) { return 0; }
 void mtl_framegen_counts(uint64_t *engine, uint64_t *shown, uint64_t *real) {
     *engine = mtl_present_count();
     *shown = *real = mtl_present_count();
 }
+#endif
 int mtl_pso_prebuild_tool(void) { return 0; }
 int mtl_wait_acq(uint64_t fence, uint64_t timeout_ns) { return mtl_wait(fence, timeout_ns); }
 

@@ -76,4 +76,14 @@ class RetainedKart(unittest.TestCase):
         with patch.object(builder, '_build_framework', side_effect=inspect) as link:
             self.build()
             link.assert_called_once()
+            self.manifest.update(loader='FH', tonton_host_abi=builder.ABI, image_marker=builder.MARKER)
+            del self.manifest['shader_contract_sha256']
+            self.build()
+            self.assertEqual(link.call_count, 2)
+            for key, bad in [('image_marker', 'wrong'), ('chain', builder.OOT_CHAIN),
+                             ('tonton_host_abi', 'tonton-signed-text-v1')]:
+                with self.subTest(key=key), patch.dict(self.manifest, {key: bad}):
+                    with self.assertRaisesRegex(ValueError, 'Kart'):
+                        self.build()
+            self.assertEqual(link.call_count, 2)
         self.assertEqual((profile / 'game.tsv').read_text(), original)

@@ -407,7 +407,7 @@ def repair_relocated_shader_envs(bridge, old_container, new_container, titles=No
             test ! -L {Q(slot + '/UserData')} && test -f {Q(env_file)} && test ! -L {Q(env_file)} &&
             test -d {Q(slot + '/Resources/msl')} && test -s {Q(slot + '/Resources/dm/shader_map.tsv')} &&
             test "$(stat -c %s {Q(env_file)})" -le 65536; then
-            base64 < {Q(env_file)}
+            base64 -- {Q(env_file)}
         fi''')
         original = base64.b64decode(data)
         new = relocated_shader_env(original, title, old_container, new_container)
@@ -418,12 +418,12 @@ def repair_relocated_shader_envs(bridge, old_container, new_container, titles=No
         new_sha = hashlib.sha256(new).hexdigest()
         bridge.run(f'''set -eu
             test ! -L {Q(env_file)}
-            test "$(sha256sum < {Q(env_file)} | cut -d ' ' -f 1)" = {old_sha}
+            test "$(sha256sum -- {Q(env_file)} | cut -d ' ' -f 1)" = {old_sha}
             test "$(sha256sum < {Q(piece)} | cut -d ' ' -f 1)" = {new_sha}
             chown --reference={Q(env_file)} {Q(piece)}
             chmod --reference={Q(env_file)} {Q(piece)}
             mv {Q(piece)} {Q(env_file)}
-            test "$(sha256sum < {Q(env_file)} | cut -d ' ' -f 1)" = {new_sha}''')
+            test "$(sha256sum -- {Q(env_file)} | cut -d ' ' -f 1)" = {new_sha}''')
         updated.append(title)
     return updated
 
@@ -437,11 +437,11 @@ def cached_baseline(bridge, conf, work):
     digest = sha(Path(conf['baseline_ipa']))
     observed = bridge.job(f'test -f {Q(remote)} && test ! -L {Q(remote)} && sha256sum < {Q(remote)}',
                           bridge.send(b'\n')).split()[0]
-    if observed != digest and 'retained_kart' in conf:
+    pin = conf.get('repacked_baseline') or conf.get('retained_kart', {}).get('repacked_baseline')
+    if observed != digest and pin:
         # Reassembling the same delta on macOS and iPadOS writes different ZIP
         # timestamps and ownership fields. Pin both archive hashes and check
         # the full member catalogue before reusing the retained on-device base.
-        pin = conf['retained_kart'].get('repacked_baseline', {})
         check(pin == dict(local=digest, device=observed), 'Repacked archive is not the audited baseline')
         with zipfile.ZipFile(conf['baseline_ipa']) as arc:
             rows = [f'{i.file_size} {i.CRC:08x} {i.filename}\n' for i in arc.infolist()]
@@ -491,6 +491,34 @@ unzip -tq {Q(candidate)}
 
 
 LINK_MAP = '3337d72f8d665d0df8c249de5cfac7da88218d5a1afd1c2e087d4c1cd5aea74e'
+
+
+ZA_TABLES = {
+    'shader_map.tsv': '18ccb34bb7d35b9593131ce356e01810dab3fc9f29f10b88185cd60bff8f2b52',
+    'c1_full.tsv': '6514b0175e3277d6066854491a2f334f981709f5d0bb3fc803780a2a873045ed',
+    'cb_extent.tsv': 'ca81afc1947c61ababc133fb20842e0b9b9496067542312421ed2b746d700fb2',
+}
+
+
+def verify_za_resources(bridge, target, manifest, framework):
+    """Only replace the engine for the audited 2.0.2 handheld resource set."""
+    check(manifest.get('title_id') == '0100F43008C44000' and manifest.get('min_os') == '16.1'
+          and manifest.get('package_version') == 'v393216' and manifest.get('chain') == 'b-38be749279d0'
+          and manifest.get('framework') == 'DmGame0100F43008C44000.framework'
+          and manifest.get('modules') == ['main', 'sdk'] and manifest.get('display_version') == '2.0.2',
+          'Unexpected Z-A build')
+    folder = target + '/msl/b-38be749279d0'
+    rows = bridge.run('cat ' + Q(folder + '/inputs.tsv')).splitlines()
+    check('game\t0100F43008C44000' in rows and 'inputs\tbbc470421a6e' in rows, 'Z-A shader input mismatch')
+    check(bridge.run('stat -c %s ' + Q(folder + '.img')) == '2226846259', 'Z-A shader image mismatch')
+    tables = dict(ZA_TABLES)
+    for module in manifest['modules']:
+        for suffix in ('fixups', 'gates', 'obs', 'cuts'):
+            name = f'{module}.{suffix}.tsv'
+            tables[name] = sha(framework / 'dm' / name)
+    for name, expected in tables.items():
+        path = target + '/dm/' + name
+        check(link_file_digest(bridge, path) == expected, 'Z-A table mismatch: ' + name)
 
 
 def verify_link_resources(bridge, target, manifest, framework):
@@ -679,6 +707,9 @@ def install(signed, runtime, conf, work):
         say('Checking the existing game image without transferring it')
         body = bridge.job('sha256sum < ' + Q(romfs), bridge.send(b'\n')).split()[0]
         check(body == expected, 'Existing RomFS is missing or differs from this build')
+    elif title == '0100f43008c44000':
+        framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
+        verify_za_resources(bridge, target, manifest, framework)
     elif title == '010051400b17a000':
         framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
         verify_link_resources(bridge, target, manifest, framework)

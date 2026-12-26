@@ -4,11 +4,26 @@
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <string.h>
+#include <stdlib.h>
 
 // TonTon's signed module layout is distinct from upstream FH. Keep a
 // separate ABI so a manifest cannot opt foreign code into this loader.
 #define TONTON_INDEPENDENT_ABI @"tonton-independent-host-v1"
 #define TONTON_GAME_HOST_VERSION 1
+
+// Independent engines skip Sources/main.m. Resolve add-ons beside this
+// game's image before the host first queries them, never in another title.
+static inline void TonTonLocateGameAddOns(void) {
+    const char *romfs = getenv("DM_ROMFS"), *title = getenv("DM_LIBRARY_GAME_ID");
+    if (!romfs || !title || !*title || getenv("DM_AOC_DIR")) return;
+    NSString *root = [@(romfs) stringByDeletingLastPathComponent];
+    if (![root.lastPathComponent isEqualToString:@"Resources"] ||
+        [root.stringByDeletingLastPathComponent.lastPathComponent caseInsensitiveCompare:@(title)] != NSOrderedSame) return;
+    NSString *dir = [root stringByAppendingPathComponent:@"aoc"];
+    BOOL folder = NO;
+    if ([NSFileManager.defaultManager fileExistsAtPath:dir isDirectory:&folder] && folder)
+        setenv("DM_AOC_DIR", dir.fileSystemRepresentation, 0);
+}
 
 typedef struct {
     const char *(*start)(const char *const *argv, int argc, const void *image);

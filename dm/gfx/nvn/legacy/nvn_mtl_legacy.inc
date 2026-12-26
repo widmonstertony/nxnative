@@ -196,7 +196,12 @@ static _Atomic uint32_t g_present_qos;
 static int g_alloc_n, g_alloc_cur;
 static int g_vbuf_cache = 1, g_buffer_offset_cache = 1;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_buffer_offset_calls;
-static id<MTLBuffer> g_present_uv[3];
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+#define CLASSIC_UV_COUNT 6   // Separate fenced slots for real frames and midpoints.
+#else
+#define CLASSIC_UV_COUNT 3
+#endif
+static id<MTLBuffer> g_present_uv[CLASSIC_UV_COUNT];
 static NSString *g_shmap_path;
 static void pso_pend_harvest(void);
 int g_bloom_q = -1;   // Bloom 1/4 starting point (non-static: real-device same-process alternation sets it to 0 / 1 directly)
@@ -649,10 +654,12 @@ void mtl_init(void) {
     if (!g_q) MDIE("【红】Cannot create the iOS 17 command queue");
     g_alloc_n = 3;
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < CLASSIC_UV_COUNT; i++) {
         g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_present_uv[i]) MDIE("建立出图 UV 缓冲[%d] 失败", i);
         res_add(g_present_uv[i]);
+    }
+    for (int i = 0; i < 3; i++) {
         g_bloomq_const[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_bloomq_const[i]) MDIE("建立泛光 1/4 常量缓冲[%d] 失败", i);
         res_add(g_bloomq_const[i]);
@@ -10363,16 +10370,29 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 }
 // Live presents encode on one thread and one classic Metal queue. The scaler's
 // tracked private textures can be reused in queue order without a CPU wait.
+// The menu runs on the main thread, while presents run on the render thread.
+// A late first present must never overwrite a selection already made by the user.
+static _Atomic int g_legacy_upscale_mode = -1;
+int mtl_get_present_upscale(void) {
+    int mode = atomic_load(&g_legacy_upscale_mode);
+    if (mode >= 0) return mode;
+    const char *e = getenv("DM_PRESENT_UPSCALE");
+    int requested = e && (!strcmp(e, "metalfx") || !strcmp(e, "1"));
+    if (!g_dev) return requested;
+    int enabled = requested && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+    if (!atomic_compare_exchange_strong(&g_legacy_upscale_mode, &mode, enabled)) return mode;
+    if (requested && !enabled) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
+    return enabled;
+}
+void mtl_set_present_upscale(int on) {
+    int enabled = on && g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+    if (atomic_exchange(&g_legacy_upscale_mode, enabled) != enabled)
+        MLOG("present upscaling (MetalFX spatial, classic Metal): %s (live toggle)", enabled ? "on" : "off");
+}
 static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> raw,
                                             MTLOrigin origin, MTLSize size, MTLViewport vp,
                                             MTLPixelFormat output_format) {
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char *e = getenv("DM_PRESENT_UPSCALE");
-        int requested = e && (!strcmp(e, "metalfx") || !strcmp(e, "1"));
-        enabled = requested && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
-        if (requested && !enabled) MLOG("present upscaling: no MetalFX spatial scaler on this GPU");
-    }
+    int enabled = mtl_get_present_upscale();
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
     if (!enabled || !size.width || !size.height || w < size.width || h < size.height ||
         (w == size.width && h == size.height)) return nil;
@@ -10476,6 +10496,9 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
     return scaled ? 2 : 1;
 }
 static double g_link_it_tin;   // Enqueue time of the frame the display-link callback is presenting (read and written only on the display-link thread)
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+#include "../oot16/nvn_fg_legacy.inc"
+#endif
 static void classic_present_done(void) {
     pthread_mutex_lock(&g_pq_mu);
     g_classic_pending--;
@@ -10536,6 +10559,12 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+    if (!supplied) {
+        double half = 0;
+        if (oot_fg_present_halfway(layer, src, crop, period, &half)) period = half;
+    }
+#endif
     uint64_t dt0 = now_ns();
     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
     if (!supplied) g_drawable_ns += now_ns() - dt0;
@@ -10946,7 +10975,11 @@ static void classic_drop_working_resources(void) {
     g_rt.ldr = g_rt.pl468 = g_rt.pl469 = nil;
     g_rt.ds = g_rt.hdr = g_rt.pds = g_rt.phdr = nil;
     g_rx_stv = nil; g_rx_stv_src = nil;
-    for (unsigned i = 0; i < 3; i++) { g_present_uv[i] = nil; g_bloomq_const[i] = nil; g_rx_const[i] = nil; }
+    for (unsigned i = 0; i < CLASSIC_UV_COUNT; i++) g_present_uv[i] = nil;
+    for (unsigned i = 0; i < 3; i++) { g_bloomq_const[i] = nil; g_rx_const[i] = nil; }
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+    oot_fg_release();
+#endif
     g_rx_pso1 = nil; g_rx_dss = nil;
     g_bloomq_samp = nil; g_bloomq_pso = nil; g_bloomq_view = nil;
     g_blit_pso = nil; g_blit_samp = nil; g_prefetched_drawable = nil;
@@ -10987,7 +11020,13 @@ void mtl_link_pause(int on);
 // The short period when the front end goes to the background and waits for the game to save: presents are dropped directly (the display link does not call back in the background, enqueueing would block the game thread; nobody sees the picture anyway).
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"
 // (hle_nvn.c nvnWindowAcquireTexture -> mtl_present_wait). Without clearing, the game cannot advance a single tick during those 2.5 seconds of waiting for the save, and the save is not written (the same pattern three times in player logs: 3 frames queued, 0 submits)
-void mtl_present_discard(int on) { atomic_store(&g_present_discard, on != 0); if (on) present_drop_for_suspend(); }
+void mtl_present_discard(int on) {
+    atomic_store(&g_present_discard, on != 0);
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+    if (on) atomic_store(&g_oot_fg_reset_req, 1);
+#endif
+    if (on) present_drop_for_suspend();
+}
 static uint64_t present_enqueue_source(id<MTLTexture> src, uint64_t serial, double period, const int crop[4]) {
     if (!src || atomic_load(&g_present_discard)) return 0;   // Ticket 0 = AcquireTexture does not wait
 #if DM_HAVE_METAL_DISPLAY_LINK

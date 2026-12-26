@@ -30,3 +30,20 @@ older checked-in host still expects the base embedded entry point.
 The shared picker passes story or sandbox and the seven existing
 per-game graphics values to the embedded iPadOS 16 engine. It uses
 the same game directory and does not migrate or duplicate saves.
+
+## Optional Metal 3 frame generation
+
+After applying the embedded and mode picker patches, run
+`python3 add_frame_generation.py UPSTREAM_CHECKOUT` before XcodeGen.
+The script stages the same optical flow shader and midpoint encoder used by
+the classic iOS presenter. For a standalone archive, pass `--gfx PATH_TO_GFX`
+to point to the included `gfx` directory. Regenerate the project after
+adding the new Objective-C source. The Xcode target is `PlayGTA5Native`
+and its product is `TonTonGTAEmbedded.framework`.
+
+Select 30 FPS in GameBox before starting the game. Turn on frame generation
+in the embedded graphics settings. The engine retains its 30 Hz clock.
+The renderer submits the producer, midpoint and original frame in order
+on the same queue. The option is off by default. A source larger than
+1920 × 1080 pixels, an unsupported texture or a failed compute pipeline
+disables synthesis.

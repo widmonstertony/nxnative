@@ -388,7 +388,11 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // value NULL: only whether env is one of them; otherwise apply it (GameMenu.swift has saved it and put it in the environment). Console mode changes as on a Switch put in or taken out of its
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 __attribute__((weak)) void mtl_set_present_upscale(int on) { (void)on; }
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+void mtl_set_framegen(int on);
+#else
 __attribute__((weak)) void mtl_set_framegen(int on) { (void)on; }
+#endif
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
@@ -432,8 +436,18 @@ bool dm_setting_live(const char *env, const char *value) {
         return true;
     }
     if (!strcmp(env, "DM_FRAMEGEN")) {
+#if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
+        int mtl_framegen_supported(void);
+        if (!mtl_framegen_supported()) return false;
         if (value) mtl_set_framegen(atoi(value) > 0 || !strcmp(value, "opticalflow"));
         return true;
+#elif defined(DM_RETAINED_CURRENT_HOST) && !defined(DM_OOT_LEGACY_RENDERER)
+        // This classic renderer has a spatial scaler but no interpolation pass.
+        return false;
+#else
+        if (value) mtl_set_framegen(atoi(value) > 0 || !strcmp(value, "opticalflow"));
+        return true;
+#endif
     }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
@@ -491,7 +505,7 @@ static UILabel *front_ios_fps_label(void) {
     l.adjustsFontSizeToFitWidth = YES;
     l.minimumScaleFactor = 0.65;
     __block double t0 = CACurrentMediaTime();
-#ifdef DM_OOT_LEGACY_RENDERER
+#if defined(DM_OOT_LEGACY_RENDERER) || defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
     void mtl_framegen_counts(uint64_t *, uint64_t *, uint64_t *);
     __block uint64_t n0, shown0;
     uint64_t real;
@@ -503,7 +517,7 @@ static UILabel *front_ios_fps_label(void) {
     g_fps_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         (void)t;
         double now = CACurrentMediaTime(), dt = now - t0;
-#ifdef DM_OOT_LEGACY_RENDERER
+#if defined(DM_OOT_LEGACY_RENDERER) || defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
         uint64_t n, shown, realNow;
         mtl_framegen_counts(&n, &shown, &realNow);
         int mtl_get_framegen(void);

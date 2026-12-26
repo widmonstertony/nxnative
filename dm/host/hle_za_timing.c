@@ -202,6 +202,32 @@ static void za_init(void) {
     LOG("%s timing: mode=%s, base-clock diagnostics enabled; original instructions are retained, no runtime code patch; live_switch=%d", g_trinity->name, za_mode_name(selected_mode), live_optin);
 }
 
+#ifdef DM_ZA_RETAINED_202_INPUTS
+// Acquire the game's original interval only while the classic presenter
+// supplies midpoints. Never re-arm an unverified clock from a menu action.
+int dm_za_framegen_ready(void) {
+    return atomic_load_explicit(&g_za_live_allowed, memory_order_acquire) &&
+           g_trinity == &k_za_layout && g_za_dynamic_hz == 60;
+}
+int dm_za_framegen_timing(int enable) {
+    static int saved = -1;
+    if (!dm_za_framegen_ready()) return 0;
+    pthread_mutex_lock(&g_za_mu);
+    int current = atomic_load(&g_za_mode), ok = 1;
+    if (enable && saved < 0) {
+        if (current != ZA_GAME) ok = za_reset_locked(ZA_GAME, "frame generation on");
+        if (ok) saved = current;
+    } else if (!enable && saved >= 0) {
+        // A later explicit timing command takes precedence over the menu.
+        if (current == ZA_GAME && saved != ZA_GAME)
+            ok = za_reset_locked(saved, "frame generation off");
+        saved = -1;
+    }
+    pthread_mutex_unlock(&g_za_mu);
+    return ok;
+}
+#endif
+
 void dm_za_timing_env_changed(const char *key, const char *value) {
     if (!key || (strcmp(key, "DM_ZA_FPS_MODE") && strcmp(key, "DM_VIOLET_FPS_MODE"))) return;
     if (!atomic_load_explicit(&g_za_live_allowed, memory_order_acquire)) {

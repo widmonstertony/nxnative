@@ -87,6 +87,23 @@ int main(int argc, char **argv) {
     setup(violet);
     setenv(key, mode, 1);
     assert(g_skill_visibility_observer && g_skill_destroy_observer);
+#ifdef DM_ZA_RETAINED_202_INPUTS
+    if (!strcmp(test, "framegen")) {
+        assert(!dm_za_framegen_ready() && !dm_za_framegen_timing(1));
+        interval(0);
+        assert(dm_za_framegen_ready() && g_za_mode == ZA_DYNAMIC60 && g_za_table);
+        assert(dm_za_framegen_timing(1) && dm_za_framegen_timing(1));
+        assert(g_za_mode == ZA_GAME && !g_za_table);
+        assert(!memcmp(g_table, k_za_duration, sizeof k_za_duration));
+        interval(0);
+        assert(g_regs[20] == 1 && g_regs[22] == 1);
+        assert(dm_za_framegen_timing(0) && g_za_mode == ZA_DYNAMIC60 && g_za_table);
+        assert(dm_za_framegen_timing(1));
+        dm_za_timing_env_changed(key, "static60");
+        assert(dm_za_framegen_timing(0) && g_za_mode == ZA_STATIC60);
+        return 0;
+    }
+#endif
     int rejection = 1;
     if (!strcmp(test, "violet-off")) {
         unsetenv("DM_VIOLET_TIMING"); unsetenv(key);
