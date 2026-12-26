@@ -23,6 +23,23 @@ Classic multi-program embedding is not supported; use the modern renderer for
 
 Validation does not install builds on iOS devices or change existing game saves.
 
+## Optional Metal 3 image for retained games
+
+For the 60.599 builds of Arceus v262144, Violet v1 and The Witcher 3 v262144,
+set `TONTON_CLASSIC_SHADER_BUILD=f949c23087c4` when running
+`scripts/build_tonton_compatible_framework.py`. Each title retains its original
+signed shader contract and its own fallback library. Leave the variable unset
+for other builds.
+
+Pack the matching iOS libraries with `dm/tools/pack_nvn_shader_image.py`.
+Stage `b-f949c23087c4.img` in the game's `DM_MSL_DIR` alongside the original
+library. Verify the image and companion files before publishing the directory
+`b-f949c23087c4` last. It must contain the same `inputs.tsv` as the image,
+the exact installed `shader_map.tsv`, the rebuilt `c1_full.tsv` and
+`cb_extent.tsv`, and the companion directories from the M2 resource audit.
+The renderer selects the image on the next launch. Missing or mismatched
+stamps, mapping data or table headers leave the original library selected.
+
 ## Selective timing backport
 
 The frame-step controller now follows the upstream bounded-average lateness and

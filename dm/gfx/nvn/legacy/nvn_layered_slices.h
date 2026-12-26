@@ -12,7 +12,7 @@ static id<MTLLibrary> layered_slice_library(NSString *key, id<MTLLibrary> origin
         manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     });
     NSString *reason = nil;
-    if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN] ||
+    if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] ||
         ![manifest[@"kind"] isEqual:@"layered-slices-v1"]) reason = @"Missing or mismatched layered-v1 companion manifest";
     NSDictionary *record = manifest[@"shaders"][key];
     if (!reason && !record) return original;

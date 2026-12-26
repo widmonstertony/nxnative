@@ -61,7 +61,7 @@ static id<MTLLibrary> sampler_limit_library(NSString *key, id<MTLLibrary> origin
     NSString *reason = nil;
     if (original_count < 0) reason = @"Invalid shader reflection while counting sampler resources";
     else if (already_specialized) reason = @"Sampler pruning cannot be composed with another source companion";
-    else if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN] ||
+    else if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] ||
         ![manifest[@"kind"] isEqual:@"sampler-limit-v1"] || ![manifest[@"limit"] isEqual:@(limit)])
         reason = @"Missing or mismatched sampler-limit-v1 companion manifest";
     NSDictionary *record = reason ? nil : manifest[@"shaders"][key];

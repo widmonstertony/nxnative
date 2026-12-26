@@ -640,6 +640,18 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
         stamp = 'e654725b39b5' if retained_arceus else RETAINED_PROFILES[title][4]
         if stamp:
             common.append(f'-DDM_RETAINED_INPUT_STAMP="{stamp}"')
+        # Additional, independently built Metal 3 images. The original signed
+        # cartridge and its mandatory input stamp remain the fallback.
+        rebuilt = env.get('TONTON_CLASSIC_SHADER_BUILD')
+        if rebuilt:
+            expected = {
+                ARCEUS_TITLE: ('v262144', '5e2fef7b936c'),
+                VIOLET_TITLE: ('v1', '8f96464ead24'),
+                '0100E67012924000': ('v262144', 'eddb645ae72c'),
+            }.get(title)
+            if rebuilt != 'f949c23087c4' or not expected or expected[0] != package_version:
+                raise ValueError('Unsupported classic shader build or game version')
+            common += [f'-DDM_REBUILT_CHAIN="{rebuilt}"', f'-DDM_REBUILT_INPUTS="{expected[1]}"']
     if retained_profile and title == ZA_TITLE:
         common.append('-DDM_ZA_RETAINED_202_INPUTS=1')
     elif retained_arceus or (retained_profile and RETAINED_PROFILES[title][4] is not None):

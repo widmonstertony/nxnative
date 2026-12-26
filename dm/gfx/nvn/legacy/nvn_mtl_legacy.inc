@@ -43,9 +43,15 @@
 // Its c2 handle offsets and stride are unchanged. Read the original files
 // with today's parser and keep the checks on each library and its metadata.
 #ifdef DM_RETAINED_INPUT_STAMP
-#define NVN_INPUT_CHAIN DM_INDEPENDENT_SHADER_CHAIN
+#define NVN_CARTRIDGE_CHAIN DM_INDEPENDENT_SHADER_CHAIN
 #else
-#define NVN_INPUT_CHAIN DMSH_CHAIN
+#define NVN_CARTRIDGE_CHAIN DMSH_CHAIN
+#endif
+#ifdef DM_REBUILT_CHAIN
+static const char *g_selected_chain = NVN_CARTRIDGE_CHAIN;
+#define NVN_INPUT_CHAIN g_selected_chain
+#else
+#define NVN_INPUT_CHAIN NVN_CARTRIDGE_CHAIN
 #endif
 #include "game_profile.h"   // game profile constants (NVN driver constant segment bases, profile id)
 // Texture slots 0-127 hold combined NVN handles. Slots 128-255 hold the
@@ -3933,10 +3939,19 @@ static void shmap_load(void) {
     const char *m = getenv("DM_MSL_DIR");
     // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from the game profile's dmsh_chain.h (tools/dmsh_chain.py); a host built from an old source tree only accepts libraries of the old version
     g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], NVN_INPUT_CHAIN];
+    NSString *tables = path.stringByDeletingLastPathComponent;
+#ifdef DM_REBUILT_CHAIN
+    NSString *rebuilt = m ? [@(m) stringByAppendingPathComponent:@"b-" DM_REBUILT_CHAIN] : nil;
+    if (rebuilt && nvn_open_rebuilt_image(rebuilt, [txt dataUsingEncoding:NSUTF8StringEncoding])) {
+        g_selected_chain = DM_REBUILT_CHAIN;
+        g_msl_dir = tables = rebuilt;
+        MLOG("using rebuilt Metal 3 shader image: %s.img", rebuilt.UTF8String);
+    } else
+#endif
     if (nvn_shader_image_open(g_msl_dir, [NSData dataWithContentsOfFile:[g_msl_dir stringByAppendingPathComponent:@"inputs.tsv"]]))
         MLOG("shader image: %s.img", g_msl_dir.UTF8String);
     if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) MLOG("【红】着色器库目录 %s 不存在：本源码树的翻译链版本 %s 还没出包（dm/gfx/tools/dmsh_build.py）", g_msl_dir.UTF8String, NVN_INPUT_CHAIN);
-    NSString *cp = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_full.tsv"];   // Same directory as the mapping table (Mac: dm/games/<id>; iOS: dm/ inside the App, copied along by build_ipa.sh)
+    NSString *cp = [tables stringByAppendingPathComponent:@"c1_full.tsv"];
     NSString *ct = cp ? [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:nil] : nil;
     NSString *head = ct ? [[ct componentsSeparatedByString:@"\n"] firstObject] : nil;
     NSString *want = [NSString stringWithFormat:@"# chain b-%s", NVN_INPUT_CHAIN];
@@ -4072,7 +4087,7 @@ static id<MTLLibrary> bounded_atomic_library(NSString *key, NSError **error) {
     NSDictionary *record = meta ? [NSJSONSerialization JSONObjectWithData:meta options:0 error:nil] : nil;
     NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".metal"]]];
     NSData *base = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
-    if (![record[@"schema"] isEqual:@1] || ![record[@"chain"] isEqual:@NVN_INPUT_CHAIN] || ![record[@"kind"] isEqual:@"bounded-image-atomics-v1"] || ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] || ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
+    if (![record[@"schema"] isEqual:@1] || ![record[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] || ![record[@"kind"] isEqual:@"bounded-image-atomics-v1"] || ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] || ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
         if (error) *error = [NSError errorWithDomain:@"NVNLegacyAtomics" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Missing or mismatched bounded image-atomic source; export_legacy_atomics.py is required"}];
         return nil;
     }
@@ -4106,12 +4121,12 @@ static NvShader *shader_load(NSString *pc, int stage) {
     }
     id<MTLLibrary> lib = lib_from_file(lp, &e);
     if (!lib || !j) { MLOG("【红】加载着色器失败 %s：%s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "无反射 json"); return nil; }
-    if (![j[@"chain"] isEqual:@NVN_INPUT_CHAIN]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], NVN_INPUT_CHAIN); return nil; }
+    if (![j[@"chain"] isEqual:@(NVN_INPUT_CHAIN)]) { MLOG("【红】着色器 %s 的翻译链版本 %s 与本宿主期望的 %s 不符", pc.UTF8String, [[j[@"chain"] description] UTF8String], NVN_INPUT_CHAIN); return nil; }
     NvShader *o = [NvShader new];
     if (stage == 1) {
         NSDictionary *manifest = nonpoint_sources_manifest();
         NSDictionary *record = manifest[@"fragment_depth_outputs"][pc];
-        if (record && [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN]) {
+        if (record && [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)]) {
             NSData *bytes = nvn_shader_data(g_msl_dir, lp);
             if (![record[@"library_sha256"] isEqual:nonpoint_digest(bytes)]) {
                 MLOG("[RED] Shader %s depth-output metadata does not match its library", pc.UTF8String);
@@ -5030,7 +5045,7 @@ static id<MTLFunction> legacy_dual_function(NvShader *fs) {
         NSString *root = [g_msl_dir stringByAppendingPathComponent:@"nonpoint-v1"];
         NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".dual.metal"]]];
         NSData *base = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
-        if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN] ||
+        if (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] ||
             ![record[@"source_sha256"] isEqual:nonpoint_digest(source)] ||
             ![record[@"library_sha256"] isEqual:nonpoint_digest(base)]) {
             MLOG("[RED] Dual-source variant %s missing or mismatched", fs->key); return nil;
@@ -5167,7 +5182,7 @@ static id<MTLFunction> nonpoint_vertex(NvShader *vs, NSError **error) {
             NSData *source = [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:[key stringByAppendingString:@".metal"]]];
             NSData *library = nvn_shader_data(g_msl_dir, [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
             NSError *e = nil;
-            BOOL valid = [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@NVN_INPUT_CHAIN]
+            BOOL valid = [manifest[@"schema"] isEqual:@1] && [manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)]
                 && [record[@"source_sha256"] isEqual:nonpoint_digest(source)]
                 && [record[@"library_sha256"] isEqual:nonpoint_digest(library)];
             if (valid) source = guarded_index_source(key, source, library, &e);
@@ -5542,7 +5557,7 @@ void mtl_prepare_start(void) {
         @autoreleasepool {
             if (!prepare_can_continue()) return;
             const char *map = getenv("DM_NVN_SHMAP"), *msl = getenv("DM_MSL_DIR");
-            NSString *libraries = msl ? [@(msl) stringByAppendingPathComponent:@"b-" NVN_INPUT_CHAIN] : nil;
+            NSString *libraries = msl ? [@(msl) stringByAppendingPathComponent:@"b-" NVN_CARTRIDGE_CHAIN] : nil;
             if (!map || !libraries || ![NSFileManager.defaultManager fileExistsAtPath:@(map)] ||
                 ![NSFileManager.defaultManager fileExistsAtPath:libraries]) {
                 atomic_fetch_add(&g_prepare_failed, 1); atomic_store(&g_prepare_state, NVN_PREP_FAILED);
@@ -10931,6 +10946,14 @@ static void classic_drop_registered_resources(void) {
     free(g_pidx); g_pidx = NULL; g_pidx_cap = g_pidx_ok = 0; g_plast = -1;
 
     g_shmap = nil; g_msl_dir = nil; g_shcache = nil;
+    if (nvn_shader_image) {
+        romfs_image_close(nvn_shader_image);
+        nvn_shader_image = NULL;
+    }
+#ifdef DM_REBUILT_CHAIN
+    g_selected_chain = NVN_CARTRIDGE_CHAIN;
+#endif
+    g_c1_full_valid = 0;
     g_builtin = nil; g_builtin_lib = nil;
     g_c1_banks = nil; g_c1_full = nil;
     g_bf_fn_cache = nil; g_bf_lib_cache = nil; g_pso_fsfn = nil;

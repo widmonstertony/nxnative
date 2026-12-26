@@ -24,7 +24,7 @@ static id<MTLLibrary> zero_image_library(NSString *key, id<MTLLibrary> original,
     NSDictionary *selected = image_variant ? image_manifest : manifest;
     NSString *kind = image_variant ? @"fragment-image-rg11b10-v1" : @"zero-image-clear-v1";
     NSString *proof = image_variant ? @"fragment-image-rg11b10-shadow-v1" : @"fragment-zero-writes-v1";
-    if (![selected[@"schema"] isEqual:@1] || ![selected[@"chain"] isEqual:@DMSH_CHAIN] ||
+    if (![selected[@"schema"] isEqual:@1] || ![selected[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] ||
         ![selected[@"kind"] isEqual:kind] || !record ||
         ![record[@"proof"] isEqual:proof] ||
         ![record[@"parameter_slot"] isEqual:@29] || ![record[@"image_aid"] isKindOfClass:NSNumber.class] ||

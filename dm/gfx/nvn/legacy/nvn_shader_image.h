@@ -39,6 +39,26 @@ static BOOL nvn_shader_image_open(NSString *folder, NSData *stamp) {
     return YES;
 }
 
+#ifdef DM_REBUILT_CHAIN
+// Publish the directory last. A partial transfer must never switch reflection
+// or uniform tables while the app still depends on the signed cartridge.
+static BOOL nvn_open_rebuilt_image(NSString *folder, NSData *map) {
+    NSData *stamp = [NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"inputs.tsv"]];
+    if (!map.length || !stamp.length || stamp.length > 4096) return NO;
+    NSArray *rows = [[[NSString alloc] initWithData:stamp encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"];
+    if (![rows containsObject:@"game\t" DM_INDEPENDENT_GAME_TITLE] ||
+        ![rows containsObject:@"inputs\t" DM_REBUILT_INPUTS] ||
+        ![map isEqualToData:[NSData dataWithContentsOfFile:[folder stringByAppendingPathComponent:@"shader_map.tsv"]]]) return NO;
+    for (NSString *name in @[@"c1_full.tsv", @"cb_extent.tsv"]) {
+        NSString *table = [NSString stringWithContentsOfFile:[folder stringByAppendingPathComponent:name]
+                                                   encoding:NSUTF8StringEncoding error:nil];
+        if (![table hasPrefix:@"# chain b-" DM_REBUILT_CHAIN " inputs " DM_REBUILT_INPUTS " "]) return NO;
+    }
+    if (![NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:@"nonpoint-v1/manifest.json"]]) return NO;
+    return nvn_shader_image_open(folder, stamp);
+}
+#endif
+
 static BOOL nvn_shader_image_map(NSString *folder, NSString *path, nvn_shader_mapping *out) {
     if (!nvn_shader_image || ![folder isEqualToString:path.stringByDeletingLastPathComponent]) return NO;
     NSString *name = path.lastPathComponent;

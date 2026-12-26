@@ -23,7 +23,7 @@ static NSData *guarded_index_source(NSString *key, NSData *original, NSData *lib
     if (!record) return original;
     NSString *reason = nil;
     if (![record isKindOfClass:NSDictionary.class]) reason = @"Invalid guarded-index shader record";
-    if (!reason && (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN] ||
+    if (!reason && (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@(NVN_INPUT_CHAIN)] ||
         ![manifest[@"kind"] isEqual:@"guarded-index-v1"] ||
         ![record[@"proof"] isEqual:@"dead-guarded-index-seeds-v1"] ||
         ![record[@"replacement_count"] isKindOfClass:NSNumber.class] ||
