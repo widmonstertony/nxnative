@@ -447,6 +447,14 @@ _ARRAY_DEVICE_ACCESSOR = re.compile(
     r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', re.M)
 
 
+def fragment_stores(src):
+    """True when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil: what must not happen for a fragment the depth
+    test hides, so such a shader is tested before it runs whenever the game asks for that (dmsh_build.py early_killer). The host's texture read tracking is not counted"""
+    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
+    own = _ARRAY_DEVICE_ACCESSOR.sub('', own)
+    return bool(_POOL_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)))
+
+
 def pool_early_variant(src):
     """Return the eligible draw state for a fragment with host texture read tracking."""
     if POOL_MARK not in src or '[[early_fragment_tests]]' in src:
@@ -481,9 +489,11 @@ def pool_arrays(src):
     def to_pointer(m):
         if int(m.group(3)) < POOL_MIN or not (pool_fallback(m.group(4)) or decode_ubo_tex(m.group(4).removesuffix('Smplr'))): return m.group(0)
         if pool_image(m.group(4)) and not pool_fallback(m.group(4)): raise ValueError(f'{m.group(4)}: a table of images from a uniform buffer')
-        # element, length, marked (a texture pool's reads; an image pool's are not: the host fills it with every image-flagged texture, nvn_mtl.m img_pool_gpu)
+        # element, length, marked (texture pools and writable non-buffer image pools: image pool marks track GPU writes to compressed-alias textures without copying every unrelated dispatch)
         name = m.group(4)
-        pools[name] = (m.group(2), int(m.group(3)), m.group(2) != 'sampler' and not pool_image(name) and pool_fallback(name) and not pool_row_fetch(name))
+        el_ty = m.group(2)
+        is_rw_img = pool_image(name) and ('access::write' in el_ty or 'access::read_write' in el_ty) and 'texture_buffer<' not in el_ty
+        pools[name] = (el_ty, int(m.group(3)), ((el_ty != 'sampler' and not pool_image(name)) or is_rw_img) and pool_fallback(name) and not pool_row_fetch(name))
         return f'{m.group(1)}constant spvPool_{m.group(4)}* {m.group(4)} [[id('
     members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body.group(1), flags=re.M)
     if not pools: return src
@@ -584,6 +594,7 @@ def reflect(key, stage, msl, res):
                 if any(msl.startswith('.atomic_', pool_index_end(msl, a.end(), nm)) for a in accesses):
                     e.update(atomic=True, rw=True)
         elif nm == abi.TEX_QUERY_MEMBER: e.update(kind=abi.KIND_TEX_QUERY)
+        elif nm.startswith(abi.TEX_META_PREFIX) and nm[len(abi.TEX_META_PREFIX):].isdigit(): e.update(kind=abi.KIND_TEX_META, reg=int(nm[len(abi.TEX_META_PREFIX):]))
         elif nm == 'support_buffer': e.update(kind=abi.KIND_SUPPORT)
         elif c := re.fullmatch(r'[a-z]+_c(\d+)', nm):
             n = int(c.group(1))

@@ -14,7 +14,7 @@ if renderer not in ('legacy', 'metal4'):
     raise SystemExit('[RED] DM_IOS_RENDERER must be legacy or metal4')
 minimum = os.environ.get('DM_IOS_DEPLOYMENT_TARGET', '16.1') if renderer == 'legacy' else '26.0'
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum, f'PYTHON={sys.executable}'], stdout=sys.stderr, check=True)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum, f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE=', 'MSL_MIN_iphoneos=' + minimum, f'PYTHON={sys.executable}'], capture_output=True, text=True, check=True).stdout
 # The host's own commands first (its per-source compiles and its link), then the per-file compile commands of the libraries it depends on (libvpx, dav1d, opus, spirv-cross: their objects go to
 # gen/vpx, gen/dav1d, gen/opus and gen/spirv_cross): header paths keep this order, so the host's headers are found first
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]

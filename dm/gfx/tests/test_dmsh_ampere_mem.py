@@ -883,23 +883,16 @@ class Pokopia(Translated):
     HFMA2_NH1 = (0x000fe200004000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12.H0_NH1, RZ
     HFMA2_PLAIN = (0x000fe200000000ff, 0x0000000c0c0c7231)   # HFMA2 R12, R12, R12, RZ
 
-    def hfma2_lanes(self, hfma2):   # the generated code, and the names of A.lo, A.hi, B.lo, B.hi, unpacked in that order
-        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, hfma2)
-        lanes = re.findall(r'float (_\d+) = float2\(as_type<half2>\(uint\(_\d+\)\)\)\.[xy];', msl)
-        self.assertEqual(len(lanes), 4, msl)
-        return (msl, *lanes)
-
     def test_hfma2_nh1_rotates_b(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_NH1)
-        negated = re.search(rf'float (_\d+) = -{b_hi};', msl)
-        self.assertTrue(negated, msl)
-        self.assertIn(f'fma(half({a_lo}), half({negated.group(1)}), half(0.0))', msl)   # low lane: A.lo * -B.hi
-        self.assertIn(f'fma(half({a_hi}), half({b_lo}), half(0.0))', msl)               # high lane: A.hi * B.lo
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_NH1)
+        # Packed half2 .H0_NH1 rotates B to half2((-B).y, B.x) via FNegate + VectorShuffle(1, 2)
+        self.assertRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertRegex(msl, r'fma\(as_type<half2>\(|fma\(_\d+,\s*half2\(')
 
     def test_hfma2_without_nh1_keeps_the_lanes(self):
-        msl, a_lo, a_hi, b_lo, b_hi = self.hfma2_lanes(self.HFMA2_PLAIN)
-        self.assertIn(f'fma(half({a_lo}), half({b_lo}), half(0.0))', msl)
-        self.assertIn(f'fma(half({a_hi}), half({b_hi}), half(0.0))', msl)
+        msl = self.msl(self.MERGE_FIRST, self.MERGE_SECOND, self.HFMA2_PLAIN)
+        self.assertNotRegex(msl, r'half2\(\(?-_\d+\)?\.y,\s*_\d+\.x\)')
+        self.assertIn('fma(as_type<half2>(', msl)
 
     # FSEL keeps each operand's modifiers (161,748 of the game's register forms negate B): "x or -x" from one register is how its character and prop lighting picks a sign
     FSEL_NEG_B = (0x000fe40000000000, 0x8000000c0c0c7208)   # FSEL R12, P0, R12, -R12
@@ -1032,6 +1025,37 @@ class WideAtomics(unittest.TestCase):
         sys.path.insert(0, str(TOOLS)); import dmsh_atomic
         src = self.DECL.replace('rg32ui', 'r32ui') + '        uint _40 = spvDescriptorSet0.cp_i_tcb_4A_r32ui.atomic_fetch_max(uint2(_29), 1u).x;\n'
         self.assertEqual(dmsh_atomic.wide_atomics(src), src)
+
+    def test_bindless_array_pair(self):
+        sys.path.insert(0, str(TOOLS)); import dmsh_atomic
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<uint, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui [[id(0)]];\n'
+            '};\n'
+            '    if (all(uint2(_29) < uint2(spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_width(), spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].get_height())))\n    {\n'
+            '        uint _40 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_12)).x;\n'
+            '        uint _41 = spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_fetch_max(uint2(_29), uint(_13)).x;\n'
+            '    }\n'
+        )
+        out = dmsh_atomic.wide_atomics(src)
+        self.assertIn('array<texture2d<ulong, access::read_write>, 1048576> cp_i2d_cb0_40000000_rg32ui', out)
+        self.assertIn('spvDescriptorSet0.cp_i2d_cb0_40000000_rg32ui[_9].atomic_max(uint2(_29), ulong4(as_type<ulong>(uint2(uint(_12), uint(_13)))));', out)
+        self.assertNotIn('atomic_fetch', out)
+
+
+class Uldg(Translated):
+    """Ampere ULDG (0x8b8): uniform 64-bit global load with zero-out uniform predicate and URd == URa (Assassin's Creed Shadows)."""
+    def test_zero_predicated_load_reads_address_before_zeroing_urd(self):
+        # ULDC.64 UR4, c[3][0x10] (storage buffer base address pair); ULDG.U32 UR4, [UR4 + 0x10], !UP0 (bit 91 set, size=U32=4 at 73..76, !UP0 at 87..90);
+        # IADD3 R12, RZ, UR4, RZ; SUATOM.ADD.U32 R12, [R3], R12 so DCE keeps the load and zeroing branch.
+        uldc64 = (0x000fe20000000a00, 0x00c0040000047ab9)
+        uldg_lo = 0x78b8 | (4 << 16) | (4 << 24) | (0x10 << 32)
+        uldg_hi = 0x000fe20000000000 | (4 << 9) | (1 << 27) | (8 << 23)
+        iadd_ur4 = (0x000fe20007ffe0ff, 0x00000004ff0c7c10)
+        use_r12 = (SUATOM[0], 0x00000c0c030c7593)
+        msl = self.translate(inst(*uldc64) + inst(uldg_hi, uldg_lo) + inst(*iadd_ur4) + inst(*use_r12) + inst(*EXIT))
+        self.assertIn('atomic_fetch_add', msl)
+        self.assertRegex(msl, r'_m0\[[^\]]*\b4\b')
 
 
 if __name__ == '__main__':

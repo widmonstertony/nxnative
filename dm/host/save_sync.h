@@ -58,12 +58,13 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
 int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
-// Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
+// Process-level save store ownership (nonblocking OS-released flock on <base>.lock on macOS; no-op validator on iOS,
+// where one process runs per container and RunningBoard terminates an app suspended while holding a file lock, 0xdead10cc):
 // Prevents competing processes (two host runs, or a host and the Mac launcher's post-exit upload) from racing
 // on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
 // SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).
 enum { SS_LOCK_ERR = -1, SS_LOCK_OK = 0, SS_LOCK_BUSY = 1 };
-// Acquire persistent ownership for this process (reuses existing same-process ownership; OS releases on exit, crash, or execve via O_CLOEXEC).
+// Acquire persistent ownership for this process (reuses existing same-process ownership; OS releases on exit or crash; execve calls save_store_release_all() below).
 int save_store_acquire(const char *base);
 // Acquire temporary ownership when not already persistently owned by this process: returns SS_LOCK_OK and stores a release token in *token_out
 // (passed to save_store_release(); releasing while persistent ownership is held leaves the persistent lock intact).
@@ -72,6 +73,9 @@ void save_store_release(uint64_t token);
 // Embedded sessions exit without process termination. Call only after
 // guest descriptors and sync workers have drained, before restoring globals.
 int save_store_release_for_shell(void);
+// Give back every lock this process holds, persistent ones included (macOS). A hand-over by execve calls it first: XNU gives the new image its own descriptor table and closes
+// the old one, close-on-exec descriptors with it, only when the old one is torn down, which can be after the new image runs.
+void save_store_release_all(void);
 
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
 // The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),

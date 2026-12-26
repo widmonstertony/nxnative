@@ -8,7 +8,7 @@ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swi
 
 // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
 enum GameMenuText: Int, CaseIterable {
-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls
+    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls, quitGame
 
     var english: String {
         switch self {
@@ -18,6 +18,7 @@ enum GameMenuText: Int, CaseIterable {
         case .fixedSetting: return "Set in env.txt"
         case .screenshot: return "Take Screenshot"
         case .touchControls: return "Touch controls"
+        case .quitGame: return "Quit Game"
         }
     }
 

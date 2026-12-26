@@ -35,7 +35,7 @@
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
 # DM_EXPERIMENTAL_BUILDER=1 with NXB_BIN=<path of nxbuild's nxb binary>: the extraction and the shader split run through nxbuild's binaries where it supports the case, with the same outputs and events; anything else runs as always (nxb_tool).
-import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
+import ast, collections, contextlib, ctypes, errno, getpass, gzip, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, zlib
 from pathlib import Path
 from typing import Callable, TypedDict
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
@@ -43,7 +43,7 @@ import game as gamemod   # game profiles and shared iOS PSO GPU selection
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
 import romfs as rfs
 import romfs_image
-from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outputs_complete, shader_split_files
+from tool_inputs import layer_tool_files, missing_rewrite_outputs, python_tool_files, rewrite_outputs_complete, rewriter_tool_files, shader_split_files
 import basil_defaults
 import feral_defaults
 import gro_defaults
@@ -60,7 +60,6 @@ import shader_cache   # the compile cache as one file, read in place
 import vol_space   # the space a build may write, with what APFS frees on demand
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/gfx/tools"))
 import dmsh_mtlcache   # drop_host_lines: the Metal tool version text without the build Mac's lines
-import vk_gro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
@@ -258,13 +257,13 @@ class Progress:
             if self.tstop: self.tstop.set()
             self.ticker = self.tstop = None
 
-    def _count(self, st):   # "1.9/~5.0 GB", "1,203/19,592 shaders", "2,301 files" (no total); '' without a count
+    def _count(self, st, unit=True):   # "1.9/~5.0 GB", "1,203/19,592 shaders", "2,301 files" (no total); '' without a count
         if st.done is None: return ''
         if not st.total: return amount(st.done, st.unit)
         t = '~' if st.est else ''
         if st.unit == 'B':
             u, d = size_unit(st.total); return f'{st.done / d:.1f}/{t}{st.total / d:.1f} {u}'
-        return f'{st.done:,}/{t}{st.total:,}' + (f' {st.unit}' if st.unit else '')
+        return f'{st.done:,}/{t}{st.total:,}' + (f' {st.unit}' if unit and st.unit else '')
 
     def _eta(self, st):   # seconds left at the rate of the last minute; None while unknown
         if not st.total or len(st.hist) < 2: return None
@@ -289,7 +288,11 @@ class Progress:
         if frac is not None and barw >= 8:
             cells = frac * barw; full = int(cells); part = int((cells - full) * 8)
             pct = ('█' * full + (self.BLOCKS[part] if part else '')).ljust(barw, '░') + f' {pct:>4}'
-        return '  '.join(x for x in (head, pct, rest) if x)[:width - 1]
+        line = '  '.join(x for x in (head, pct, rest) if x)
+        if len(line) >= width and st.unit and st.unit != 'B':
+            rest = '  '.join(x for x in (self._count(st, unit=False), times) if x)
+            line = '  '.join(x for x in (head, pct, rest) if x)
+        return line[:width - 1]
 
     def _out(self, text):   # a whole line above the live one (the caller holds the lock)
         if self.shown: sys.stdout.write('\r' + ' ' * self.shown + '\r'); self.shown = 0
@@ -1281,7 +1284,13 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
                      'legacy paks (version 4, DRAGON QUEST XI S) and version 11 paks without shader code archives (OCTOPATH TRAVELER II) keep them inline in the cooked packages, which the shader split reads file by file')
     if extra: notes.append('modules besides main / sdk: {}; the provisional profile loads {} (load order main, subsdk*, sdk)'.format(", ".join(f'{n} ({mods[n]["kind"]})' for n in extra), G["modules"][0])
                            + ('; the build adds {}: the NROs import from {}'.format(', '.join(nro_add), 'it' if len(nro_add) == 1 else 'them') if nro_add else ''))
-    if rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']: notes.append('Unity: the shaders are Shader objects in UnityFS bundles and data.unity3d, which shader_split.py reads through unityfs.py (written for Unity 2020.3\'s Switch format, also read for 2017.2, 2017.4, 2018.3, 2019.4, 2021.2, 2021.3, 2022.3, 6000.0 and 6000.3; check other Unity versions first)')
+    unity = rom['mags']['UnityFS'] or 'Unity IL2CPP' in F['markers']
+    if unity:
+        lines = {v: v.rsplit('.', 1)[0] for v in sorted(F['unity'])}   # 2018.4.31f1 is Unity 2018.4
+        new = ', '.join(v for v, line in lines.items() if line not in pg.UNITY_READ)
+        if lines and not new: seen = f'it has read Unity {", ".join(dict.fromkeys(lines.values()))} before'
+        else: seen = (f'it has not read Unity {new} yet' if new else 'main names no Unity version') + f' (read so far: {", ".join(pg.UNITY_READ)}): check first that the bundles or unityfs.py (KNOWN_TREES) have a type tree for its Shader objects'
+        notes.append(f'Unity: the shaders are Shader objects in UnityFS bundles, data.unity3d and the player\'s own serialized files (.assets), which shader_split.py reads through unityfs.py; {seen}')
     if F['glslc']: notes.append(f'main has {F["glslc"]} GLSLC compiler output magics (0x19866891): shader_split.py takes those that are whole outputs (13 Sentinels and the KTGL games compile their shaders into main; Unity\'s player has 11 of its own)')
     if rom['mags']['Trinity pack']: notes.append('Trinity packs (Game Freak, arc/data.trpfs with its index data.trpfd): the shaders are BNSH inside Oodle Mermaid streams; shader_split.py decodes them with the game\'s own OodleLZ_Decompress in the Mac host, which dm/host/hle_oodle.c finds by the library\'s name string')
     elif rom['mags']['PlatinumGames PKZ']: notes.append('PlatinumGames PKZ archives (pkzl; Bayonetta 3): DAT archives inside, compressed per entry (OodleKraken, ZStandard or None); the shaders are shader objects (VSO / PSO / CSO …) in DATs, which shader_split.py reads (pkz_entries, pg_shader), Oodle Kraken through the game\'s own streaming decoder in the Mac host (dm/host/hle_oodle.c)')
@@ -1291,7 +1300,7 @@ def survey(nsp_dir, app, fam, keys, repo, py, env, home=None, nsz=None):
     elif rom['mags']['Bezel Engine archive']: notes.append('NintendoWare Bezel Engine archives (.bea, magic SCNE; Big Brain Academy: Brain vs. Brain): every entry is a zstd frame, and the shaders are BNSH in their .bfsha entries, which shader_split.py reads (bea_members)')
     elif rom['mags']['CRI CPK'] and not F['glslc']: notes.append('CRI CPK archives (Bayonetta 2; Vanillaware\'s and Atlus\'s games keep their shaders elsewhere): files compressed one by one with CRILAYLA; shader_split.py decodes every entry (dm/gfx/tools/cpk.py, cpk_jobs) and scans it as a loose file (Bayonetta 2: BNSH files in PlatinumGames DAT archives)')
     elif rom['mags']['XNB'] and 'MonoGame' in F['markers']: notes.append('MonoGame (XNB content): the shaders are MonoGame effects (MGFX version 8, NVN control sections and code areas, or MonoGame 3.0\'s version 5, whole GLSLC outputs) in the XNB files EffectReader reads, in .mgfxo files and SpriteBatch\'s in main, which shader_split.py reads (mgfx_effect; Celeste, Bastion), a compressed XNB (MonoGame\'s LZX or LZ4, Stardew Valley) after decompressing it (xnb_decompress)')
-    elif not (rom['mags']['BNSH'] or rom['mags']['BAHS']) and not rom['mags']['UnityFS'] and not vulkan and not gl and not F['glslc']:
+    elif not (rom['mags']['BNSH'] or rom['mags']['BAHS']) and not unity and not S['ue_decode'][0] and not vulkan and not gl and not F['glslc']:   # no note above says where they are; a run-time GLSLC capture is no answer, it holds only some (9 of Three Houses' 1,364)
         notes.append('no BNSH / BAHS at the top level: the shaders are inside compressed or other containers or in main, and must be located first')
     major = {v.split('_')[0] for v in F['sdkver']}
     if not major: notes.append('no SDK version string found')
@@ -1582,12 +1591,32 @@ def app_display_version(g, game, base, update):
     return '' if update else nacp.version(base / 'control.nacp')
 
 
+def prewarm_text(p):   # a prewarm list, gzipped or plain; None with a red line when it is damaged: it only saves compiles during play, so it never stops a build
+    try:
+        raw = p.read_bytes()
+        return (gzip.decompress(raw) if raw.startswith(gamemod.GZIP_MAGIC) else raw).decode('utf-8')
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError) as e:
+        say(f'[RED] the prewarm list {p} cannot be read, its rows are left out: {e}'); return None
+
+
+def merge_prewarm_lists(own, more, title):
+    """The prewarm list own (text) with the rows of the list more it lacks below its own, each list in its order (the host builds in that order, first use first); own itself when it
+    lacks none. Rows are the same as the apps compare them (PrewarmUpload.swift canonicalRowDigest): an R or M row recorded before the pipeline key grew is the longer row less its zeros"""
+    def same(row): return row.rstrip('0') if row.startswith(('R\t', 'M\t')) else row
+    seen, new = {same(r) for r in own.splitlines()}, []
+    for r in more.splitlines():
+        if r and not r.startswith('#') and same(r) not in seen: seen.add(same(r)); new.append(r)
+    if not new: return own
+    return (own if not own or own.endswith('\n') else own + '\n') + f'# From the list of title {title}.\n' + '\n'.join(new) + '\n'
+
+
 def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_label=''):
     """The game's profile for a version it was not brought up on (the folder has no update, another update, files of other builds, or a registered build under another title ID: app),
     in pdir (outside the repository, where a provisional profile goes): its keys as they are, with this version's build row, package and shader versions, and app's title ID and
     main.npdm's program ID when app is not the profile's title. The shader tables, the chain header and the run-time capture list are
     left out: the build makes them again from this version's own files, as for a provisional profile. The hand-written tables (the prewarm list, shader_facts_manual.tsv) are copied:
-    they name shaders by content key. A folder derived from the same inputs (the files copied and the game.tsv written, kept in <pdir>.derived.key) is kept as it is, with what later
+    they name shaders by content key. When app is not the profile's title, the rows players recorded under app's title (dm/games/<app>/pso_manifest.tsv.gz, where the importer files what an
+    app sends) go below the profile's own. A folder derived from the same inputs (the files copied and the game.tsv written, kept in <pdir>.derived.key) is kept as it is, with what later
     stages wrote into it (the heap check, the region check, the split's tables), so their own reuse holds. shader_only preserves the registered game.tsv rows and OpenGL capture list:
     only the generated shader tables change (patch_nso.py still loads the source profile's patches.py). The modules are the profile's that this version ships and those main imports from that the list leaves out. A profile with frame step stubs (FRAME_STEP) and no function-matched ones (MATCH_FRAME_STEP) for other builds only gets fps_target 0 for this version:
     its main has no state page, so a cap of 30 or 60 would present every vsync while the game steps 1/30 s per frame (double speed). Returns the version's display version"""
@@ -1637,7 +1666,9 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             continue
         out.append(line)
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
-    key = fingerprint(('files', src), text)
+    tlist = gamemod.HERE / f'{app:016X}' / gamemod.MANIFEST_NAMES[0] if ids else None   # the prewarm list of app's own title
+    if tlist and not tlist.is_file(): tlist = None
+    key = fingerprint(('files', src + ([tlist] if tlist else [])), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder
     # copies (the hand-written facts). When only other copied files changed (the game's note, the prewarm list, geo_mesh.tsv), the copies are made again and
     # the tables the split and the shader step wrote are kept, so the split's reuse holds: wiping them made the split run again on unchanged game files
@@ -1649,10 +1680,19 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
         try: kept = collections.Counter(r for r in rows((pdir / 'game.tsv').read_text(encoding='utf-8')) if r[0] in keys)
         except (OSError, UnicodeError): kept = None
         return kept == expected
+    def add_title_list(p):   # below the rows of the profile's list just copied; a damaged list gives none and the other stands
+        more = prewarm_text(p)
+        if more is None: return
+        own = prewarm_text(g.manifest()) if g.manifest().is_file() else None
+        merged = more if own is None else merge_prewarm_lists(own, more, f'{app:016X}')
+        if merged == own: return
+        for n in gamemod.MANIFEST_NAMES: (pdir / n).unlink(missing_ok=True)
+        (pdir / gamemod.MANIFEST_NAMES[0]).write_bytes(gamemod.gzip_bytes(merged))
     def copy_in(keep):   # the copies of src, made again; the folder's other files go, but for game.tsv and keep
         for p in pdir.iterdir():
             if p.name != 'game.tsv' and not keep(p): rmtree(p)
         for p in src: shutil.copyfile(p, pdir / p.name)
+        if tlist: add_title_list(tlist)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None
     if not why:
@@ -1718,12 +1758,6 @@ def reused(keyfile, key):   # the note the stage's last successful run wrote bes
     return note.strip() if k == key else None
 
 
-def layer_tool_files(repo, api):   # transitive repo imports of dm/gfx/tools/<api>_shaders.py plus Mac min-OS flags read by dmsh_chain
-    files = python_tool_files(repo, f'dm/gfx/tools/{api}_shaders.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/tools')) + [repo / 'dm/mac/min_os.mk']
-    if api == 'vk': files.extend(sorted((repo / 'dm/gfx/tools/smolv').glob('*')))
-    return files
-
-
 def translator_key(xlate):   # the translator by its bytes alone: a checkout that rewrites the same bytes (a commit switched and back) gives them a new mtime, and each worktree has its own path; either rebuilt every shader
     return ('files', [xlate])
 
@@ -1735,14 +1769,19 @@ def chain_files(repo):   # what the iOS shaders run: not the split's readers (sh
 SPLIT_TABLES = ('shader_facts_manual.tsv', 'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv')   # the profile tables the split reads or is checked against (derive_profile keys on them too)
 
 
+def image_stat(path):   # size and modification time of a packed .img: not st_ino or st_ctime_ns, which a copy that kept its times has afresh
+    st = os.stat(path)
+    return [st.st_size, st.st_mtime_ns]
+
+
 def dlc_inputs(dlc_roms):
     """Fingerprint inputs for optional DLC roots: DLC has no registered module build to pin its contents,
-    so include each root's name, entry stats, and (for packed .img files) its file identity even when file sizes stay the same."""
+    so include each root's name, entry stats, and (for packed .img files) its size and modification time."""
     out = []
     for r in dlc_roms:
         out.extend((('dlc', Path(r).name), ('stat', r)))
         if os.path.isfile(r):
-            out.append(('dlc-image', romfs_image.file_identity(r)))
+            out.append(('dlc-image', image_stat(r)))
     return out
 
 
@@ -2589,7 +2628,7 @@ def patch_files(repo, exe_dir, mods, game_id=None):
     its MATCH_CUTS are SDK-wide and apply to builds it does not name, as engine_patches.py's (engine-wide) do. The patches.py of profiles in DM_GAMES_DIR (a provisional profile's) count too, as patch_nso.py loads them"""
     ids = {build_id(exe_dir / m) for m in mods}
     selected = Path(game_id).name if game_id else None
-    extra = [p for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    extra = [p for d in gamemod.extra_dirs() for p in sorted(d.glob('*/patches.py'))]
     shared = [repo / 'dm/tools/sdk_patches.py', repo / 'dm/tools/engine_patches.py']   # their MATCH_CUTS apply to every game's module of a kind
     files = {}
     for p in shared + sorted((repo / 'dm/games').glob('*/patches.py')) + extra: files.setdefault(p.resolve(), p)
@@ -2775,7 +2814,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False, *, romfs=No
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 're_engine_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
+    key = fingerprint(('files', rewriter_tool_files(repo, patch_files(repo, exe_dir, mods, env.get('DM_GAME'))) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
@@ -2921,15 +2960,18 @@ def build_mac_host(repo, out, env, logs, g):
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    run(['make', '-s', f'PYTHON={sys.executable}', f'GAME={g.id}', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a'], logs / 'mac_host_make.log', env=env, cwd=host)
+    run(['make', '-s', f'PYTHON={sys.executable}', f'GAME={g.id}', 'host_headers', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'gen/spirv_cross/libspirv_cross.a'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / f'gen/{g.id}/dmhost'
-    dry = subprocess.run(['make', '-n', '-B', f'PYTHON={sys.executable}', f'GAME={g.id}', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
+    dry = subprocess.run(['make', '-n', '-B', f'PYTHON={sys.executable}', f'GAME={g.id}', 'CCACHE=', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
     cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and f' -o gen/{g.id}/' in l]   # the host's compiles and its link, not the libraries'
     if not any(f' -o gen/{g.id}/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
-    srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
-                         ('tree', tp / 'vulkan-headers/include'), ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('tree', tp / 'opus/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
+    srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.mm', '.cpp', '.h', '.hpp', '.S', '.inc')]
+    tp_hdrs = [tp / d / rel for d in ('vulkan-headers/include', 'libvpx/vpx', 'dav1d/include', 'opus/include') for rel, _ in files_under(tp / d)]
+    if (tp / 'spirv-cross').is_dir():
+        tp_hdrs += [p for p in sorted((tp / 'spirv-cross').iterdir()) if p.is_file() and p.suffix in ('.h', '.hpp')]
+    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/arm32_bridges_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', host / 'gen/spirv_cross/libspirv_cross.a', tp / 'stb_vorbis/stb_vorbis.c', *tp_hdrs]),
+                         [p.relative_to(tp).as_posix() for p in tp_hdrs], ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
     # The decoder serves game bytes before rendering. DMSH_CHAIN selects translated shader libraries and appears in the startup log; it cannot change decompression.
@@ -3173,12 +3215,17 @@ def decode_ue_shaders(repo, dirs, pkg_ver, patched, work, env, logs, g, dlc_roms
         rmtree(jd); rmtree(rd)
         for s in ('save', 'temp'): (rd / s).mkdir(parents=True)
         dec = None
-        if uepak.io_shader_tocs(str(src_romfs)):
+        io_tocs = bool(uepak.io_shader_tocs(str(src_romfs)))
+        try:
+            need_dec = io_tocs or uepak.pak_archives_need_decoder(str(src_romfs), [str(root_main)])
+        except ValueError as e:
+            raise BuildError(str(e)) from e
+        if need_dec:
             if not host:
                 PROG.set(step='building the Mac host')
                 host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
             dec = uepak.OodleHost(host, patched, env)
-        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if dec else ''))
+        PROG.set(step=f'{label}: shader archives out of the paks' + (' and IoStore containers' if io_tocs else ''))
         try: listing, n = uepak.job(str(src_romfs), str(root_main), str(jd), decode=dec)
         except ValueError as e: raise BuildError(str(e)) from e   # a damaged pak, archive or main (uepak's errors name it)
         finally:
@@ -3298,6 +3345,28 @@ def jit_stamp(patched, g):   # what captures depend on: the size of every rewrit
     return json.dumps(stamp)
 
 
+def prepare_jit_capture(caps, patched, g):
+    """Ensure <version dir>/jit_capture matches the current rewritten modules and request keys.
+    Clears everything if modules or request keys changed; clears only boot1/boot2 or route when only their routes changed, preserving play captures."""
+    stamp = jit_stamp(patched, g); sf = caps / 'stamp.json'
+    if caps.exists():
+        old_txt = sf.read_text() if sf.exists() else None
+        if old_txt != stamp:
+            try: old, want = json.loads(old_txt) if old_txt is not None else None, json.loads(stamp)
+            except ValueError: old, want = None, None
+            base_keys = ('modules', 'jit_key_data', 'jit_out_code')
+            if not isinstance(old, dict) or not isinstance(want, dict) or any(old.get(k) != want.get(k) for k in base_keys):
+                say(f'[RED] {caps}: made with other rewritten modules or request keys; cleared (play captures included: play the game on the Mac again for them)')
+                rmtree(caps)
+            else:
+                if old.get('jit_boot_route', '') != want.get('jit_boot_route', ''):
+                    for name in ('boot1', 'boot2'): rmtree(caps / name)
+                if old.get('jit_route', '') != want.get('jit_route', ''):
+                    rmtree(caps / 'route')
+    caps.mkdir(parents=True, exist_ok=True); sf.write_text(stamp)
+    return caps
+
+
 def jit_boot_done(part):
     """boot_mac's done() for a JIT capture into the folder part: the boot code (the largest request) and nothing new for 10 s"""
     last = {'n': 0, 't': time.time()}
@@ -3316,10 +3385,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     request keys is cleared (jit_capture/stamp.json). The image goes beside the RomFS (<version dir>/jit), where build_ipa.sh takes it"""
     PROG.stage('JIT capture')
     caps, out = d / 'jit_capture', d / 'jit'
-    stamp = jit_stamp(patched, g); sf = caps / 'stamp.json'
-    if caps.exists() and (not sf.exists() or sf.read_text() != stamp):
-        say(f'[RED] {caps}: made with other rewritten modules or request keys; cleared (play captures included: play the game on the Mac again for them)'); rmtree(caps)
-    caps.mkdir(parents=True, exist_ok=True); sf.write_text(stamp)
+    prepare_jit_capture(caps, patched, g)
     host = None
     boot_route = g.get('jit_boot_route', '')
     route = g.get('jit_route', '')   # a third run plays this DM_KEYS route from a fresh save: what the game compiles past its boot (Super Mario 64: its file select's overlay blocks); a request the image lacks stops the iPhone
@@ -3343,8 +3409,11 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     PROG.set(step='image')
     tmp = d / 'jit.partial'; rmtree(tmp)
     run([py, repo / 'dm/tools/jit_capture.py', '--profile', g.id] + sorted(str(x) for x in caps.iterdir() if x.is_dir() and not x.name.endswith('.partial')) + [tmp], logs / 'jit_capture.log', env=env)
+    lines = (logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()
+    for ln in lines:   # captures it cannot place are left out of the image, which is built all the same (exit 0): only these lines say so. A failure's are in the log's last lines, which run prints
+        if ln.startswith('[RED] '): say(ln)
     swap_in(tmp, out)
-    PROG.end((logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()[-1][:120])
+    PROG.end(lines[-1][:120])
     return out
 
 
@@ -3788,7 +3857,7 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
     def promote(derive, kind):
         nonlocal g, provisional, write_tables, env, promoted
         g, provisional, write_tables, promoted = derive(), True, True, kind; inputs[1] = True; inputs[2] = True
-        env = dict(env, DM_GAMES_DIR=os.pathsep.join([str(g.dir.parent), env.get('DM_GAMES_DIR', '')]), DM_GAMES_FIRST='1')
+        env = dict(env, DM_GAMES_DIR=gamemod.join_games_dir([g.dir.parent, *gamemod.extra_dirs(env)]), DM_GAMES_FIRST='1')
     if not write_tables and derive_dlc:
         dlckey = fingerprint(key, ('files', [Path(__file__)])) if key else None   # proof pins the comparison code as well as the registered tables and every split input
         if dlckey and reused(dlckf, dlckey) is not None:
@@ -4213,9 +4282,6 @@ def shader_regressions(py, repo, lib_dir, chain, logs):
                      'ALLOW_SHADER_REGRESSIONS = True (--allow-shader-regressions) packs the app without those shaders')
 
 
-SPIRV_MAGIC = b'\x03\x02\x23\x07'
-FSL_MAGIC = b'@FSL'
-BGFX_MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 GL_SHADER_EXTS = ('.vert', '.frag', '.glsl', '.vs', '.fs')
 
 
@@ -4233,22 +4299,16 @@ def layer_shader_content(root, api, repo=None):
     """Content-sensitive digest of shader inputs inside a loose directory (relative path + bytes),
     scoped to the inputs vk_shaders.py or gl_shaders.py read so non-shader assets and audio archives are not hashed."""
     h = hashlib.sha256()
+    if api == 'vk':
+        import vk_shaders
+        for rel, _ in files_under(root):
+            vk_shaders.update_content_digest(h, rel, os.path.join(os.fspath(root), rel))
+        return h.hexdigest()
     mvgl_mod = None
     for rel, _ in files_under(root):
         p = os.path.join(os.fspath(root), rel)
         low = rel.lower()
-        if api == 'vk':
-            try:
-                with open(p, 'rb') as f:
-                    head = f.read(8)
-                    if not (head.startswith((SPIRV_MAGIC, FSL_MAGIC)) or head == BGFX_MATERIAL_MAGIC or vk_gro.is_shader_archive(p, head)): continue
-                    fh = hashlib.sha256(head)
-                    while chunk := f.read(1 << 20): fh.update(chunk)
-            except OSError:
-                h.update(f'err\0{rel}\0'.encode())
-            else:
-                h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
-        elif api == 'gl':
+        if api == 'gl':
             if low.endswith(GL_SHADER_EXTS):
                 try:
                     fh = hashlib.sha256()
@@ -4263,6 +4323,11 @@ def layer_shader_content(root, api, repo=None):
                 for source, stage, index in gl_shaders.gamemaker_sources(p):
                     h.update(f'gl\0{rel}\0{stage}\0{index}\0'.encode())
                     h.update(hashlib.sha256(source).digest())
+            elif low.endswith('.bar'):
+                import gl_shaders
+                for source, stage, nm in gl_shaders.crab_sources(p):
+                    h.update(f'crab\0{rel}\0{stage}\0{nm}\0'.encode())
+                    h.update(hashlib.sha256(source).digest())
             elif low.endswith('.mvgl') and repo is not None:
                 if mvgl_mod is None: mvgl_mod = _load_mvgl(repo)
                 try: a = mvgl_mod.Archive(p)
@@ -4275,14 +4340,14 @@ def layer_shader_content(root, api, repo=None):
 
 
 def layer_root_inputs(roots, dlc_roms, provisional, api=None, repo=None):
-    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include physical file identity (as dlc_inputs does),
+    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include their size and modification time (as dlc_inputs does),
     loose roots and captures include a content-sensitive shader digest alongside tree/stat, explicit files stay content-keyed."""
     out = []
     for r in roots:
         if rfs.isdir(r):
             out.append(('stat' if provisional else 'tree', r))
             if os.path.isfile(r):
-                out.append(('romfs-image', romfs_image.file_identity(r)))
+                out.append(('romfs-image', image_stat(r)))
             elif api in ('vk', 'gl'):
                 out.append(('shader-content', api, layer_shader_content(r, api, repo)))
         else:
@@ -4361,36 +4426,31 @@ def build_gl_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
 
 
 class PsoLines:
-    """Progress of pso_offline.py (both mac_pso and IpaWatch): batch counts ("<arch>: batch i/n: ready (...)", counting ready lines because compute batches finish in any order),
+    """Progress of pso_offline.py (both mac_pso and IpaWatch): render and compute batch counts
+    ("<arch>: render|compute batch i/n: ready (...)", counting ready lines because compute batches finish in any order),
     "<arch>: merging n batches" (metal-pack), and "prewarm: ..." batch counts and steps. Returns True when the line was handled"""
-    BATCH = re.compile(r'^pso_offline: (\w+): batch \d+/(\d+): (ready)?')
+    BATCH = re.compile(r'^pso_offline: (\w+): (?:(render|compute) )?batch \d+/(\d+): (ready)?')
     MERGE = re.compile(r'^pso_offline: (\w+): merging (\d+) batches')
     PREWARM_BATCH = re.compile(r'^pso_offline: prewarm: (\w+): batch \d+/(\d+): (ready)?')
 
-    def __init__(self): self.ready, self.started = collections.Counter(), set()
+    def __init__(self): self.ready = collections.Counter()
+
+    def _batch(self, step, total, ready):
+        if not ready and step in self.ready: return
+        self.ready[step] += bool(ready)
+        PROG.set(step=step, done=self.ready[step], total=total, unit='batches')
 
     def __call__(self, line):
         if m := self.BATCH.match(line):
-            arch, total = m.group(1), int(m.group(2))
-            if m.group(3):
-                self.ready[arch] += 1; self.started.add(arch)
-                PROG.set(step=f'{arch}: compiling', done=self.ready[arch], total=total, unit='batches')
-            elif arch not in self.started:
-                self.started.add(arch)
-                PROG.set(step=f'{arch}: compiling', done=self.ready[arch], total=total, unit='batches')
+            arch, kind, total, ready = m.group(1), m.group(2), int(m.group(3)), m.group(4)
+            step = f'{arch.removeprefix("applegpu_")}: {kind}' if kind else f'{arch}: compiling'
+            self._batch(step, total, ready)
             return True
         if m := self.MERGE.match(line):
             PROG.set(step=f'{m.group(1)}: merging {int(m.group(2)):,} batches (metal-pack)')
             return True
         if m := self.PREWARM_BATCH.match(line):
-            arch, total = m.group(1), int(m.group(2))
-            key = f'prewarm:{arch}'
-            if m.group(3):
-                self.ready[key] += 1; self.started.add(key)
-                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
-            elif key not in self.started:
-                self.started.add(key)
-                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
+            self._batch(f'prewarm ({m.group(1)})', int(m.group(2)), m.group(3))
             return True
         if line.startswith('pso_offline: prewarm:'):
             PROG.set(step=line.removeprefix('pso_offline: ').strip())
@@ -4529,7 +4589,9 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     if partial:
         renv['DM_PSO_ARCHIVE'] = rd / 'pso_archive_partial'
         (rd / 'pso_archive_partial/prebuilt.tsv').unlink(missing_ok=True)   # the keys may have grown: the prebuild walks the pairs again, and skips what the archive holds
-    if jit: (game / 'jit_capture/play').mkdir(parents=True, exist_ok=True); renv['DM_JIT_CAPTURE'] = game / 'jit_capture/play'
+    if jit:
+        play = prepare_jit_capture(game / 'jit_capture', patched, g) / 'play'
+        play.mkdir(parents=True, exist_ok=True); renv['DM_JIT_CAPTURE'] = play
     prog_idx = PROGRAM_INDEX if program_index is None else program_index
     if prog_idx and (program_index is not None or g.get('program_of', '')): renv['DM_PROGRAM'] = prog_idx   # the host over the application's programs runs this one (main.c dm_game_cur)
     renv.update(DM_LANG=lang, DM_WINDOW=1, DM_AUDIO=1)
@@ -4554,12 +4616,15 @@ def mac_run(work, game, patched, host, font, msl, aoc, gfx, lang, env, logs, g, 
     return f'cd {q(rd)} && ' + ' '.join(f'{k}={q(v)}' for k, v in renv.items()) + f' {q(host)} {q(patched)}' + (f' 2>&1 | tee {q(rd / "host.log")}' if partial else '')
 
 
+def games_dir_first(env, pdir):
+    """Prepend pdir to DM_GAMES_DIR in both os.environ and env so game.py, patch_nso.py, the shader tools, make and build_ipa.sh find the profile."""
+    os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = gamemod.join_games_dir([pdir, *gamemod.extra_dirs(), *gamemod.extra_dirs(env)])
+
+
 def merge_games_dir(env, dirs):
     """Ensure every profile root in dirs is on both os.environ and env DM_GAMES_DIR (and keep DM_GAMES_FIRST in sync)."""
-    have = [d for d in env.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
-    for d in [str(p) for p in dirs if p] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d]:
-        if d not in have: have.append(d)
-    if have: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join(have)
+    joined = gamemod.join_games_dir([*gamemod.extra_dirs(env), *(p for p in dirs if p), *gamemod.extra_dirs()])
+    if joined: os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = joined
     if os.environ.get('DM_GAMES_FIRST'): env['DM_GAMES_FIRST'] = os.environ['DM_GAMES_FIRST']
 
 
@@ -5281,7 +5346,7 @@ def _main(args, cleanup):
             facts['survey'] = str((nsp_dir.parent if existing else home) / f'{app:016X}_survey' / 'survey.md')
             write_profile(pdir / f'{app:016X}', app, facts, program_of=(getattr(args, 'in_programs', None) or {}).get('program_of'))
         # the profile folder joins the search path of game.py, which the shader tools, make and build_ipa.sh all use (DM_GAMES_DIR)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         if force and gamemod.by_title(app, own):   # dm/games has the game too: every tool (game.py, make, build_ipa.sh) takes the provisional profile first (DM_GAMES_FIRST)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'; shadowed = True
         g, provisional = gamemod.load(f'{app:016X}'), True
@@ -5377,7 +5442,7 @@ def _main(args, cleanup):
     if derived:   # the derived profile goes where a provisional one would, and every tool (game.py, make, build_ipa.sh) takes it first (DM_GAMES_FIRST)
         pdir = profile_folder(args, nsp_dir, app)
         disp = derive_profile(g, pdir / g.id, pkg_ver, dirs[pkg_ver], g.words('modules'), app, nup_label=nup_label)
-        os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+        games_dir_first(env, pdir)
         os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
         g = gamemod.load(g.id)
         say(f'derived game profile for {pkg_ver} ({disp}): {g.dir}')
@@ -5533,7 +5598,7 @@ def _main(args, cleanup):
             # while keeping derived=False so registered build status and strict unreadable-file checks remain in effect.
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             write_tables = True
@@ -5543,7 +5608,7 @@ def _main(args, cleanup):
             derived = reason
             pdir = Path(os.path.expanduser(args.profile_out or PROFILE_OUT)).resolve() if (args.profile_out or PROFILE_OUT) else work / 'profile'
             derive_profile(g, pdir / g.id, pkg_ver, game, g.words('modules'), app, shader_only=True)
-            os.environ['DM_GAMES_DIR'] = env['DM_GAMES_DIR'] = os.pathsep.join([str(pdir)] + [d for d in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if d and d != str(pdir)])
+            games_dir_first(env, pdir)
             os.environ['DM_GAMES_FIRST'] = env['DM_GAMES_FIRST'] = '1'
             g = gamemod.load(g.id)
             say(f'{derived}: using a shader-only derived profile at {g.dir}; registered module fixes are preserved')

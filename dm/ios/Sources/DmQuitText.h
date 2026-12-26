@@ -59,6 +59,17 @@ static inline NSArray<NSString *> *dm_current_quit_words(void) {
 }
 
 static inline NSString *dm_quit_menu_title(NSArray<NSString *> *words) {
+    // GameMenuText.quitGame is the optional seventh menu line. Older launchers
+    // keep the localized prompt's title, including any per-game override.
+    const char *raw = getenv("DM_GAME_MENU_TEXT");
+    if (raw && *raw) {
+        NSString *payload = [NSString stringWithUTF8String:raw];
+        NSArray<NSString *> *lines = [[payload stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"] componentsSeparatedByString:@"\n"];
+        if (lines.count > 6) {
+            NSString *label = [lines[6] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (label.length) return label;
+        }
+    }
     NSString *title = words[HQ_TEXT_TITLE];
     if ([title isEqual:@"\u30B2\u30FC\u30E0\u3092\u7D42\u4E86\u3057\u307E\u3059\u304B\uFF1F"]) return @"\u30B2\u30FC\u30E0\u3092\u7D42\u4E86";
     if ([title isEqual:@"게임을 종료할까요?"]) return @"게임 종료";

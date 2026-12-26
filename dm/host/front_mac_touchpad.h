@@ -186,7 +186,7 @@ static void touchpad_text(NSString *label, NSRect rect, CGFloat size, NSTextAlig
 @end
 
 static DmTouchPadView *g_touchpad_view;
-static dm_touch g_mouse_touch, g_guest_contacts[15];
+static dm_touch g_mouse_touch, g_pinch_second, g_guest_contacts[15];
 static int g_guest_count;
 static void publish_guest_touch(void) {
     dm_touch points[16]; int count = 0;
@@ -194,6 +194,7 @@ static void publish_guest_touch(void) {
     // Real contacts have IDs 1..15. Mirror a right-click only when a slot is free.
     if (g_mouse_down == 2 && g_guest_count < 15)
         points[count++] = (dm_touch){16, fminf(1 - g_mouse_touch.x, 0.999f), fminf(1 - g_mouse_touch.y, 0.999f)};
+    if (g_mouse_down == 3 && g_guest_count < 15) points[count++] = g_pinch_second;
     memcpy(points + count, g_guest_contacts, g_guest_count * sizeof *points);
     dm_touch_set(points, count + g_guest_count);
 }

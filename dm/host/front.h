@@ -165,3 +165,9 @@ void front_program_handoff(int index, const char *name);
 
 // Legacy TonTon touch layout follows the exact-build skill panel lifetime.
 int dm_za_skill_layout_active(void);
+// Mac execve hand-over (oe::ExecuteProgram, oe::RestartProgram, oe::RequestToRelaunchApplication; hle_oe.c):
+// front_fullscreen_handoff reports the live window's fullscreen state for DM_FULLSCREEN in the replacement image (-1 = no window, leave DM_FULLSCREEN untouched; 0 = window; 1 = fullscreen or entering fullscreen).
+// front_before_exec cleanly leaves native fullscreen (and restores any screen_match display mode) before execve replaces the process image, so WindowServer finishes tearing down the old fullscreen Space before the new image reconnects under the same PID (GitHub issue #4485).
+// Implemented in front_mac.m (front_before_exec has a weak no-op default in hle_oe.c for unit tests). Any thread
+int front_fullscreen_handoff(void);
+void front_before_exec(void);

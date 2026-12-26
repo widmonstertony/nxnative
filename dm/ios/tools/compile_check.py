@@ -17,7 +17,7 @@ minimum = os.environ.get('DM_IOS_DEPLOYMENT_TARGET', '16.1') if renderer == 'leg
 if renderer == 'legacy' and minimum not in ('16.1', '17.0'):
     sys.exit('classic renderer supports deployment target 16.1 or 17.0')
 subprocess.run(['make', '-s', '-C', host, 'host_headers', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum], check=True, env=env)
-cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'MSL_MIN_iphoneos=' + minimum], capture_output=True, text=True, check=True, env=env).stdout
+cmd = subprocess.run(['make', '-s', '-n', '-B', '-C', host, 'dmhost', 'MSL_SDK=iphoneos', 'CCACHE=', 'MSL_MIN_iphoneos=' + minimum], capture_output=True, text=True, check=True, env=env).stdout
 lines = [shlex.split(l) for l in cmd.splitlines() if l.lstrip().startswith('clang')]
 lines.sort(key=lambda t: any(a.startswith(('gen/vpx/', 'gen/dav1d/', 'gen/opus/', 'gen/spirv_cross/')) for a in t))   # the host's own commands first, as gen_build.py does, so its header paths come before the libraries'
 srcs, incs, defs = [], [], []

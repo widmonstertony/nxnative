@@ -58,7 +58,8 @@ static inline int dm_player_diagnostic_key(const char *key) {
         "DM_VIEWPORT_SCALE", "DM_VIEWPORT_X", "DM_VIEWPORT_Y", "DM_VIOLET_FPS_MODE",
         "DM_VRR", "DM_VSYNC_HZ", "DM_WINDOW", "DM_WINDOWLESS_ROLE",
         "DM_WINDOW_SIZE", "DM_WINDOW_TOP", "DM_XUSB", "DM_YIELD_BACKOFF",
-        "DM_ZA_ASPECT", "DM_ZA_FPS_MODE", "DM_ZA_FULLSCREEN", "DM_ZA_SKILL_LAYOUT",
+        "DM_YIELD_PRI", "DM_ZA_ASPECT", "DM_ZA_FPS_MODE", "DM_ZA_FULLSCREEN",
+        "DM_ZA_SKILL_LAYOUT",
     };
     size_t lo = 0, hi = sizeof allowed / sizeof *allowed;
     while (lo < hi) {

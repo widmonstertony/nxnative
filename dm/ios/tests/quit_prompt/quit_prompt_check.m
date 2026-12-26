@@ -117,9 +117,17 @@ int main(void) {
         check_states();
         setenv("DM_LANG", "zh-Hans", 1);
         unsetenv("DM_HOME_QUIT_TEXT");
+        unsetenv("DM_GAME_MENU_TEXT");
         NSArray *cn = dm_current_quit_words();
         if (![dm_quit_menu_title(cn) isEqual:@"\u9000\u51FA\u6E38\u620F"] ||
             ![cn[HQ_TEXT_QUIT] isEqual:@"\u9000\u51FA"] || ![cn[HQ_TEXT_CANCEL] isEqual:@"\u53D6\u6D88"]) FAIL("simplified Chinese");
+        setenv("DM_GAME_MENU_TEXT", "A\\nB\\nC\\nD\\nE\\nF\\n Quitter le jeu ", 1);
+        if (![dm_quit_menu_title(cn) isEqual:@"Quitter le jeu"]) FAIL("escaped menu override");
+        setenv("DM_GAME_MENU_TEXT", "A\nB\nC\nD\nE\nF\nEnd game", 1);
+        if (![dm_quit_menu_title(cn) isEqual:@"End game"]) FAIL("menu override");
+        setenv("DM_GAME_MENU_TEXT", "A\nB\nC\nD\nE\nF\n ", 1);
+        if (![dm_quit_menu_title(cn) isEqual:@"\u9000\u51FA\u6E38\u620F"]) FAIL("blank menu override");
+        unsetenv("DM_GAME_MENU_TEXT");
         setenv("DM_LANG", "zh_HK", 1);
         if (![dm_quit_menu_title(dm_current_quit_words()) isEqual:@"\u9000\u51FA\u904A\u6232"]) FAIL("traditional Chinese");
         setenv("DM_LANG", "en-US", 1);

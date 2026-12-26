@@ -6,7 +6,7 @@
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), a discard that runs on to main0's single return moved to that return (discard_late), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
-import dmsh_abi as abi, dmsh_side
+import c1_guard, dmsh_abi as abi, dmsh_side
 
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
@@ -322,21 +322,76 @@ def select_guards(msl):
     if left: raise ValueError('a bounded uniform or storage read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
     return msl
 
-# Bounded c[0] storage-buffer length-table tests behind one function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
-# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (dm_sb_fits_on || test). Emitted only for shaders whose bounded storage buffers are all
-# c[0] SBUFP / UBOP (dmsh_build.py finish): the host specializes dm_sb_fits = true (nvn_mtl.m sb_note, FN_OFF_SB) while every bounded binding has a known size fitting inside its
-# direct Metal buffer (sparse page-table lookup is guarded separately by DMSH_SPARSE_OFF_FC). Undefined or false, every access is tested as before (docs/reference/shaders.md,
-# Storage bounds in shaders whose bindings fit).
-SB_FITS_FC = (f'constant bool dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
-              'constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;\n')
-_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE, _STABLE, _STABLE))
+# Statically-bounded computed uniform reads (bounded_uniform_reads). When a computed-offset read of a game uniform slot (c3..c16) compares its vec4 row index against c25 (>> 4u),
+# and overflow- and narrowing-safe interval arithmetic (c1_guard.Interval) proves 0 <= row <= top with 16 * (top + 1) <= 65536 (NVN's 64 KiB constant buffer limit), the read's bound
+# is promoted into the slot's reflection `fixed` byte extent (dmsh_build.py res['cbufs']). The host's ub_padded (nvn_mtl.m) already guarantees at least `fixed` zero-padded readable
+# bytes for any shorter binding, so the per-read c25 comparison and ternary select are redundant. Returns (msl, {bank: max_bytes}).
+_CB_ROW_CMP = re.compile(r'^[ \t]*bool (_\d+) = uint\((_\d+)\) < \(\(\*spvDescriptorSet0\.([a-z]+)_c%d\)\._m0\[(\d+)\]\.([xyzw]) >> 4u\);[ \t]*$' % abi.CBSIZE_BANK, re.M)
+_CB_ROW_SEL = re.compile(r'select\(0(?:\.0|u)?, (\(\*spvDescriptorSet0\.([a-z]+)_c(\d+)\)\._m0)\[(_\d+) \? (_\d+) : 0\](\[[^\]\n]+\]|\.[xyzw]), \4\)')
+
+def bounded_uniform_reads(msl):
+    """Eliminate c25 row-bounds checks whose index is statically proven in [0, 4095], returning (msl, {bank: max_bytes})."""
+    marker = '_c%d)._m0[' % abi.CBSIZE_BANK
+    if marker not in msl or 'select(' not in msl: return msl, {}
+    extra = {}
+    def body(f):
+        src = f[0]
+        if marker not in src or 'select(' not in src: return src
+        cmps = {}
+        for m in _CB_ROW_CMP.finditer(src):
+            bvar, idx, st, row, comp = m.group(1), m.group(2), m.group(3), int(m.group(4)), m.group(5)
+            bank = 3 + 4 * row + 'xyzw'.index(comp)
+            if 3 <= bank <= 16: cmps[bvar] = (idx, st, bank, m)
+        if not cmps: return src
+        defs = c1_guard.Definitions(src)
+        iv = c1_guard.Interval(defs)
+        proven = {}
+        for bvar, (idx, st, bank, cm) in cmps.items():
+            if bvar not in defs: continue
+            lo, hi = iv.expression(idx)
+            if lo is not None and hi is not None and 0 <= lo and hi < 4096:
+                proven[bvar] = (idx, st, bank, 16 * (hi + 1), cm)
+        if not proven: return src
+        used = set()
+        def repl(m):
+            arr, st, bank_s, bvar, idx, comp = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6)
+            p = proven.get(bvar)
+            if not p or p[0] != idx or p[1] != st or p[2] != int(bank_s): return m.group(0)
+            used.add(bvar)
+            extra[p[2]] = max(extra.get(p[2], 0), p[3])
+            return f'{arr}[{idx}]{comp}'
+        out = _CB_ROW_SEL.sub(repl, src)
+        if not used: return src
+        for bvar in used:
+            if len(re.findall(rf'\b{re.escape(bvar)}\b', out)) == 1:
+                out = re.sub(rf'^[ \t]*bool {re.escape(bvar)} = uint\([^\n]+;\n', '', out, count=1, flags=re.M)
+        return out
+    out = BIT0_BODY.sub(body, msl)
+    return (out, extra) if out != msl else (msl, {})
+
+# Bounded storage-buffer length-table tests behind a per-binding bitmask function constant (abi.SB_FITS_FC). Each length-table comparison, (uint(i) + before) < total (from the translator
+# or dmsh_wide.wide_loads) or _word + before < total (from storage_subword_msl), becomes (((dm_sb_fits_mask & bit) != 0u) || test), including helper-function ref parameters (e.g. fp_c27._m0[...]).
+# Bit `min(slot, 31)` corresponds to length-table slot `slot = 2 * vec + (comp == 'w')` (0-based, matching `b->sbx - 1` in nvn_mtl.m sblen_put_len); slots >= 31 share bit 31.
+# Emitted for shaders with bounded storage buffers (SBUFP / UBOP / SBUFU / SBUFQ; dmsh_build.py finish): the host specializes dm_sb_fits = ~sb_live (0xFFFFFFFFu when all bounded bindings
+# fit; individual bits cleared in nvn_mtl.m sb_note / sb_note_addr for any binding that is non-fitting or partially-mapped sparse so other fully-backed bindings still drop their checks).
+# Undefined or 0u, every access is tested as before (docs/reference/shaders.md, Storage bounds in shaders whose bindings fit).
+SB_FITS_FC = (f'constant uint dm_sb_fits [[function_constant({abi.SB_FITS_FC})]];\n'
+              'constant uint dm_sb_fits_mask = is_function_constant_defined(dm_sb_fits) ? dm_sb_fits : 0u;\n')
+_STABLE_ANY = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[\d+\]\.[xyzw]' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
+_STABLE_TOTAL = r'(?:\(\*spvDescriptorSet0\.[a-z]+_c%d\)|\b[a-z]+_c%d)\._m0\[(\d+)\]\.([yw])' % (abi.SBLEN_BANK, abi.SBLEN_BANK)
+_SBTEST = re.compile(r'(?:\(uint\([^()\n]+\) \+ %s\)|_\d+ \+ %s) < %s' % (_STABLE_ANY, _STABLE_ANY, _STABLE_TOTAL))
+
+def _sb_fits_wrap(m):
+    slot = int(m.group(1)) * 2 + (1 if m.group(2) == 'w' else 0)
+    bit = 1 << min(slot, 31)
+    return f'(((dm_sb_fits_mask & 0x{bit:x}u) != 0u) || {m.group(0)})'
 
 def sb_fits(msl):
-    """Gate DMSH_SBLEN_BANK length-table tests behind dm_sb_fits (see SB_FITS_FC); unchanged MSL for a shader without them."""
-    marker = '_c%d)._m0[' % abi.SBLEN_BANK
-    if marker not in msl or 'dm_sb_fits_on' in msl: return msl
-    tests = len(re.findall(r' < \(\*spvDescriptorSet0\.[a-z]+' + re.escape(marker), msl))
-    out, n = _SBTEST.subn(lambda m: '(dm_sb_fits_on || %s)' % m.group(0), msl)
+    """Gate DMSH_SBLEN_BANK length-table tests behind per-binding dm_sb_fits bitmask (see SB_FITS_FC); unchanged MSL for a shader without them."""
+    m_desc, m_ref = '_c%d)._m0[' % abi.SBLEN_BANK, '_c%d._m0[' % abi.SBLEN_BANK
+    if (m_desc not in msl and m_ref not in msl) or 'dm_sb_fits_mask' in msl: return msl
+    tests = len(re.findall(r' < ' + _STABLE_ANY, msl))
+    out, n = _SBTEST.subn(_sb_fits_wrap, msl)
     if n != tests: raise ValueError(f'storage bounds specialization: {tests - n} of {tests} length-table tests not in a recognized form')
     if not n: return msl
     head = re.search(r'^using namespace metal;\n', out, re.M)
@@ -526,6 +581,123 @@ _LOOP = re.compile(r'\b(for|while)\s*\(')
 _LOOP_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.S)
 
 
+# Single-level loops in main0 whose total iteration count is statically proven < LOOP_ABORT_EVERY (1024):
+# dm_lg_go can never reach either the first abort poll (1024) or LOOP_CAP (262144), so the guard is dead code whose noinline dm_lg_read_abort call otherwise adds
+# stack-spill code and register pressure inside hot tiled-lighting / filter loops (FFVII Remake 082b30ac1520b3b5: min(count, 64u)).
+# Recognizes SPIRV-Cross `do { ... } while (true);` (break on >=, >, or negated <, <=), counted `do { ... } while (cond);`, and counted `for` loops.
+_SHORT_EXIT = re.compile(r'^if \((!?)(_\d+)\)\s*\{\s*(?:break;|(_\d+) = true;\s*if \(\3\)\s*\{\s*break;\s*\})\s*\}$')
+_SHORT_CMP = re.compile(r'^bool (_\d+) = (?:uint\((_\d+)\)|(_\d+)) ([<>]=?) (?:uint\((_\d+)\)|(_\d+|\d+u?));$')
+_SHORT_COND = re.compile(r'^(?:uint\((_\d+)\)|(_\d+)) (<=?) (?:uint\((_\d+)\)|(_\d+|\d+u?))$')
+_SHORT_INC = re.compile(r'^(?:u?int) (_\d+) = (_\d+) \+ (\d+)u?;$')
+_SHORT_COPY = re.compile(r'^(?:u?int) (_\d+) = (_\d+);$')
+_SHORT_ASSIGN = re.compile(r'^(_\d+) = (_\d+);$')
+_SHORT_FOR_INIT = re.compile(r'^(?:u?int)\s+([A-Za-z_]\w*)\s*=\s*(\d+)u?$')
+_SHORT_FOR_COND = re.compile(r'^(?:uint\(([A-Za-z_]\w*)\)|([A-Za-z_]\w*))\s*(<=?)\s*(?:uint\(([^()\s]+)\)|(\S+))$')
+_SHORT_FOR_STEP = re.compile(r'^(?:\+\+([A-Za-z_]\w*)|([A-Za-z_]\w*)\+\+|([A-Za-z_]\w*)\s*\+=\s*(\d+)u?)$')
+
+def _loop_top_stmts(inside):
+    """Split a `{ ... }` loop body into top-level statements/blocks (brace depth 0 inside the outer braces)."""
+    assert inside.startswith('{') and inside.endswith('}')
+    s = inside[1:-1]
+    out, i, n = [], 0, len(s)
+    while i < n:
+        while i < n and s[i].isspace(): i += 1
+        if i >= n: break
+        start = i; depth = 0
+        while i < n:
+            c = s[i]
+            if c == '{': depth += 1; i += 1
+            elif c == '}':
+                depth -= 1; i += 1
+                if depth == 0: out.append(s[start:i].strip()); break
+            elif c == ';' and depth == 0:
+                i += 1; out.append(s[start:i].strip()); break
+            else:
+                i += 1
+    return out
+
+def _check_do_iv(body, begin, inside, iv, step):
+    """Verify `iv` is initialized once to a small literal before `begin` and modified nowhere else in `inside`; return c0 or None."""
+    if step < 1 or step > LOOP_ABORT_EVERY: return None
+    if len(re.findall(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)', inside)) != 1: return None
+    if re.search(rf'(?:\+\+|--)[ \t]*{re.escape(iv)}\b|\b{re.escape(iv)}[ \t]*(?:\+\+|--)|&[ \t]*{re.escape(iv)}\b', inside): return None
+    before = body[:begin]
+    inits = list(re.finditer(rf'\b(?:u?int)[ \t]+{re.escape(iv)}[ \t]*=[ \t]*(\d+)u?;', before))
+    if len(inits) != 1: return None
+    if re.search(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)', before[inits[0].end():]): return None
+    c0 = int(inits[0][1])
+    return c0 if c0 < LOOP_ABORT_EVERY else None
+
+def _short_loop_bound(body, begin, inside, iv_eval, loop_cond='true'):
+    """Proven max iterations (< LOOP_ABORT_EVERY) of a top-level `do { ... } while (loop_cond);` loop in main0, or None."""
+    if _LOOP.search(inside) or re.search(r'\b(?:continue|goto)\b', inside): return None
+    stmts = _loop_top_stmts(inside)
+    decls = {}   # var -> (kind, rhs, idx)
+    assigns = {}   # var -> (rhs, idx)
+    exits = []
+    for idx, st in enumerate(stmts):
+        if m := _SHORT_EXIT.fullmatch(st): exits.append((bool(m[1]), m[2], idx))
+        elif m := _SHORT_CMP.fullmatch(st): decls[m[1]] = ('cmp', (m[2] or m[3], m[4], m[5] or m[6]), idx)
+        elif m := _SHORT_INC.fullmatch(st): decls[m[1]] = ('inc', (m[2], int(m[3])), idx)
+        elif m := _SHORT_COPY.fullmatch(st): decls[m[1]] = ('copy', m[2], idx)
+        elif m := _SHORT_ASSIGN.fullmatch(st): assigns[m[1]] = (m[2], idx)
+    checks = []   # (next_v, exit_op_gt, bound, min_idx) where exit_op_gt: True for `>` (continue on `<=`), False for `>=` (continue on `<`)
+    if loop_cond == 'true':
+        for neg, cond, eidx in exits:
+            c = decls.get(cond)
+            if not c or c[0] != 'cmp' or c[2] >= eidx: continue
+            next_v, op, bound = c[1]
+            if not neg and op in ('>=', '>'): checks.append((next_v, op == '>', bound, c[2]))
+            elif neg and op in ('<', '<='): checks.append((next_v, op == '<=', bound, c[2]))
+    else:
+        cm = _SHORT_COND.fullmatch(loop_cond)
+        if cm:
+            checks.append((cm[1] or cm[2], cm[3] == '<=', cm[4] or cm[5], len(stmts)))
+        elif re.fullmatch(r'_\d+', loop_cond) and loop_cond in decls and decls[loop_cond][0] == 'cmp':
+            next_v, op, bound = decls[loop_cond][1]
+            if op in ('<', '<='): checks.append((next_v, op == '<=', bound, decls[loop_cond][2]))
+    for next_v, gt, bound, cmp_idx in checks:
+        # Handle either `while (next_v < bound)` (next_v is the incremented temp) or `while (iv < bound)` (next_v is iv itself after `iv = inc_v`)
+        inc_v = assigns[next_v][0] if (next_v in assigns and next_v not in decls) else next_v
+        inc = decls.get(inc_v)
+        if not inc or inc[0] != 'inc' or inc[2] >= cmp_idx: continue
+        cur_v, step = inc[1]
+        cp = decls.get(cur_v)
+        iv = cp[1] if (cp and cp[0] == 'copy' and cp[2] < inc[2]) else cur_v
+        asg = assigns.get(iv)
+        if not asg or asg[0] != inc_v: continue
+        if next_v != inc_v and asg[1] >= cmp_idx: continue   # `iv` compared before `iv = inc_v` reads the pre-increment value (+1 iteration)
+        c0 = _check_do_iv(body, begin, inside, iv, step)
+        if c0 is None: continue
+        lo, hi = iv_eval.expression(bound)
+        if lo is None or hi is None or lo < 0 or hi >= LOOP_ABORT_EVERY: continue
+        span = (hi + (1 if gt else 0)) - c0
+        iters = max(1, (span + step - 1) // step) if span > 0 else 1
+        if iters < LOOP_ABORT_EVERY: return iters
+    return None
+
+def _short_for_bound(header, inside, iv_eval):
+    """Proven max iterations (< LOOP_ABORT_EVERY) of a top-level counted `for (T iv = c0; iv < bound; iv += k)` loop in main0, or None."""
+    if _LOOP.search(inside) or re.search(r'\b(?:continue|goto)\b', inside): return None
+    parts = [p.strip() for p in header.split(';')]
+    if len(parts) != 3: return None
+    mi = _SHORT_FOR_INIT.fullmatch(parts[0])
+    mc = _SHORT_FOR_COND.fullmatch(parts[1])
+    ms = _SHORT_FOR_STEP.fullmatch(parts[2])
+    if not (mi and mc and ms): return None
+    iv, c0 = mi[1], int(mi[2])
+    if (mc[1] or mc[2]) != iv or (ms[1] or ms[2] or ms[3]) != iv: return None
+    step = int(ms[4]) if ms[4] else 1
+    if c0 >= LOOP_ABORT_EVERY or step < 1 or step > LOOP_ABORT_EVERY: return None
+    if re.search(rf'\b{re.escape(iv)}\b[ \t]*(?:<<|>>|[-+*/%&|^])?=(?!=)|(?:\+\+|--)[ \t]*{re.escape(iv)}\b|\b{re.escape(iv)}[ \t]*(?:\+\+|--)|&[ \t]*{re.escape(iv)}\b', inside):
+        return None
+    bound = mc[4] or mc[5]
+    lo, hi = iv_eval.expression(bound)
+    if lo is None or hi is None or lo < 0 or hi >= LOOP_ABORT_EVERY: return None
+    span = (hi + (1 if mc[3] == '<=' else 0)) - c0
+    iters = (span + step - 1) // step if span > 0 else 0
+    return max(1, iters) if iters < LOOP_ABORT_EVERY else None
+
 def compute_loops(msl):
     """(MSL, loop sites): cap compute entry functions and their reachable helpers, carrying the submission's abort and kernel's hit record through callers.
     SPIRV-Cross's function braces stand alone; loop bodies may be compact (the chain's matrix helpers). Other stages and loop-free compute shaders are unchanged."""
@@ -562,6 +734,8 @@ def compute_loops(msl):
     if not loops: return msl, []
     if re.search(rf'\[\[buffer\({abi.LOOP_SLOT}\)\]\]', msl): raise ValueError(f'compute buffer {abi.LOOP_SLOT} is taken')
     barriers = grow({n for n in names if re.search(r'\b(?:threadgroup|simdgroup)_barrier\s*\(', bodies[n])}, lambda n, s: bool(calls[n] & s))
+    # Skip main0 loops proven to execute < LOOP_ABORT_EVERY iterations total when no helper has loops (so dm_lg can never reach an abort poll or LOOP_CAP).
+    main_only = loops == {'main0'}
     edits, sites = [], []
     def call_edits(text):
         out = []
@@ -573,25 +747,23 @@ def compute_loops(msl):
         return out
     for n, _, op, close, b, e in fns:
         if n not in guarded: continue
-        param = 'device dm_loop_state& dm_loop' + (f' [[buffer({abi.LOOP_SLOT})]]' if n == 'main0' else '')
-        edits.append((close, close, (', ' if msl[op + 1:close].strip() else '') + param))
         body, conditions = msl[b:e], []
         masked = code(body)
-        if n in loops: edits.append((b, b, '\n    uint dm_lg = 0u;'))
+        fn_loops = []
         for loop in _LOOP.finditer(masked):
-            close = dmsh_side._close(masked, loop.end(), '(', ')') - 1
-            if close < 0: raise ValueError(f'loop containment: unclosed condition in {n}')
-            lo, hi = loop.end(), close
+            lclose = dmsh_side._close(masked, loop.end(), '(', ')') - 1
+            if lclose < 0: raise ValueError(f'loop containment: unclosed condition in {n}')
+            lo, hi = loop.end(), lclose
             if loop[1] == 'for':
                 semis = [m.start() for m in re.finditer(';', masked[lo:hi])]
                 if len(semis) != 2: raise ValueError(f'loop containment: unknown loop in {n}')
                 lo, hi = lo + semis[0] + 1, lo + semis[1]
-            after = close + 1
+            after = lclose + 1
             while after < len(masked) and masked[after].isspace(): after += 1
             before = masked[:loop.start()].rstrip()
             begin = loop.start()
+            is_do = False
             if loop[1] == 'while' and after < len(masked) and masked[after] == ';' and before.endswith('}'):
-                # A do/while: locate its body backwards, including any nested blocks.
                 depth, start = 1, len(before) - 1
                 while depth and start:
                     start -= 1; depth += (masked[start] == '}') - (masked[start] == '{')
@@ -599,6 +771,7 @@ def compute_loops(msl):
                 if not do: raise ValueError(f'loop containment: no do in {n}')
                 begin, end = do.start(), after + 1
                 inside = masked[start:len(before)]
+                is_do = True
             elif after < len(masked) and masked[after] == '{':
                 end = block_end(masked, after) + 1
                 inside = masked[after:end]
@@ -607,7 +780,34 @@ def compute_loops(msl):
                 if end < 0: raise ValueError(f'loop containment: no loop body in {n}')
                 inside = masked[after:end]
                 end += 1
-            context = masked[loop.end():close] + inside
+            fn_loops.append((loop, lclose, lo, hi, begin, end, inside, is_do))
+        skip_loops = set()
+        if n == 'main0' and fn_loops:
+            iv_eval = c1_guard.Interval(c1_guard.Definitions(masked))
+            total_short = 0
+            for idx, (loop, lclose, lo, hi, begin, end, inside, is_do) in enumerate(fn_loops):
+                nested = any(ob < begin and end < oe for _, _, _, _, ob, oe, _, _ in fn_loops)
+                if nested: continue
+                context = masked[loop.end():lclose] + inside
+                if any(uses(context, c) for c in names): continue
+                out_cond = body[lo:hi].strip() or 'true'
+                if is_do:
+                    bound = _short_loop_bound(masked, begin, inside, iv_eval, out_cond)
+                elif loop[1] == 'for' and inside.startswith('{'):
+                    bound = _short_for_bound(masked[loop.end():lclose], inside, iv_eval)
+                else:
+                    bound = None
+                if bound is not None and total_short + bound < LOOP_ABORT_EVERY:
+                    total_short += bound
+                    skip_loops.add(idx)
+            if main_only and len(skip_loops) == len(fn_loops):
+                return msl, []
+        param = 'device dm_loop_state& dm_loop' + (f' [[buffer({abi.LOOP_SLOT})]]' if n == 'main0' else '')
+        edits.append((close, close, (', ' if msl[op + 1:close].strip() else '') + param))
+        if n in loops and len(skip_loops) < len(fn_loops): edits.append((b, b, '\n    uint dm_lg = 0u;'))
+        for idx, (loop, lclose, lo, hi, begin, end, inside, _) in enumerate(fn_loops):
+            if idx in skip_loops: continue
+            context = masked[loop.end():lclose] + inside
             barrier = bool(re.search(r'\b(?:threadgroup|simdgroup)_barrier\s*\(', context)) or any(uses(context, c) for c in barriers)
             site = len(sites) + 1
             sites.append({'site': site, 'function': n, 'line': msl.count('\n', 0, b + loop.start()) + 1, 'barrier': barrier})
@@ -633,7 +833,7 @@ struct dm_loop_state
 }};
 static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, device dm_loop_state& s, uint site)
 {{
-    if (++n < {LOOP_CAP}u) return true;
+    if (__builtin_expect(++n < {LOOP_CAP}u, 1)) return true;
     if (n == {LOOP_CAP}u)
     {{
         atomic_fetch_min_explicit(&s.hit, site, memory_order_relaxed);
@@ -649,7 +849,7 @@ static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort
 }}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {{
-    if (!dm_lg_cap(n, s, site)) return false;
+    if (__builtin_expect(!dm_lg_cap(n, s, site), 0)) return false;
     return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }}
 '''
@@ -937,18 +1137,50 @@ def gather_quad(off):
     if sorted(rel) != sorted(GATHER_QUAD): return None
     return f'int2({bx}, {by})', ''.join(GATHER_QUAD[r] for r in rel)
 
-# A raw global access's pool table lookup (GlobalToStorage TryGenerateRawStorageOp) checks the entry it chose last at the access and, past it, calls dmsh_raw_find (GetRawFindFunction:
-# the chunk's hint, a binary search), one function per shader that the translator names. spirv-cross writes every function always_inline (it ignores SPIR-V's DontInline), so with the
-# access helpers inlined Metal's compiler built a copy of the search at every access: Ocarina of Time's foliage mesh shader 3439aaa071d868ae makes 141, and its task / mesh pipeline
-# took 1.9 s to compile cold on an M2 Air (25 s for the route's 54 at the first start), while the GPU waited at its first draw (Native mesh pipelines compiled at their first draw).
-# Written noinline, it is one function the misses branch to. Only the search: the last entry's check and the access stay inline, since keeping the whole access helper apart
-# put the last entry and the vector words behind the call at every access (2.5 ms of a 15 ms frame on an M4 Pro)
-# Workaround for Apple's M1/M2 mesh compiler: some mesh programs calling this helper crash in MachineOperand::setReg. Keep the search inline in every final mesh library,
-# including one composed from vertex/geometry sources already rewritten noinline. Other stages retain one search; the compiler defect itself remains open.
+# Raw global memory pool lookup (GlobalToStorage.GetRawFindFunction -> dmsh_raw_find): now a compact loop-free 4-level (9+9+9+9) page-table radix walk with no binary search
+# and no software register cache. Keeping dmsh_raw_find always_inline on every stage avoids Apple AGX's noinline call stack-spill frame (2.5-3.5x faster on Assassin's Creed Shadows
+# vertex shaders with 34-47 raw bases on Apple M6, while compiling 11-12% faster) and prevents M1/M2 mesh MachineOperand::setReg / noinline lockups.
 RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+GMEM_WIDE_FC = (
+    f'constant bool dm_gmem_wide [[function_constant({abi.GMEM_WIDE_FC})]];\n'
+    'constant bool dm_gmem_wide_live = is_function_constant_defined(dm_gmem_wide) && dm_gmem_wide;\n'
+)
+_GMEM_WIDE_IF = re.compile(r'(?m)^([ \t]+)if \(!(_\d+)\)\n\1\{\n')
+def _gmem_wide_gate(msl):
+    """Gate every unified gmem_map helper's cold >1 TiB 4-level radix branch behind dm_gmem_wide_live.
+    When dm_gmem_wide is false or undefined (100% of <= 1 TiB games), Metal/LLVM dead-strips the 4-level radix walk
+    and 6-load entry fetch at pipeline compile time (shrinking Ocarina of Time's foliage mesh shader eed1add7c89f5d34
+    from 429 KB to 229 KB, -27% below main's 316 KB); when true, full 48-bit VA (0..256 TiB) lookup stays active."""
+    if '= dmsh_raw_find(' not in msl or 'dm_gmem_wide_live' in msl:
+        return msl
+    reps = []
+    for m in _GMEM_WIDE_IF.finditer(msl):
+        ind, var = m.group(1), m.group(2)
+        end_if = block_end(msl, m.end() - 2)
+        em = re.match(r'\}\n' + re.escape(ind) + r'else\n' + re.escape(ind) + r'\{\n', msl[end_if:])
+        if not em:
+            continue
+        else_start = end_if + em.end() - 2
+        else_end = block_end(msl, else_start)
+        if '= dmsh_raw_find(' not in msl[else_start:else_end]:
+            continue
+        win_start = max(0, m.start() - 600)
+        decl = re.search(rf'(?m)^({re.escape(ind)}bool {var} = )([^;\n]+)(;)$', msl[win_start:m.start()])
+        if decl:
+            reps.append((win_start + decl.start(), win_start + decl.end(), f'{decl.group(1)}dm_gmem_wide_live && ({decl.group(2)}){decl.group(3)}'))
+    if not reps:
+        return msl
+    out, pos = [], 0
+    for s, e, rep in reps:
+        out.append(msl[pos:s]); out.append(rep); pos = e
+    out.append(msl[pos:])
+    res = ''.join(out)
+    return res.replace('using namespace metal;\n', 'using namespace metal;\n' + GMEM_WIDE_FC, 1)
+
 def raw_noinline(msl, stage='cs'):
-    attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
-    return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' not in msl: return msl
+    msl = RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl)
+    return _gmem_wide_gate(msl)
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
